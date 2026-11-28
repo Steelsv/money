@@ -189,6 +189,10 @@ async def build_seo_pages():
     # 5. Build IndexNow Key verification file
     (DOCS_DIR / f"{INDEXNOW_KEY}.txt").write_text(INDEXNOW_KEY, encoding="utf-8")
 
+    # 6. Google Search Console verification file
+    gsc_file = "googlec0e29da8386b3d6f.html"
+    (DOCS_DIR / gsc_file).write_text(f"google-site-verification: {gsc_file}\n", encoding="utf-8")
+
     return {
         "pages_count": len(generated_pages),
         "pages": generated_pages,

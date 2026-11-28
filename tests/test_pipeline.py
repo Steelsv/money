@@ -111,6 +111,14 @@ def test_scraper_is_vibecode_gig():
 
 
 # ---------------- SEO Builder Tests ----------------
+def test_seo_google_verification_file():
+    from src.seo_builder import DOCS_DIR
+    gsc_path = DOCS_DIR / "googlec0e29da8386b3d6f.html"
+    assert gsc_path.exists()
+    content = gsc_path.read_text(encoding="utf-8").strip()
+    assert content == "google-site-verification: googlec0e29da8386b3d6f.html"
+
+
 def test_seo_robots_txt():
     robots = generate_robots_txt("https://steelsv.github.io/money/sitemap.xml")
     assert "User-agent: *" in robots
