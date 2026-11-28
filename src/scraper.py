@@ -91,16 +91,16 @@ def extract_bounty_amount(text: str) -> Optional[str]:
     """Extract real monetary amount ($100, $500, 200 USDC, 500 USDT) from text."""
     if not text:
         return None
-    # 1. $100, $1,500, $500.00, $10k
-    m = re.search(r"(\$\s*[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?(?:\s*[kK])?)", text)
+    # 1. $100, $1,500, $500.00, $10k (positive amount)
+    m = re.search(r"(\$\s*[1-9][0-9]*(?:,[0-9]{3})*(?:\.[0-9]+)?(?:\s*[kK])?)", text)
     if m:
         return re.sub(r"\s+", "", m.group(1))
     # 2. 200 USDC, 500 USDT, 100 USD
-    m = re.search(r"\b([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?\s*(?:USDC|USDT|USD))\b", text, re.IGNORECASE)
+    m = re.search(r"\b([1-9][0-9]*(?:,[0-9]{3})*(?:\.[0-9]+)?\s*(?:USDC|USDT|USD))\b", text, re.IGNORECASE)
     if m:
         return m.group(1).strip()
     # 3. 100$, 500$
-    m = re.search(r"([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?\s*\$)", text)
+    m = re.search(r"([1-9][0-9]*(?:,[0-9]{3})*(?:\.[0-9]+)?\s*\$)", text)
     if m:
         return re.sub(r"\s+", "", m.group(1))
     return None
@@ -477,7 +477,7 @@ async def fetch_hn_algolia(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
 
 async def fetch_github_bounty(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
     """Fetch open paid bounty issues from GitHub Issues API."""
-    url = 'https://api.github.com/search/issues?q=label:bounty+state:open+is:issue+"$"&sort=created&order=desc&per_page=20'
+    url = 'https://api.github.com/search/issues?q=label:bounty+state:open+is:issue&sort=created&order=desc&per_page=30'
     leads = []
     headers = {
         "User-Agent": "LeadRadarBot/1.0",
@@ -507,7 +507,9 @@ async def fetch_github_bounty(client: httpx.AsyncClient) -> List[Dict[str, Any]]
 
                 matched_stack = detect_stack(title, body)
                 real_budget = extract_bounty_amount(title) or extract_bounty_amount(body)
-                budget = real_budget if real_budget else normalize_budget(None, matched_stack)
+                if not real_budget:
+                    continue
+                budget = real_budget
                 vibe_flag = 1 if is_vibecode_gig(title, text=body, budget=budget, source="github_bounty") else 0
                 leads.append({
                     "title": title,

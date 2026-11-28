@@ -719,8 +719,8 @@ def test_scraper_fetch_hn_algolia_and_github_bounty():
         assert "https://news.ycombinator.com/item?id=99901" in hn_leads[0]["url"]
 
         gh_leads = await fetch_github_bounty(mock_client)
-        # Verify GitHub URL searches with dollar sign
-        assert any("label:bounty" in u and "$" in u for u in recorded_urls)
+        # Verify GitHub URL searches with label:bounty
+        assert any("label:bounty" in u for u in recorded_urls)
         # Verify 4 items -> 2 accepted, 2 excluded (comments >= 5 and testnet/faucet)
         assert len(gh_leads) == 2
         # Verify extracted budgets
