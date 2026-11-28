@@ -27,3 +27,7 @@ Thumbs.db
 data/*.csv
 data/leads_latest.csv
 MARKETING_POSTS.md
+
+# Marketing helper & local status
+scripts/post_helper.py
+scripts/.posted.json
