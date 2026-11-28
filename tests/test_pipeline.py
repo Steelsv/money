@@ -326,6 +326,15 @@ def test_bot_webhook_secret_verification(client):
     )
     assert response_wrong_secret.status_code == 403
 
+    # Empty WEBHOOK_SECRET in settings should also reject with 403
+    with patch("src.bot.settings.WEBHOOK_SECRET", ""):
+        response_empty_secret = client.post(
+            "/webhook",
+            headers={"X-Telegram-Bot-Api-Secret-Token": "some_token"},
+            json={"update_id": 100},
+        )
+        assert response_empty_secret.status_code == 403
+
     # Correct secret token should pass
     response_valid = client.post(
         "/webhook",
@@ -337,14 +346,68 @@ def test_bot_webhook_secret_verification(client):
 
 def test_bot_pre_checkout_query():
     async def _test():
-        mock_query = AsyncMock()
-        mock_query.from_user.id = 999
-        mock_query.invoice_payload = "sub_vip_30d"
-        mock_query.currency = "XTR"
-        mock_query.total_amount = 250
+        # 1. Valid VIP payment
+        mock_vip = AsyncMock()
+        mock_vip.from_user.id = 999
+        mock_vip.invoice_payload = "sub_vip_30d"
+        mock_vip.currency = "XTR"
+        mock_vip.total_amount = settings.STARS_PRICE_SUB
 
-        await process_pre_checkout(mock_query)
-        mock_query.answer.assert_called_once_with(ok=True)
+        await process_pre_checkout(mock_vip)
+        mock_vip.answer.assert_called_once_with(ok=True)
+
+        # 2. Valid CSV payment
+        mock_csv = AsyncMock()
+        mock_csv.from_user.id = 999
+        mock_csv.invoice_payload = "export_csv_leads"
+        mock_csv.currency = "XTR"
+        mock_csv.total_amount = settings.STARS_PRICE_CSV
+
+        await process_pre_checkout(mock_csv)
+        mock_csv.answer.assert_called_once_with(ok=True)
+
+        # 3. Tampered amount (less than expected)
+        mock_tampered_amount = AsyncMock()
+        mock_tampered_amount.from_user.id = 999
+        mock_tampered_amount.invoice_payload = "sub_vip_30d"
+        mock_tampered_amount.currency = "XTR"
+        mock_tampered_amount.total_amount = 1  # 1 Star instead of 250
+
+        await process_pre_checkout(mock_tampered_amount)
+        assert mock_tampered_amount.answer.call_args.kwargs["ok"] is False
+
+        # 4. Tampered currency (non-XTR)
+        mock_tampered_curr = AsyncMock()
+        mock_tampered_curr.from_user.id = 999
+        mock_tampered_curr.invoice_payload = "sub_vip_30d"
+        mock_tampered_curr.currency = "USD"
+        mock_tampered_curr.total_amount = settings.STARS_PRICE_SUB
+
+        await process_pre_checkout(mock_tampered_curr)
+        assert mock_tampered_curr.answer.call_args.kwargs["ok"] is False
+
+        # 5. Test payload when ENABLE_TEST_INVOICE is False (default) -> rejected
+        settings.ENABLE_TEST_INVOICE = False
+        mock_test_inv = AsyncMock()
+        mock_test_inv.from_user.id = 999
+        mock_test_inv.invoice_payload = "test_full_access_1star"
+        mock_test_inv.currency = "XTR"
+        mock_test_inv.total_amount = 1
+
+        await process_pre_checkout(mock_test_inv)
+        assert mock_test_inv.answer.call_args.kwargs["ok"] is False
+
+        # 6. Test payload when ENABLE_TEST_INVOICE is True -> approved
+        settings.ENABLE_TEST_INVOICE = True
+        mock_test_inv_allowed = AsyncMock()
+        mock_test_inv_allowed.from_user.id = 999
+        mock_test_inv_allowed.invoice_payload = "test_full_access_1star"
+        mock_test_inv_allowed.currency = "XTR"
+        mock_test_inv_allowed.total_amount = 1
+
+        await process_pre_checkout(mock_test_inv_allowed)
+        mock_test_inv_allowed.answer.assert_called_once_with(ok=True)
+        settings.ENABLE_TEST_INVOICE = False
 
     import asyncio
     asyncio.run(_test())
@@ -545,18 +608,94 @@ def test_bot_bilingual_interface():
     asyncio.run(_test())
 
 
+def test_bot_successful_payment_tampering():
+    """Verify that payment with tampered amount or currency is strictly rejected without granting access."""
+    async def _test():
+        await init_db()
+
+        # 1. Tampered amount: 1 Star instead of 250
+        mock_tampered = MagicMock()
+        mock_tampered.telegram_payment_charge_id = "fake_charge_tampered_123"
+        mock_tampered.invoice_payload = "sub_vip_30d"
+        mock_tampered.total_amount = 1
+        mock_tampered.currency = "XTR"
+
+        msg = AsyncMock()
+        msg.successful_payment = mock_tampered
+        msg.from_user.id = 777111
+        msg.from_user.language_code = "ru"
+
+        invite_mock = AsyncMock()
+        send_doc_mock = AsyncMock()
+        send_msg_mock = AsyncMock()
+
+        with patch("src.bot.bot.create_chat_invite_link", new=invite_mock), \
+             patch("src.bot.bot.send_message", new=send_msg_mock), \
+             patch("src.bot.bot.send_document", new=send_doc_mock):
+            await process_successful_payment(msg)
+
+        # Must NOT generate invite link or send CSV
+        assert not invite_mock.called
+        assert not send_doc_mock.called
+        # Must notify user about validation error
+        msg.answer.assert_called_once()
+        assert "Ошибка валидации платежа" in msg.answer.call_args[0][0]
+
+        # 2. Tampered currency: USD instead of XTR
+        mock_tampered_curr = MagicMock()
+        mock_tampered_curr.telegram_payment_charge_id = "fake_charge_tampered_curr"
+        mock_tampered_curr.invoice_payload = "export_csv_leads"
+        mock_tampered_curr.total_amount = 100
+        mock_tampered_curr.currency = "USD"
+
+        msg_en = AsyncMock()
+        msg_en.successful_payment = mock_tampered_curr
+        msg_en.from_user.id = 777222
+        msg_en.from_user.language_code = "en"
+
+        with patch("src.bot.bot.create_chat_invite_link", new=invite_mock), \
+             patch("src.bot.bot.send_message", new=send_msg_mock), \
+             patch("src.bot.bot.send_document", new=send_doc_mock):
+            await process_successful_payment(msg_en)
+
+        assert not invite_mock.called
+        assert not send_doc_mock.called
+        msg_en.answer.assert_called_once()
+        assert "Payment validation error" in msg_en.answer.call_args[0][0]
+
+    import asyncio
+    asyncio.run(_test())
+
+
 def test_bot_test_invoice_command():
     async def _test():
-        # Case 1: Unauthorized user
-        msg_unauth = AsyncMock()
-        msg_unauth.from_user.id = 11111
+        # Case 1: Disabled by default in production (ENABLE_TEST_INVOICE = False)
+        settings.ENABLE_TEST_INVOICE = False
         settings.ADMIN_USER_ID = 99999
 
+        msg_admin = AsyncMock()
+        msg_admin.from_user.id = 99999
+        await handle_test_invoice(msg_admin)
+        msg_admin.answer.assert_called_once_with("⛔ Тестовые инвойсы отключены в продакшене.")
+        assert not msg_admin.answer_invoice.called
+
+        msg_regular = AsyncMock()
+        msg_regular.from_user.id = 11111
+        await handle_test_invoice(msg_regular)
+        msg_regular.answer.assert_called_once_with("⛔ Тестовые инвойсы отключены в продакшене.")
+        assert not msg_regular.answer_invoice.called
+
+        # Case 2: Enabled via setting (testing mode)
+        settings.ENABLE_TEST_INVOICE = True
+
+        # Non-admin rejected
+        msg_unauth = AsyncMock()
+        msg_unauth.from_user.id = 11111
         await handle_test_invoice(msg_unauth)
         msg_unauth.answer.assert_called_once_with("⛔ Команда доступна только администратору.")
         assert not msg_unauth.answer_invoice.called
 
-        # Case 2: Authorized admin user
+        # Admin accepted
         msg_auth = AsyncMock()
         msg_auth.from_user.id = 99999
         await handle_test_invoice(msg_auth)
@@ -567,6 +706,9 @@ def test_bot_test_invoice_command():
         assert inv_kwargs["provider_token"] == ""
         assert inv_kwargs["prices"][0].amount == 1
         assert "1 Star" in inv_kwargs["title"]
+
+        # Restore default
+        settings.ENABLE_TEST_INVOICE = False
 
     import asyncio
     asyncio.run(_test())

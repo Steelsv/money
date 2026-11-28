@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     WEBHOOK_SECRET: str = "change_me_random_string"
     STARS_PRICE_SUB: int = 250
     STARS_PRICE_CSV: int = 100
+    ENABLE_TEST_INVOICE: bool = False
 
     @field_validator("ADMIN_USER_ID", mode="before")
     @classmethod

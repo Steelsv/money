@@ -1,3 +1,4 @@
+import hmac
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -223,10 +224,27 @@ async def handle_paysupport(message: Message):
     await message.answer(support_text, parse_mode=ParseMode.HTML)
 
 
+def get_expected_price(payload: str) -> Optional[int]:
+    """Return expected price in Stars based on invoice payload, or None if invalid/disallowed."""
+    if not payload:
+        return None
+    if "sub" in payload:
+        return settings.STARS_PRICE_SUB
+    if "csv" in payload:
+        return settings.STARS_PRICE_CSV
+    if "test" in payload and settings.ENABLE_TEST_INVOICE:
+        return 1
+    return None
+
+
 # ---------------- Callbacks & Invoices ----------------
 @dp.message(Command("test_invoice"))
 async def handle_test_invoice(message: Message):
-    """Admin command to test full Stars payment cycle (1 Star)."""
+    """Admin command to test full Stars payment cycle (1 Star). Disabled by default."""
+    if not settings.ENABLE_TEST_INVOICE:
+        await message.answer("⛔ Тестовые инвойсы отключены в продакшене.")
+        return
+
     user_id = message.from_user.id if message.from_user else 0
     if not settings.ADMIN_USER_ID or user_id != settings.ADMIN_USER_ID:
         await message.answer("⛔ Команда доступна только администратору.")
@@ -293,8 +311,26 @@ async def process_buy_csv(callback):
 # ---------------- Telegram Stars PreCheckout & Success ----------------
 @dp.pre_checkout_query()
 async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
-    """Approve checkout within 10-second limit."""
-    logger.info(f"PreCheckoutQuery received from user {pre_checkout_query.from_user.id}, payload: {pre_checkout_query.invoice_payload}")
+    """Approve checkout within 10-second limit with strict currency and price validation."""
+    payload = pre_checkout_query.invoice_payload or ""
+    currency = pre_checkout_query.currency
+    amount = pre_checkout_query.total_amount
+    user_id = pre_checkout_query.from_user.id if pre_checkout_query.from_user else 0
+
+    logger.info(f"PreCheckoutQuery received from user {user_id}, payload: {payload}, currency: {currency}, amount: {amount}")
+
+    expected_price = get_expected_price(payload)
+    if currency != "XTR" or expected_price is None or amount < expected_price:
+        logger.warning(
+            f"PreCheckoutQuery validation rejected for user {user_id}: "
+            f"currency={currency}, amount={amount}, expected={expected_price}, payload={payload}"
+        )
+        await pre_checkout_query.answer(
+            ok=False,
+            error_message="Ошибка валидации платежа: неверная валюта или сумма.",
+        )
+        return
+
     await pre_checkout_query.answer(ok=True)
 
 
@@ -303,12 +339,27 @@ async def process_successful_payment(message: Message):
     """Process payment, grant VIP invite link, send leads CSV, and emit audit log."""
     payment = message.successful_payment
     charge_id = payment.telegram_payment_charge_id
-    payload = payment.invoice_payload
+    payload = payment.invoice_payload or ""
     amount = payment.total_amount
-    user_id = message.from_user.id
+    currency = payment.currency
+    user_id = message.from_user.id if message.from_user else 0
     lang = get_user_lang(message.from_user)
 
-    logger.info(f"Successful payment! User: {user_id}, Charge: {charge_id}, Amount: {amount} {payment.currency}, Payload: {payload}")
+    logger.info(f"Successful payment! User: {user_id}, Charge: {charge_id}, Amount: {amount} {currency}, Payload: {payload}")
+
+    expected_price = get_expected_price(payload)
+    if currency != "XTR" or expected_price is None or amount < expected_price:
+        logger.error(
+            f"SECURITY ALERT: Rejected invalid payment from user {user_id}: "
+            f"currency={currency}, amount={amount}, expected={expected_price}, payload={payload}, charge_id={charge_id}"
+        )
+        err_msg = (
+            "❌ Ошибка валидации платежа: сумма или валюта не соответствуют тарифу. Обратитесь в /paysupport."
+            if lang == "ru"
+            else "❌ Payment validation error: invalid amount or currency. Please contact /paysupport."
+        )
+        await message.answer(err_msg, parse_mode=ParseMode.HTML)
+        return
 
     # Record in SQLite
     days = 30 if ("sub" in payload or "test" in payload) else None
@@ -425,14 +476,17 @@ async def telegram_webhook(
     x_telegram_bot_api_secret_token: Optional[str] = Header(None),
 ):
     """Handle incoming Telegram webhook updates."""
-    # Verify secret token if configured
-    if settings.WEBHOOK_SECRET:
-        if x_telegram_bot_api_secret_token != settings.WEBHOOK_SECRET:
-            logger.warning("Invalid webhook secret token received.")
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Invalid secret token",
-            )
+    # Verify secret token with hmac.compare_digest; return 403 if empty or mismatch
+    if (
+        not settings.WEBHOOK_SECRET
+        or not x_telegram_bot_api_secret_token
+        or not hmac.compare_digest(x_telegram_bot_api_secret_token, settings.WEBHOOK_SECRET)
+    ):
+        logger.warning("Invalid or missing webhook secret token received.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid secret token",
+        )
 
     try:
         data = await request.json()
