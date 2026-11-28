@@ -8,6 +8,7 @@ from typing import List, Dict, Any, Set
 
 from aiogram import Bot
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -88,10 +89,10 @@ def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
 
 def build_teaser_text(lead: Dict[str, Any]) -> str:
     """Format an anonymized teaser for the public channel."""
-    title = lead.get("title", "Remote Contract")
-    stack = lead.get("stack") or "General Tech"
-    budget = lead.get("budget") or "Рыночная ставка"
-    
+    title = html.escape(str(lead.get("title") or "Remote Contract"))
+    stack = html.escape(str(lead.get("stack") or "General Tech"))
+    budget = html.escape(str(lead.get("budget") or "Рыночная ставка"))
+
     text = (
         f"🔥 <b>Новый B2B-контракт / Проект</b>\n\n"
         f"💼 <b>Позиция:</b> {title}\n"
@@ -114,15 +115,15 @@ def build_teaser_keyboard(lead_id: int) -> InlineKeyboardMarkup:
 
 def build_vip_text(lead: Dict[str, Any]) -> str:
     """Format full VIP lead card with direct links."""
-    title = lead.get("title", "Remote Contract")
-    company = lead.get("company") or "Прямой заказчик"
-    url = lead.get("url", "")
-    stack = lead.get("stack") or "General Tech"
-    budget = lead.get("budget") or "Рыночная ставка"
-    source = lead.get("source") or "radar"
-    raw_content = lead.get("raw_content") or ""
+    title = html.escape(str(lead.get("title") or "Remote Contract"))
+    company = html.escape(str(lead.get("company") or "Прямой заказчик"))
+    url = str(lead.get("url") or "")
+    stack = html.escape(str(lead.get("stack") or "General Tech"))
+    budget = html.escape(str(lead.get("budget") or "Рыночная ставка"))
+    source = html.escape(str(lead.get("source") or "radar"))
+    raw_content = str(lead.get("raw_content") or "")
     # Truncate raw content for VIP telegram message length limit
-    desc = (raw_content[:450] + "...") if len(raw_content) > 450 else raw_content
+    desc = html.escape((raw_content[:450] + "...") if len(raw_content) > 450 else raw_content)
 
     text = (
         f"💎 <b>[VIP] Эксклюзивный контракт</b>\n\n"
@@ -199,6 +200,26 @@ async def mark_lead_admin_notified(lead_id: int):
         await conn.close()
 
 
+async def _send_message_with_retry(bot: Bot, label: str, **kwargs) -> bool:
+    """Send Telegram message with single backoff retry on 429 Too Many Requests."""
+    for attempt in range(2):
+        try:
+            await bot.send_message(**kwargs)
+            return True
+        except TelegramRetryAfter as e:
+            if attempt == 0:
+                delay = min(max(int(getattr(e, "retry_after", 1)), 1) + 1, 30)
+                logger.warning(f"Telegram 429 rate limit on {label}: retrying in {delay}s")
+                await asyncio.sleep(delay)
+                continue
+            logger.error(f"Telegram 429 persisted on {label}: {e}")
+            return False
+        except Exception as e:
+            logger.error(f"Failed to send {label}: {e}")
+            return False
+    return False
+
+
 async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = False):
     """Publish unposted leads to public and VIP channels, and notify admin of vibecode gigs."""
     sent_hashes = load_sent_hashes()
@@ -242,25 +263,29 @@ async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = F
                         save_sent_hashes(sent_hashes)
                     continue
 
-                try:
-                    await bot.send_message(
-                        chat_id=settings.ADMIN_USER_ID,
-                        text=pitch_msg,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
+                sent_ok = await _send_message_with_retry(
+                    bot,
+                    label=f"vibecode gig #{vlead_id} to ADMIN",
+                    chat_id=settings.ADMIN_USER_ID,
+                    text=pitch_msg,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                if sent_ok:
                     await mark_lead_admin_notified(vlead_id)
                     if url_hash:
                         sent_hashes.add(url_hash)
                         save_sent_hashes(sent_hashes)
                     logger.info(f"Notified ADMIN ({settings.ADMIN_USER_ID}) of vibecode gig #{vlead_id}")
                     await asyncio.sleep(1)
-                except Exception as e:
-                    logger.error(f"Failed to notify admin of vibecode gig #{vlead_id}: {e}")
 
         # 2. Publish regular leads to public and VIP channels
         for lead in leads:
             lead_id = lead["id"]
+            if (lead.get("source") or "").lower() in RU_FREELANCE_SOURCES:
+                logger.info(f"Skipping RU freelance lead #{lead_id} from public/VIP channels")
+                continue
+
             url_hash = lead.get("url_hash")
             if not url_hash and lead.get("url"):
                 import hashlib
@@ -284,34 +309,38 @@ async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = F
                     save_sent_hashes(sent_hashes)
                 continue
 
-            try:
-                # 1. Post teaser to public channel
-                await bot.send_message(
-                    chat_id=settings.PUBLIC_CHANNEL_ID,
-                    text=teaser_text,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=teaser_kb,
-                    disable_web_page_preview=True,
-                )
+            # 1. Post teaser to public channel
+            pub_ok = await _send_message_with_retry(
+                bot,
+                label=f"teaser #{lead_id} to {settings.PUBLIC_CHANNEL_ID}",
+                chat_id=settings.PUBLIC_CHANNEL_ID,
+                text=teaser_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=teaser_kb,
+                disable_web_page_preview=True,
+            )
+            if pub_ok:
                 logger.info(f"Published teaser #{lead_id} to {settings.PUBLIC_CHANNEL_ID}")
 
-                # 2. Post full card to VIP channel
-                await bot.send_message(
-                    chat_id=settings.VIP_CHANNEL_ID,
-                    text=vip_text,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=False,
-                )
+            # 2. Post full card to VIP channel
+            vip_ok = await _send_message_with_retry(
+                bot,
+                label=f"VIP card #{lead_id} to {settings.VIP_CHANNEL_ID}",
+                chat_id=settings.VIP_CHANNEL_ID,
+                text=vip_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=False,
+            )
+            if vip_ok:
                 logger.info(f"Published VIP card #{lead_id} to {settings.VIP_CHANNEL_ID}")
 
-                # 3. Mark posted in DB and save hash
+            # 3. Mark posted & save hash if either succeeded (prevents duplicate re-posts on partial failure)
+            if pub_ok or vip_ok:
                 await mark_lead_posted(lead_id)
                 if url_hash:
                     sent_hashes.add(url_hash)
                     save_sent_hashes(sent_hashes)
                 await asyncio.sleep(1)  # Telegram rate limit safety
-            except Exception as e:
-                logger.error(f"Failed to publish lead #{lead_id}: {e}")
     finally:
         if bot:
             await bot.session.close()

@@ -1055,3 +1055,151 @@ def test_fl_only_radar_mode(tmp_path, monkeypatch):
         assert "Нужен парсер на Python" in mock_send_msg.call_args.kwargs["text"]
 
     asyncio.run(_test())
+
+
+def test_publisher_rate_limit_429_and_no_duplicates(tmp_path, monkeypatch):
+    """Verify publisher handles Telegram 429 retry without crashing and avoids duplicates on partial failure."""
+    import asyncio
+    from aiogram.exceptions import TelegramRetryAfter
+    from aiogram.methods import SendMessage
+
+    test_sent_file = tmp_path / "sent_hashes_429.json"
+    monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+
+    async def _test():
+        await init_db()
+        conn = await get_connection()
+        try:
+            await conn.execute("DELETE FROM leads")
+            await conn.execute(
+                """
+                INSERT INTO leads (title, company, url, url_hash, stack, budget, source, raw_content, posted, is_vibecode_gig, admin_notified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
+                """,
+                ("C++ <Template> & Rust Lead", "Co A", "https://example.com/429-a", "hash_429_a", "rust", "$150k", "remotive", "desc <tag>"),
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        method = SendMessage(chat_id="@public", text="x")
+        retry_err = TelegramRetryAfter(method=method, message="Too Many Requests", retry_after=1)
+
+        # Public succeeds after 1 retry; VIP fails twice -> hash MUST still be saved so public won't duplicate
+        call_seq = {"n": 0}
+
+        async def _flaky_send(**kwargs):
+            call_seq["n"] += 1
+            if call_seq["n"] == 1:
+                raise retry_err  # 1st attempt to public -> 429
+            if kwargs["chat_id"] == "@vip":
+                raise retry_err  # VIP keeps failing with 429
+            return MagicMock()
+
+        mock_bot = AsyncMock()
+        mock_bot.send_message = AsyncMock(side_effect=_flaky_send)
+        mock_bot.session.close = AsyncMock()
+
+        with patch("src.publisher.Bot", return_value=mock_bot), \
+             patch("src.publisher.asyncio.sleep", new=AsyncMock()), \
+             patch("src.publisher.settings.ADMIN_USER_ID", None), \
+             patch("src.publisher.settings.PUBLIC_CHANNEL_ID", "@public"), \
+             patch("src.publisher.settings.VIP_CHANNEL_ID", "@vip"):
+            await publish_leads(dry_run=False, limit=5)
+
+        # Public retried and succeeded (2 calls) + VIP retried and failed (2 calls) = 4 calls, no crash
+        assert mock_bot.send_message.call_count == 4
+        assert "hash_429_a" in load_sent_hashes()
+
+        # Re-run on fresh DB with same lead -> 0 calls (no duplicate)
+        mock_bot.send_message.reset_mock()
+        conn = await get_connection()
+        try:
+            await conn.execute("UPDATE leads SET posted = 0 WHERE url_hash = 'hash_429_a'")
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        with patch("src.publisher.Bot", return_value=mock_bot), \
+             patch("src.publisher.asyncio.sleep", new=AsyncMock()), \
+             patch("src.publisher.settings.ADMIN_USER_ID", None), \
+             patch("src.publisher.settings.PUBLIC_CHANNEL_ID", "@public"), \
+             patch("src.publisher.settings.VIP_CHANNEL_ID", "@vip"):
+            await publish_leads(dry_run=False, limit=5)
+
+        assert mock_bot.send_message.call_count == 0
+
+    asyncio.run(_test())
+
+
+def test_bot_cold_start_empty_db_deeplink_and_payment():
+    """Verify deep-link /start lead_<id> and VIP/CSV successful_payment work on completely empty DB (Render cold start)."""
+    import asyncio
+
+    async def _test():
+        await init_db()
+        conn = await get_connection()
+        try:
+            await conn.execute("DELETE FROM leads")
+            await conn.execute("DELETE FROM payments")
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        _CSV_CACHE["data"] = None
+        _CSV_CACHE["timestamp"] = None
+
+        # 1. Deep-link lead_9999 on empty DB -> graceful fallback demo lead with VIP/CSV keyboard
+        msg = AsyncMock()
+        msg.from_user.first_name = "Alex"
+        msg.from_user.language_code = "en"
+        cmd_obj = MagicMock(args="lead_9999")
+
+        await handle_start(msg, cmd_obj)
+        msg.answer.assert_called_once()
+        reply_text = msg.answer.call_args[0][0]
+        assert "Fresh demo lead" in reply_text
+        assert "Direct Contact" in reply_text
+        assert msg.answer.call_args.kwargs["reply_markup"] is not None
+
+        # 2. Reset DB to empty again & test successful_payment (CSV + VIP) on cold start
+        conn = await get_connection()
+        try:
+            await conn.execute("DELETE FROM leads")
+            await conn.commit()
+        finally:
+            await conn.close()
+        _CSV_CACHE["data"] = None
+        _CSV_CACHE["timestamp"] = None
+
+        mock_payment = MagicMock(
+            telegram_payment_charge_id="cold_start_charge_001",
+            invoice_payload="export_csv_leads",
+            total_amount=settings.STARS_PRICE_CSV,
+            currency="XTR",
+        )
+        pay_msg = AsyncMock()
+        pay_msg.successful_payment = mock_payment
+        pay_msg.from_user.id = 424242
+        pay_msg.from_user.language_code = "ru"
+
+        send_doc_mock = AsyncMock()
+        send_msg_mock = AsyncMock()
+
+        with patch("src.bot.bot.send_document", new=send_doc_mock), \
+             patch("src.bot.bot.send_message", new=send_msg_mock), \
+             patch("src.bot.settings.ADMIN_LOG_CHAT_ID", None), \
+             patch("src.bot.settings.ADMIN_USER_ID", 111222), \
+             patch("src.bot.settings.VIP_CHANNEL_ID", "@vip_chan"), \
+             patch("src.bot.settings.PUBLIC_CHANNEL_ID", "@pub_chan"):
+            await process_successful_payment(pay_msg)
+
+        # CSV must be built from SEED_LEADS without KeyError and sent to user
+        send_doc_mock.assert_called_once()
+        csv_data = send_doc_mock.call_args.kwargs["document"].data.decode("utf-8")
+        assert "Apex Protocol Labs" in csv_data
+        # Audit log sent to admin, never VIP/Public
+        send_msg_mock.assert_called_once()
+        assert send_msg_mock.call_args.kwargs["chat_id"] == 111222
+
+    asyncio.run(_test())

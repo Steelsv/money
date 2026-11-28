@@ -1,4 +1,5 @@
 import hmac
+import html
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -24,7 +25,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 
 from src.config import settings
 from src.db import get_connection, init_db
-from src.scraper import get_or_build_leads_csv
+from src.scraper import get_or_build_leads_csv, SEED_LEADS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -71,7 +72,8 @@ def get_main_menu_keyboard(lang: str = "ru") -> InlineKeyboardMarkup:
 async def record_payment(
     user_id: int, charge_id: str, payment_type: str, amount: int, days_valid: Optional[int] = None
 ):
-    """Save successful payment into SQLite."""
+    """Save successful payment into SQLite (safe on cold-start ephemeral DB)."""
+    await init_db()
     expires_at = None
     if days_valid:
         expires_at = datetime.now(timezone.utc) + timedelta(days=days_valid)
@@ -91,17 +93,48 @@ async def record_payment(
 
 
 async def get_lead_by_id(lead_id: int):
-    """Fetch lead details by id."""
+    """Fetch non-RU lead details by id (safe on cold-start ephemeral DB)."""
+    await init_db()
     conn = await get_connection()
     try:
         async with conn.execute(
-            "SELECT id, title, company, url, stack, budget, source, raw_content FROM leads WHERE id = ?",
+            """
+            SELECT id, title, company, url, stack, budget, source, raw_content
+            FROM leads
+            WHERE id = ?
+              AND source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
+            """,
             (lead_id,),
         ) as cursor:
             row = await cursor.fetchone()
             return dict(row) if row else None
     finally:
         await conn.close()
+
+
+async def get_fallback_demo_lead():
+    """Return a fresh demo lead from DB/cache when local DB is empty or requested ID is absent."""
+    try:
+        await get_or_build_leads_csv()
+        conn = await get_connection()
+        try:
+            async with conn.execute(
+                """
+                SELECT id, title, company, url, stack, budget, source, raw_content
+                FROM leads
+                WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    return dict(row)
+        finally:
+            await conn.close()
+    except Exception as e:
+        logger.warning(f"Fallback demo lead DB lookup failed: {e}")
+    return dict(SEED_LEADS[0]) if SEED_LEADS else None
 
 
 # ---------------- Handlers ----------------
@@ -111,24 +144,35 @@ async def handle_start(message: Message, command: CommandObject):
     args = command.args
     lang = get_user_lang(message.from_user)
     default_name = "друг" if lang == "ru" else "friend"
-    user_name = message.from_user.first_name if (message.from_user and message.from_user.first_name) else default_name
+    user_name = html.escape(
+        message.from_user.first_name if (message.from_user and message.from_user.first_name) else default_name
+    )
 
     if args and args.startswith("lead_"):
         try:
             lead_id = int(args.replace("lead_", ""))
             lead = await get_lead_by_id(lead_id)
+            is_fallback = False
+            if not lead:
+                lead = await get_fallback_demo_lead()
+                is_fallback = True
             if lead:
-                title = lead.get("title", "")
-                budget = lead.get("budget", "По договоренности" if lang == "ru" else "Negotiable")
-                stack = lead.get("stack", "")
-                url = lead.get("url", "")
+                title = html.escape(str(lead.get("title") or ""))
+                budget = html.escape(str(lead.get("budget") or ("По договоренности" if lang == "ru" else "Negotiable")))
+                stack = html.escape(str(lead.get("stack") or ""))
+                url = str(lead.get("url") or "")
                 default_company = "Прямой работодатель" if lang == "ru" else "Direct Employer"
-                company = lead.get("company", default_company)
-                desc = (lead.get("raw_content") or "")[:300]
+                company = html.escape(str(lead.get("company") or default_company))
+                desc = html.escape(str(lead.get("raw_content") or "")[:300])
 
                 if lang == "ru":
+                    header = (
+                        "🎁 <b>Свежий демо-лид из базы Lead Radar:</b>\n\n"
+                        if is_fallback
+                        else f"🎁 <b>Бесплатный демо-доступ к лиду #{lead_id}:</b>\n\n"
+                    )
                     text = (
-                        f"🎁 <b>Бесплатный демо-доступ к лиду #{lead_id}:</b>\n\n"
+                        f"{header}"
                         f"📌 <b>{title}</b>\n"
                         f"🏢 <b>Компания:</b> {company}\n"
                         f"🛠 <b>Стек:</b> {stack}\n"
@@ -138,8 +182,13 @@ async def handle_start(message: Message, command: CommandObject):
                         f"💡 <i>В закрытом VIP-канале ежедневно публикуются десятки таких заказов с проверенными прямыми контактами!</i>"
                     )
                 else:
+                    header = (
+                        "🎁 <b>Fresh demo lead from Lead Radar:</b>\n\n"
+                        if is_fallback
+                        else f"🎁 <b>Free demo access to lead #{lead_id}:</b>\n\n"
+                    )
                     text = (
-                        f"🎁 <b>Free demo access to lead #{lead_id}:</b>\n\n"
+                        f"{header}"
                         f"📌 <b>{title}</b>\n"
                         f"🏢 <b>Company:</b> {company}\n"
                         f"🛠 <b>Stack:</b> {stack}\n"
@@ -371,9 +420,13 @@ async def process_successful_payment(message: Message):
         days_valid=days,
     )
 
-    # 1. Audit log strictly to ADMIN_LOG_CHAT_ID (or ADMIN_USER_ID DM), NEVER VIP_CHANNEL_ID
+    # 1. Audit log strictly to ADMIN_LOG_CHAT_ID (or ADMIN_USER_ID DM), NEVER VIP/PUBLIC channels
     log_chat_id = settings.ADMIN_LOG_CHAT_ID or settings.ADMIN_USER_ID
-    if log_chat_id:
+    if (
+        log_chat_id
+        and str(log_chat_id) != str(settings.VIP_CHANNEL_ID)
+        and str(log_chat_id) != str(settings.PUBLIC_CHANNEL_ID)
+    ):
         log_text = (
             f"🧾 <b>Новая оплата Telegram Stars:</b>\n"
             f"• <b>User ID:</b> <code>{user_id}</code>\n"

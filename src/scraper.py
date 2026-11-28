@@ -680,6 +680,7 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
 
             source = lead.get("source", "")
             posted_flag = lead.get("posted", 1 if source in RU_FREELANCE_SOURCES else 0)
+            url_hash = lead.get("url_hash") or compute_url_hash(lead["url"])
 
             cursor = await conn.execute(
                 """
@@ -691,7 +692,7 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
                     lead["title"],
                     lead["company"],
                     lead["url"],
-                    lead["url_hash"],
+                    url_hash,
                     lead["stack"],
                     lead["budget"],
                     source,
@@ -728,6 +729,7 @@ async def get_or_build_leads_csv(force_refresh: bool = False, limit: int = 500) 
             """
             SELECT id, title, company, url, stack, budget, source, created_at
             FROM leads
+            WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
             ORDER BY id DESC
             LIMIT ?
             """,
@@ -745,6 +747,7 @@ async def get_or_build_leads_csv(force_refresh: bool = False, limit: int = 500) 
                 """
                 SELECT id, title, company, url, stack, budget, source, created_at
                 FROM leads
+                WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
                 ORDER BY id DESC
                 LIMIT ?
                 """,
