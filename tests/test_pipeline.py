@@ -898,6 +898,10 @@ def test_ru_freelance_budget_and_filter():
     assert is_vibecode_gig("Быстрый MVP лендинг", source="weblancer")
     assert not is_vibecode_gig("Дизайн визитки в CorelDraw", text="Нужен макет для печати", source="fl_ru")
     assert not is_vibecode_gig("Водитель на доставку", text="Развоз по городу", source="fl_ru")
+    assert not is_vibecode_gig("Работа с документами", text="Для компании и продвижении", source="fl_ru")
+    assert not is_vibecode_gig("Снять видео для рекламы бота", source="fl_ru")
+    assert not is_vibecode_gig("Настроить таргет для AI сервиса", source="kwork")
+    assert not is_vibecode_gig("Обзвон клиентов по базе", text="Нужен скрипт", source="fl_ru")
 
 
 def test_ru_pitch_template_and_routing_isolation(tmp_path, monkeypatch):

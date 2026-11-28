@@ -89,7 +89,7 @@ BOUNTY_STOP_WORDS = [
 RU_FREELANCE_SOURCES = {"fl_ru", "habr_freelance", "weblancer", "kwork"}
 
 RU_VIBECODE_KEYWORDS = [
-    r"\bбот\w*",
+    r"(?<!\w)(?:бот|боты|бота)(?!\w)",
     r"\btelegram\b",
     r"\bтелеграм\w*",
     r"\bпарсер\w*",
@@ -99,13 +99,22 @@ RU_VIBECODE_KEYWORDS = [
     r"\bавтоматизаци\w*",
     r"\bлендинг\w*",
     r"\bсайт\w*",
-    r"\bmvp\b",
-    r"\bapi\b",
+    r"(?<!\w)mvp(?!\w)",
+    r"(?<!\w)api(?!\w)",
     r"\bнейросет\w*",
-    r"\bai\b",
-    r"\bии\b",
+    r"(?<!\w)ai(?!\w)",
+    r"(?<!\w)ии(?!\w)",
     r"\bfastapi\b",
     r"\bвебхук\w*",
+]
+
+RU_TITLE_EXCLUSIONS = [
+    "интервью",
+    "снять видео",
+    "привлечение трафика",
+    "таргет",
+    "алкомаркет",
+    "обзвон",
 ]
 
 
@@ -194,6 +203,8 @@ def is_vibecode_gig(
 
     # 2. Russian freelance exchanges (fl_ru, habr_freelance, weblancer, kwork)
     if source_lower in RU_FREELANCE_SOURCES:
+        if any(ex in title_lower for ex in RU_TITLE_EXCLUSIONS):
+            return False
         combined_ru = f"{title} {text}".lower()
         for pat in RU_VIBECODE_KEYWORDS:
             if re.search(pat, combined_ru, re.IGNORECASE):
