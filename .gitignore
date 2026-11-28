@@ -26,6 +26,8 @@ Thumbs.db
 # Data exports & private contacts
 data/*.csv
 data/leads_latest.csv
+data/leads.db
+data/*.db
 MARKETING_POSTS.md
 
 # Marketing helper & local status

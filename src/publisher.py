@@ -1,8 +1,10 @@
 import argparse
 import asyncio
 import html
+import json
 import logging
-from typing import List, Dict, Any
+from pathlib import Path
+from typing import List, Dict, Any, Set
 
 from aiogram import Bot
 from aiogram.enums import ParseMode
@@ -14,6 +16,35 @@ from src.db import get_connection
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+SENT_HASHES_PATH = DATA_DIR / "sent_hashes.json"
+
+
+def load_sent_hashes() -> Set[str]:
+    """Load set of already sent url_hashes from data/sent_hashes.json."""
+    if not SENT_HASHES_PATH.exists():
+        return set()
+    try:
+        with open(SENT_HASHES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return set(data)
+            elif isinstance(data, dict):
+                return set(data.keys())
+    except Exception as e:
+        logger.warning(f"Could not load sent hashes from {SENT_HASHES_PATH}: {e}")
+    return set()
+
+
+def save_sent_hashes(hashes: Set[str]):
+    """Save set of sent url_hashes to data/sent_hashes.json."""
+    SENT_HASHES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(SENT_HASHES_PATH, "w", encoding="utf-8") as f:
+            json.dump(sorted(list(hashes)), f, indent=2)
+    except Exception as e:
+        logger.error(f"Failed to save sent hashes to {SENT_HASHES_PATH}: {e}")
 
 
 def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
@@ -101,7 +132,7 @@ async def fetch_unposted_leads(limit: int = 5) -> List[Dict[str, Any]]:
     try:
         async with conn.execute(
             """
-            SELECT id, title, company, url, stack, budget, source, raw_content, posted
+            SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, posted
             FROM leads
             WHERE posted = 0
             ORDER BY id ASC
@@ -121,7 +152,7 @@ async def fetch_unnotified_vibecode_leads(limit: int = 10) -> List[Dict[str, Any
     try:
         async with conn.execute(
             """
-            SELECT id, title, company, url, stack, budget, source, raw_content, is_vibecode_gig
+            SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig
             FROM leads
             WHERE is_vibecode_gig = 1 AND admin_notified = 0
             ORDER BY id ASC
@@ -157,6 +188,7 @@ async def mark_lead_admin_notified(lead_id: int):
 
 async def publish_leads(dry_run: bool = False, limit: int = 5):
     """Publish unposted leads to public and VIP channels, and notify admin of vibecode gigs."""
+    sent_hashes = load_sent_hashes()
     leads = await fetch_unposted_leads(limit=limit)
     vibe_leads = await fetch_unnotified_vibecode_leads(limit=10) if settings.ADMIN_USER_ID else []
 
@@ -175,9 +207,22 @@ async def publish_leads(dry_run: bool = False, limit: int = 5):
         if vibe_leads and settings.ADMIN_USER_ID:
             for vlead in vibe_leads:
                 vlead_id = vlead["id"]
+                url_hash = vlead.get("url_hash")
+                if not url_hash and vlead.get("url"):
+                    import hashlib
+                    url_hash = hashlib.sha256(vlead["url"].strip().encode("utf-8")).hexdigest()
+
+                if url_hash and url_hash in sent_hashes:
+                    logger.info(f"Skipping vibecode lead #{vlead_id} ({url_hash[:8]}): already in sent_hashes")
+                    await mark_lead_admin_notified(vlead_id)
+                    continue
+
                 pitch_msg = build_vibecode_pitch_text(vlead)
                 if dry_run:
                     logger.info(f"[DRY-RUN] Would notify ADMIN ({settings.ADMIN_USER_ID}) of vibecode gig #{vlead_id}")
+                    if url_hash:
+                        sent_hashes.add(url_hash)
+                        save_sent_hashes(sent_hashes)
                     continue
 
                 try:
@@ -188,6 +233,9 @@ async def publish_leads(dry_run: bool = False, limit: int = 5):
                         disable_web_page_preview=True,
                     )
                     await mark_lead_admin_notified(vlead_id)
+                    if url_hash:
+                        sent_hashes.add(url_hash)
+                        save_sent_hashes(sent_hashes)
                     logger.info(f"Notified ADMIN ({settings.ADMIN_USER_ID}) of vibecode gig #{vlead_id}")
                     await asyncio.sleep(1)
                 except Exception as e:
@@ -196,6 +244,16 @@ async def publish_leads(dry_run: bool = False, limit: int = 5):
         # 2. Publish regular leads to public and VIP channels
         for lead in leads:
             lead_id = lead["id"]
+            url_hash = lead.get("url_hash")
+            if not url_hash and lead.get("url"):
+                import hashlib
+                url_hash = hashlib.sha256(lead["url"].strip().encode("utf-8")).hexdigest()
+
+            if url_hash and url_hash in sent_hashes:
+                logger.info(f"Skipping lead #{lead_id} ({url_hash[:8]}): already in sent_hashes")
+                await mark_lead_posted(lead_id)
+                continue
+
             teaser_text = build_teaser_text(lead)
             teaser_kb = build_teaser_keyboard(lead_id)
             vip_text = build_vip_text(lead)
@@ -204,6 +262,9 @@ async def publish_leads(dry_run: bool = False, limit: int = 5):
                 logger.info(f"[DRY-RUN] Would post teaser for lead #{lead_id} to {settings.PUBLIC_CHANNEL_ID}")
                 logger.info(f"[DRY-RUN] Teaser button link: https://t.me/{settings.BOT_USERNAME}?start=lead_{lead_id}")
                 logger.info(f"[DRY-RUN] Would post VIP card for lead #{lead_id} to {settings.VIP_CHANNEL_ID}")
+                if url_hash:
+                    sent_hashes.add(url_hash)
+                    save_sent_hashes(sent_hashes)
                 continue
 
             try:
@@ -226,8 +287,11 @@ async def publish_leads(dry_run: bool = False, limit: int = 5):
                 )
                 logger.info(f"Published VIP card #{lead_id} to {settings.VIP_CHANNEL_ID}")
 
-                # 3. Mark posted in DB
+                # 3. Mark posted in DB and save hash
                 await mark_lead_posted(lead_id)
+                if url_hash:
+                    sent_hashes.add(url_hash)
+                    save_sent_hashes(sent_hashes)
                 await asyncio.sleep(1)  # Telegram rate limit safety
             except Exception as e:
                 logger.error(f"Failed to publish lead #{lead_id}: {e}")

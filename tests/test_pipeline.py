@@ -16,7 +16,14 @@ from src.scraper import (
     _CSV_CACHE,
 )
 from src.seo_builder import generate_sitemap, generate_robots_txt, get_bot_username, sanitize_teaser_snippet
-from src.publisher import build_teaser_text, build_teaser_keyboard, build_vibecode_pitch_text
+from src.publisher import (
+    build_teaser_text,
+    build_teaser_keyboard,
+    build_vibecode_pitch_text,
+    publish_leads,
+    load_sent_hashes,
+    save_sent_hashes,
+)
 from src.bot import (
     app,
     process_pre_checkout,
@@ -199,6 +206,97 @@ def test_publisher_teaser_keyboard():
     expected_url = f"https://t.me/EarnWithAlfaBot?start=lead_{lead_id}"
     assert button.url == expected_url
     assert "Получить контакт лида" in button.text
+
+
+def test_publisher_deduplication_via_sent_hashes(tmp_path, monkeypatch):
+    """Verify that publisher never resends leads whose url_hash is in sent_hashes.json even on fresh DB."""
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock, patch
+    from src.db import init_db, get_connection
+
+    test_sent_file = tmp_path / "sent_hashes.json"
+    monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+
+    async def _test():
+        await init_db()
+        conn = await get_connection()
+        try:
+            await conn.execute("DELETE FROM leads")
+            # Insert 1 vibecode lead and 1 normal lead
+            await conn.execute(
+                """
+                INSERT INTO leads (title, company, url, url_hash, stack, budget, source, raw_content, posted, is_vibecode_gig, admin_notified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0)
+                """,
+                ("Vibecode Gig 1", "Startup A", "https://example.com/vibe1", "hash_vibe_1", "python", "$100", "hn_freelance", "content1")
+            )
+            await conn.execute(
+                """
+                INSERT INTO leads (title, company, url, url_hash, stack, budget, source, raw_content, posted, is_vibecode_gig, admin_notified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
+                """,
+                ("Normal Lead 1", "Company B", "https://example.com/norm1", "hash_norm_1", "backend", "$120,000", "remotive", "content2")
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        mock_send_msg = AsyncMock()
+        mock_bot_instance = AsyncMock()
+        mock_bot_instance.send_message = mock_send_msg
+        mock_bot_instance.session.close = AsyncMock()
+
+        # Run 1: First run on fresh database -> sends both
+        with patch("src.publisher.Bot", return_value=mock_bot_instance), \
+             patch("src.publisher.settings.ADMIN_USER_ID", 123456), \
+             patch("src.publisher.settings.PUBLIC_CHANNEL_ID", "@public"), \
+             patch("src.publisher.settings.VIP_CHANNEL_ID", "@vip"):
+            await publish_leads(dry_run=False, limit=5)
+
+        assert mock_send_msg.call_count == 3  # 1 admin pitch + 1 public teaser + 1 vip card
+        assert test_sent_file.exists()
+        sent_data = json.loads(test_sent_file.read_text(encoding="utf-8"))
+        assert "hash_vibe_1" in sent_data
+        assert "hash_norm_1" in sent_data
+
+        # Reset mock
+        mock_send_msg.reset_mock()
+
+        # Run 2: Simulate next workflow run with FRESH database (new runner without leads.db)
+        # but with the saved sent_hashes.json
+        conn = await get_connection()
+        try:
+            await conn.execute("DELETE FROM leads")
+            # Re-scraped the same leads into clean DB (posted=0, admin_notified=0)
+            await conn.execute(
+                """
+                INSERT INTO leads (title, company, url, url_hash, stack, budget, source, raw_content, posted, is_vibecode_gig, admin_notified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0)
+                """,
+                ("Vibecode Gig 1", "Startup A", "https://example.com/vibe1", "hash_vibe_1", "python", "$100", "hn_freelance", "content1")
+            )
+            await conn.execute(
+                """
+                INSERT INTO leads (title, company, url, url_hash, stack, budget, source, raw_content, posted, is_vibecode_gig, admin_notified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
+                """,
+                ("Normal Lead 1", "Company B", "https://example.com/norm1", "hash_norm_1", "backend", "$120,000", "remotive", "content2")
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        with patch("src.publisher.Bot", return_value=mock_bot_instance), \
+             patch("src.publisher.settings.ADMIN_USER_ID", 123456), \
+             patch("src.publisher.settings.PUBLIC_CHANNEL_ID", "@public"), \
+             patch("src.publisher.settings.VIP_CHANNEL_ID", "@vip"):
+            await publish_leads(dry_run=False, limit=5)
+
+        # STRICT VERIFICATION: 0 messages sent because hashes match sent_hashes.json
+        assert mock_send_msg.call_count == 0
+
+    asyncio.run(_test())
 
 
 # ---------------- Bot & FastAPI Tests ----------------
