@@ -22,3 +22,7 @@ htmlcov/
 .DS_Store
 Thumbs.db
 *.bak
+
+# Data exports & private contacts
+data/*.csv
+data/leads_latest.csv

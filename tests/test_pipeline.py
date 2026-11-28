@@ -5,8 +5,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from src.config import settings
-from src.scraper import clean_html, detect_stack, normalize_budget, compute_url_hash
-from src.seo_builder import generate_sitemap, get_bot_username
+from src.scraper import (
+    clean_html,
+    detect_stack,
+    normalize_budget,
+    compute_url_hash,
+    get_or_build_leads_csv,
+    _CSV_CACHE,
+)
+from src.seo_builder import generate_sitemap, get_bot_username, sanitize_teaser_snippet
 from src.publisher import build_teaser_text, build_teaser_keyboard
 from src.bot import (
     app,
@@ -14,6 +21,7 @@ from src.bot import (
     process_successful_payment,
     process_buy_sub,
     process_buy_csv,
+    handle_test_invoice,
 )
 from src.db import init_db, get_connection
 
@@ -167,9 +175,28 @@ def test_bot_successful_payment():
         invite_mock = MagicMock()
         invite_mock.invite_link = "https://t.me/+vip_invite_mock"
 
+        send_msg_mock = AsyncMock()
+        send_doc_mock = AsyncMock()
+
         with patch("src.bot.bot.create_chat_invite_link", new=AsyncMock(return_value=invite_mock)), \
-             patch("src.bot.bot.send_document", new=AsyncMock()):
+             patch("src.bot.bot.send_message", new=send_msg_mock), \
+             patch("src.bot.bot.send_document", new=send_doc_mock):
             await process_successful_payment(mock_message)
+
+        # Verify service audit log post sent to channel
+        send_msg_mock.assert_called_once()
+        log_call_args = send_msg_mock.call_args.kwargs
+        assert log_call_args["chat_id"] in [settings.ADMIN_LOG_CHAT_ID, settings.VIP_CHANNEL_ID]
+        assert "123456789" in log_call_args["text"]
+        assert "test_charge_stars_777" in log_call_args["text"]
+        assert "sub_vip_30d" in log_call_args["text"]
+        assert "250 XTR" in log_call_args["text"]
+
+        # Verify CSV document sent
+        send_doc_mock.assert_called_once()
+        doc_call_args = send_doc_mock.call_args.kwargs
+        assert doc_call_args["chat_id"] == 123456789
+        assert doc_call_args["document"].filename == "leads_latest.csv"
 
         # Verify message sent to user contains invite link
         mock_message.answer.assert_called_once()
@@ -195,6 +222,65 @@ def test_bot_successful_payment():
 
     import asyncio
     asyncio.run(_test())
+
+
+def test_bot_test_invoice_command():
+    async def _test():
+        # Case 1: Unauthorized user
+        msg_unauth = AsyncMock()
+        msg_unauth.from_user.id = 11111
+        settings.ADMIN_USER_ID = 99999
+
+        await handle_test_invoice(msg_unauth)
+        msg_unauth.answer.assert_called_once_with("⛔ Команда доступна только администратору.")
+        assert not msg_unauth.answer_invoice.called
+
+        # Case 2: Authorized admin user
+        msg_auth = AsyncMock()
+        msg_auth.from_user.id = 99999
+        await handle_test_invoice(msg_auth)
+
+        msg_auth.answer_invoice.assert_called_once()
+        inv_kwargs = msg_auth.answer_invoice.call_args.kwargs
+        assert inv_kwargs["currency"] == "XTR"
+        assert inv_kwargs["provider_token"] == ""
+        assert inv_kwargs["prices"][0].amount == 1
+        assert "1 Star" in inv_kwargs["title"]
+
+    import asyncio
+    asyncio.run(_test())
+
+
+def test_scraper_get_or_build_leads_csv_cache():
+    async def _test():
+        # Clear cache first
+        _CSV_CACHE["data"] = None
+        _CSV_CACHE["timestamp"] = None
+
+        csv_bytes_1 = await get_or_build_leads_csv(force_refresh=True)
+        assert isinstance(csv_bytes_1, bytes)
+        csv_text_1 = csv_bytes_1.decode("utf-8")
+        assert "id,title,company,url,stack,budget,source,created_at" in csv_text_1
+
+        # Check cache populated
+        assert _CSV_CACHE["data"] is not None
+        assert _CSV_CACHE["timestamp"] is not None
+
+        # Second call should return cached bytes
+        csv_bytes_2 = await get_or_build_leads_csv(force_refresh=False)
+        assert csv_bytes_2 is csv_bytes_1
+
+    import asyncio
+    asyncio.run(_test())
+
+
+def test_seo_teaser_sanitizer():
+    raw = "Contact bob@startup.io or visit https://startup.io/careers/senior-dev to apply now!"
+    sanitized = sanitize_teaser_snippet(raw)
+    assert "bob@startup.io" not in sanitized
+    assert "[контакт скрыт]" in sanitized
+    assert "https://startup.io" not in sanitized
+    assert "[ссылка скрыта]" in sanitized
 
 
 def test_bot_invoices_xtr_currency():

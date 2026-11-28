@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Dict, List, Any
 from xml.sax.saxutils import escape
 
@@ -91,12 +92,34 @@ def generate_sitemap(pages: List[str], base_url: str) -> str:
     return "\n".join(xml_lines)
 
 
+def sanitize_teaser_snippet(text: str, max_len: int = 240) -> str:
+    """Sanitize snippet to strip emails and direct URLs, keeping teaser only."""
+    if not text:
+        return ""
+    # Mask emails
+    cleaned = re.sub(r'[\w\.-]+@[\w\.-]+\.\w+', '[контакт скрыт]', text)
+    # Mask URLs
+    cleaned = re.sub(r'https?://[^\s]+', '[ссылка скрыта]', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rsplit(' ', 1)[0] + '...'
+    return cleaned
+
+
 async def build_seo_pages():
     """Build programmatic SEO landing pages and sitemap.xml."""
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
-    all_leads = await fetch_all_leads()
+    raw_leads = await fetch_all_leads()
     bot_username = get_bot_username()
     base_url = "https://lead-radar.github.io"
+
+    # Prepare public teasers: sanitize text and strip direct contact URL completely
+    all_leads = []
+    for lead in raw_leads:
+        teaser = dict(lead)
+        teaser["raw_content"] = sanitize_teaser_snippet(lead.get("raw_content") or "")
+        teaser.pop("url", None)
+        all_leads.append(teaser)
 
     env = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)), autoescape=True)
     template = env.get_template("stack_page.html")

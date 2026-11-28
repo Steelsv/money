@@ -1,5 +1,6 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import Optional
+from typing import Optional, Union, Any
 
 
 class Settings(BaseSettings):
@@ -7,10 +8,26 @@ class Settings(BaseSettings):
     BOT_USERNAME: str = "EarnWithAlfaBot"
     PUBLIC_CHANNEL_ID: str = "@your_public_channel"
     VIP_CHANNEL_ID: str = "-1001234567890"
+    ADMIN_LOG_CHAT_ID: Optional[str] = None
+    ADMIN_USER_ID: Optional[int] = None
     WEBHOOK_URL: str = "https://lead-radar.onrender.com"
     WEBHOOK_SECRET: str = "change_me_random_string"
     STARS_PRICE_SUB: int = 250
     STARS_PRICE_CSV: int = 100
+
+    @field_validator("ADMIN_USER_ID", mode="before")
+    @classmethod
+    def parse_admin_id(cls, v: Any) -> Optional[int]:
+        if v is None or v == "":
+            return None
+        return int(v)
+
+    @field_validator("ADMIN_LOG_CHAT_ID", mode="before")
+    @classmethod
+    def parse_admin_log_chat(cls, v: Any) -> Optional[str]:
+        if not v:
+            return None
+        return str(v)
 
     model_config = SettingsConfigDict(
         env_file=".env",

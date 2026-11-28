@@ -1,7 +1,9 @@
 import asyncio
 import csv
+from datetime import datetime, timezone
 import hashlib
 import html
+import io
 import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
@@ -13,6 +15,13 @@ from src.db import get_connection, init_db
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 CSV_PATH = DATA_DIR / "leads_latest.csv"
+
+# 3-Hour In-Memory Cache for Leads CSV
+_CSV_CACHE: Dict[str, Any] = {
+    "data": None,
+    "timestamp": None,
+}
+CACHE_TTL_SECONDS = 3 * 3600
 
 # Target stack tags for detection & filtering
 STACK_KEYWORDS = {
@@ -321,9 +330,20 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
     return inserted_count
 
 
-async def export_latest_csv(limit: int = 500) -> Path:
-    """Export fresh ranked leads to data/leads_latest.csv."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+async def get_or_build_leads_csv(force_refresh: bool = False, limit: int = 500) -> bytes:
+    """Generate or return cached CSV export bytes with 3-hour in-memory TTL."""
+    global _CSV_CACHE
+    now = datetime.now(timezone.utc)
+
+    if (
+        not force_refresh
+        and _CSV_CACHE["data"] is not None
+        and _CSV_CACHE["timestamp"] is not None
+        and (now - _CSV_CACHE["timestamp"]).total_seconds() < CACHE_TTL_SECONDS
+    ):
+        return _CSV_CACHE["data"]
+
+    await init_db()
     conn = await get_connection()
     try:
         async with conn.execute(
@@ -339,20 +359,50 @@ async def export_latest_csv(limit: int = 500) -> Path:
     finally:
         await conn.close()
 
-    with open(CSV_PATH, mode="w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["id", "title", "company", "url", "stack", "budget", "source", "created_at"])
-        for row in rows:
-            writer.writerow([
-                row["id"],
-                row["title"],
-                row["company"],
-                row["url"],
-                row["stack"],
-                row["budget"],
-                row["source"],
-                row["created_at"],
-            ])
+    if not rows:
+        await save_leads_to_db(SEED_LEADS)
+        conn = await get_connection()
+        try:
+            async with conn.execute(
+                """
+                SELECT id, title, company, url, stack, budget, source, created_at
+                FROM leads
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        finally:
+            await conn.close()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["id", "title", "company", "url", "stack", "budget", "source", "created_at"])
+    for row in rows:
+        writer.writerow([
+            row["id"],
+            row["title"],
+            row["company"],
+            row["url"],
+            row["stack"],
+            row["budget"],
+            row["source"],
+            row["created_at"],
+        ])
+
+    csv_bytes = output.getvalue().encode("utf-8")
+    _CSV_CACHE["data"] = csv_bytes
+    _CSV_CACHE["timestamp"] = now
+    return csv_bytes
+
+
+async def export_latest_csv(limit: int = 500) -> Path:
+    """Export fresh ranked leads to data/leads_latest.csv using the cached builder."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    csv_bytes = await get_or_build_leads_csv(force_refresh=True, limit=limit)
+    with open(CSV_PATH, mode="wb") as f:
+        f.write(csv_bytes)
     return CSV_PATH
 
 

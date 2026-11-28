@@ -15,6 +15,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     FSInputFile,
+    BufferedInputFile,
     Update,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -22,6 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 
 from src.config import settings
 from src.db import get_connection, init_db
+from src.scraper import get_or_build_leads_csv
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -168,6 +170,24 @@ async def handle_paysupport(message: Message):
 
 
 # ---------------- Callbacks & Invoices ----------------
+@dp.message(Command("test_invoice"))
+async def handle_test_invoice(message: Message):
+    """Admin command to test full Stars payment cycle (1 Star)."""
+    user_id = message.from_user.id if message.from_user else 0
+    if not settings.ADMIN_USER_ID or user_id != settings.ADMIN_USER_ID:
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+
+    await message.answer_invoice(
+        title="Тестовый заказ Lead Radar (1 Star)",
+        description="Тестирование полного цикла оплаты: запись в БД, сервисный лог, VIP инвайт-ссылка и выгрузка CSV базы.",
+        payload="test_full_access_1star",
+        currency="XTR",
+        prices=[LabeledPrice(label="Тестовый доступ", amount=1)],
+        provider_token="",  # Required empty for Telegram Stars
+    )
+
+
 @dp.callback_query(F.data == "buy_sub")
 async def process_buy_sub(callback):
     """Send invoice for VIP subscription via Telegram Stars."""
@@ -206,7 +226,7 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
 
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: Message):
-    """Process payment, grant VIP invite link and send leads CSV."""
+    """Process payment, grant VIP invite link, send leads CSV, and emit audit log."""
     payment = message.successful_payment
     charge_id = payment.telegram_payment_charge_id
     payload = payment.invoice_payload
@@ -216,7 +236,7 @@ async def process_successful_payment(message: Message):
     logger.info(f"Successful payment! User: {user_id}, Charge: {charge_id}, Amount: {amount} {payment.currency}, Payload: {payload}")
 
     # Record in SQLite
-    days = 30 if "sub" in payload else None
+    days = 30 if ("sub" in payload or "test" in payload) else None
     await record_payment(
         user_id=user_id,
         charge_id=charge_id,
@@ -225,10 +245,29 @@ async def process_successful_payment(message: Message):
         days_valid=days,
     )
 
+    # 1. Audit log post to VIP_CHANNEL_ID / ADMIN_LOG_CHAT_ID
+    log_chat_id = settings.ADMIN_LOG_CHAT_ID or settings.VIP_CHANNEL_ID
+    log_text = (
+        f"🧾 <b>Новая оплата Telegram Stars:</b>\n"
+        f"• <b>User ID:</b> <code>{user_id}</code>\n"
+        f"• <b>Payload:</b> <code>{payload}</code>\n"
+        f"• <b>Сумма:</b> <code>{amount} {payment.currency}</code>\n"
+        f"• <b>Charge ID:</b> <code>{charge_id}</code>\n"
+        f"• <b>Время (UTC):</b> <code>{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}</code>"
+    )
+    try:
+        await bot.send_message(
+            chat_id=log_chat_id,
+            text=log_text,
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as e:
+        logger.error(f"Failed to send payment audit log to {log_chat_id}: {e}")
+
     success_msg = f"🎉 <b>Оплата успешно получена ({amount} Stars)!</b>\n\n"
 
-    # 1. VIP Subscription: create single-use invite link
-    if "sub" in payload:
+    # 2. VIP Subscription: create single-use invite link
+    if "sub" in payload or "test" in payload:
         try:
             invite = await bot.create_chat_invite_link(
                 chat_id=settings.VIP_CHANNEL_ID,
@@ -248,20 +287,19 @@ async def process_successful_payment(message: Message):
                 "Администратор уже уведомлен и добавит вас вручную: /paysupport\n\n"
             )
 
-    # 2. Also send leads_latest.csv if available
-    if CSV_PATH.exists():
-        try:
-            csv_file = FSInputFile(str(CSV_PATH), filename="leads_latest.csv")
+    # 3. Dynamic in-memory leads CSV export
+    try:
+        csv_bytes = await get_or_build_leads_csv()
+        if csv_bytes:
+            csv_file = BufferedInputFile(csv_bytes, filename="leads_latest.csv")
             await bot.send_document(
                 chat_id=user_id,
                 document=csv_file,
                 caption="📊 <b>Актуальный срез базы лидов в формате CSV</b>",
                 parse_mode=ParseMode.HTML,
             )
-        except Exception as e:
-            logger.error(f"Failed to send CSV file: {e}")
-    else:
-        logger.warning(f"CSV file not found at {CSV_PATH}")
+    except Exception as e:
+        logger.error(f"Failed to generate or send CSV file: {e}")
 
     await message.answer(success_msg, parse_mode=ParseMode.HTML)
 
