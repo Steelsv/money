@@ -12,6 +12,7 @@ from src.scraper import (
     compute_url_hash,
     get_or_build_leads_csv,
     is_vibecode_gig,
+    extract_bounty_amount,
     _CSV_CACHE,
 )
 from src.seo_builder import generate_sitemap, generate_robots_txt, get_bot_username, sanitize_teaser_snippet
@@ -528,6 +529,15 @@ def test_bot_invoices_xtr_currency():
     asyncio.run(_test())
 
 
+def test_extract_bounty_amount():
+    assert extract_bounty_amount("Fix auth bug ($100 bounty)") == "$100"
+    assert extract_bounty_amount("Need export script - $500") == "$500"
+    assert extract_bounty_amount("Solana smart contract [200 USDC]") == "200 USDC"
+    assert extract_bounty_amount("Arbitrum bridge reward: 500 USDT") == "500 USDT"
+    assert extract_bounty_amount("Bug bounty: $1,500 for critical RCE") == "$1,500"
+    assert extract_bounty_amount("No bounty specified here") is None
+
+
 def test_scraper_fetch_hn_algolia_and_github_bounty():
     from src.scraper import fetch_hn_algolia, fetch_github_bounty
     import asyncio
@@ -535,6 +545,7 @@ def test_scraper_fetch_hn_algolia_and_github_bounty():
 
     async def _test():
         mock_client = AsyncMock(spec=httpx.AsyncClient)
+        recorded_urls = []
 
         # Mock HN Algolia
         mock_hn_resp = MagicMock()
@@ -543,9 +554,14 @@ def test_scraper_fetch_hn_algolia_and_github_bounty():
             "hits": [
                 {
                     "objectID": "99901",
-                    "comment_text": "<p>Need a Python dev to build a Telegram bot &amp; web scraper. Budget: $1,500.</p>",
+                    "comment_text": "<p>SEEKING FREELANCER: Need a Python dev to build a Telegram bot &amp; web scraper. Budget: $1,500.</p>",
                     "author": "hn_founder",
-                }
+                },
+                {
+                    "objectID": "99902",
+                    "comment_text": "<p>Just replying to your comment about tech stack.</p>",
+                    "author": "random_user",
+                },
             ]
         }
 
@@ -559,11 +575,34 @@ def test_scraper_fetch_hn_algolia_and_github_bounty():
                     "html_url": "https://github.com/org/repo/issues/10",
                     "body": "Looking for help building automated pipeline",
                     "repository_url": "https://api.github.com/repos/org/repo",
-                }
+                    "comments": 2,
+                },
+                {
+                    "title": "Fix swap routing algorithm",
+                    "html_url": "https://github.com/crypto/defi/issues/11",
+                    "body": "Reward is 200 USDC upon merge",
+                    "repository_url": "https://api.github.com/repos/crypto/defi",
+                    "comments": 0,
+                },
+                {
+                    "title": "Popular issue ($500 bounty)",
+                    "html_url": "https://github.com/org/popular/issues/12",
+                    "body": "High competition issue",
+                    "repository_url": "https://api.github.com/repos/org/popular",
+                    "comments": 6,  # Should be excluded (comments >= 5)
+                },
+                {
+                    "title": "Deploy on test network faucet ($300 bounty)",
+                    "html_url": "https://github.com/org/testnet/issues/13",
+                    "body": "Testnet faucet script practice money",
+                    "repository_url": "https://api.github.com/repos/org/testnet",
+                    "comments": 1,  # Should be excluded (testnet/faucet/demo)
+                },
             ]
         }
 
         async def _mock_get(url, **kwargs):
+            recorded_urls.append(url)
             if "algolia" in url:
                 return mock_hn_resp
             elif "github.com" in url:
@@ -573,13 +612,22 @@ def test_scraper_fetch_hn_algolia_and_github_bounty():
         mock_client.get.side_effect = _mock_get
 
         hn_leads = await fetch_hn_algolia(mock_client)
+        # Verify numericFilters is in the Algolia URL
+        assert any("numericFilters=created_at_i>" in u for u in recorded_urls)
+        # Verify only the comment with SEEKING FREELANCER was included
         assert len(hn_leads) == 1
         assert hn_leads[0]["source"] == "hn_freelance"
         assert hn_leads[0]["is_vibecode_gig"] == 1
         assert "https://news.ycombinator.com/item?id=99901" in hn_leads[0]["url"]
 
         gh_leads = await fetch_github_bounty(mock_client)
-        assert len(gh_leads) == 1
+        # Verify GitHub URL searches with dollar sign
+        assert any("label:bounty" in u and "$" in u for u in recorded_urls)
+        # Verify 4 items -> 2 accepted, 2 excluded (comments >= 5 and testnet/faucet)
+        assert len(gh_leads) == 2
+        # Verify extracted budgets
+        assert gh_leads[0]["budget"] == "$250"
+        assert gh_leads[1]["budget"] == "200 USDC"
         assert gh_leads[0]["source"] == "github_bounty"
         assert gh_leads[0]["is_vibecode_gig"] == 1
         assert gh_leads[0]["url"] == "https://github.com/org/repo/issues/10"

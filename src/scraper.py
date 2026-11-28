@@ -1,6 +1,6 @@
 import asyncio
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import hashlib
 import html
 import io
@@ -76,6 +76,34 @@ CORPORATE_EXCLUSIONS = [
     r"/\s*yr\b",
     r"\bsalary\b",
 ]
+
+BOUNTY_STOP_WORDS = [
+    "demo",
+    "test network",
+    "testnet",
+    "practice money",
+    "faucet",
+    "not funded yet",
+]
+
+
+def extract_bounty_amount(text: str) -> Optional[str]:
+    """Extract real monetary amount ($100, $500, 200 USDC, 500 USDT) from text."""
+    if not text:
+        return None
+    # 1. $100, $1,500, $500.00, $10k
+    m = re.search(r"(\$\s*[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?(?:\s*[kK])?)", text)
+    if m:
+        return re.sub(r"\s+", "", m.group(1))
+    # 2. 200 USDC, 500 USDT, 100 USD
+    m = re.search(r"\b([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?\s*(?:USDC|USDT|USD))\b", text, re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    # 3. 100$, 500$
+    m = re.search(r"([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?\s*\$)", text)
+    if m:
+        return re.sub(r"\s+", "", m.group(1))
+    return None
 
 VIBECODE_KEYWORDS = PROJECT_TITLE_KEYWORDS
 
@@ -408,7 +436,8 @@ async def fetch_arbeitnow(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
 
 async def fetch_hn_algolia(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
     """Fetch direct freelance queries from Hacker News Algolia comments API."""
-    url = 'https://hn.algolia.com/api/v1/search_by_date?query="SEEKING+FREELANCER"&tags=comment&hitsPerPage=20'
+    timestamp_14_days_ago = int((datetime.now(timezone.utc) - timedelta(days=14)).timestamp())
+    url = f'https://hn.algolia.com/api/v1/search_by_date?query="SEEKING+FREELANCER"&tags=comment&numericFilters=created_at_i>{timestamp_14_days_ago}&hitsPerPage=20'
     leads = []
     headers = {"User-Agent": "LeadRadarBot/1.0"}
     try:
@@ -420,6 +449,8 @@ async def fetch_hn_algolia(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
                 raw_comment = h.get("comment_text") or ""
                 comment = clean_html(raw_comment)
                 if not cid or not comment:
+                    continue
+                if "SEEKING FREELANCER" not in comment:
                     continue
                 author = h.get("author") or "HN Client"
                 first_line = comment.split(".")[0].strip()
@@ -446,7 +477,7 @@ async def fetch_hn_algolia(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
 
 async def fetch_github_bounty(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
     """Fetch open paid bounty issues from GitHub Issues API."""
-    url = "https://api.github.com/search/issues?q=label:bounty+state:open+is:issue&sort=created&order=desc&per_page=15"
+    url = 'https://api.github.com/search/issues?q=label:bounty+state:open+is:issue+"$"&sort=created&order=desc&per_page=20'
     leads = []
     headers = {
         "User-Agent": "LeadRadarBot/1.0",
@@ -460,13 +491,23 @@ async def fetch_github_bounty(client: httpx.AsyncClient) -> List[Dict[str, Any]]
         if resp.status_code == 200:
             items = resp.json().get("items", [])
             for item in items:
+                comments_count = item.get("comments", 0)
+                if comments_count >= 5:
+                    continue
+
                 title = item.get("title", "").strip()
                 job_url = item.get("html_url", "").strip()
                 body = clean_html(item.get("body") or "")
                 repo_url = item.get("repository_url", "")
                 company = repo_url.split("/repos/")[-1] if "/repos/" in repo_url else "GitHub Project"
+
+                check_text = f"{company} {title} {body}".lower()
+                if any(stop_word in check_text for stop_word in BOUNTY_STOP_WORDS):
+                    continue
+
                 matched_stack = detect_stack(title, body)
-                budget = normalize_budget(None, matched_stack)
+                real_budget = extract_bounty_amount(title) or extract_bounty_amount(body)
+                budget = real_budget if real_budget else normalize_budget(None, matched_stack)
                 vibe_flag = 1 if is_vibecode_gig(title, text=body, budget=budget, source="github_bounty") else 0
                 leads.append({
                     "title": title,
