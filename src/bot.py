@@ -281,10 +281,11 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Lead Radar Telegram Stars Bot", lifespan=lifespan)
 
 
+@app.get("/")
 @app.get("/health")
 async def health_check():
     """Healthcheck endpoint for monitoring / Render keep-alive."""
-    return {"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat()}
+    return {"status": "ok", "service": "lead-radar", "timestamp": datetime.now(timezone.utc).isoformat()}
 
 
 @app.post("/webhook")
