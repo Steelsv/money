@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://steelsv.github.io/money/sitemap.xml

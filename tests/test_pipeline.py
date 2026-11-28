@@ -11,10 +11,11 @@ from src.scraper import (
     normalize_budget,
     compute_url_hash,
     get_or_build_leads_csv,
+    is_vibecode_gig,
     _CSV_CACHE,
 )
-from src.seo_builder import generate_sitemap, get_bot_username, sanitize_teaser_snippet
-from src.publisher import build_teaser_text, build_teaser_keyboard
+from src.seo_builder import generate_sitemap, generate_robots_txt, get_bot_username, sanitize_teaser_snippet
+from src.publisher import build_teaser_text, build_teaser_keyboard, build_vibecode_pitch_text
 from src.bot import (
     app,
     process_pre_checkout,
@@ -63,7 +64,38 @@ def test_scraper_url_hash_deduplication():
     assert hash1 == hashlib.sha256(url1.strip().encode("utf-8")).hexdigest()
 
 
+def test_scraper_is_vibecode_gig():
+    assert is_vibecode_gig("Need a Telegram bot developer for crypto project")
+    assert is_vibecode_gig("Python script for web scraping and data extraction")
+    assert is_vibecode_gig("FastAPI MVP landing backend for AI startup")
+    assert is_vibecode_gig("Autonomous AI Agent workflow with LangGraph")
+    assert is_vibecode_gig("Webhook integration and automation pipeline")
+    # Negative cases
+    assert not is_vibecode_gig("Manual Financial Auditor", "Corporate accounting in SAP")
+    assert not is_vibecode_gig("Senior Java Architect", "Enterprise banking monolith maintenance")
+
+
 # ---------------- SEO Builder Tests ----------------
+def test_seo_robots_txt():
+    robots = generate_robots_txt("https://steelsv.github.io/money/sitemap.xml")
+    assert "User-agent: *" in robots
+    assert "Allow: /" in robots
+    assert "Sitemap: https://steelsv.github.io/money/sitemap.xml" in robots
+
+
+def test_publisher_vibecode_pitch_text():
+    lead = {
+        "title": "Need a Telegram Bot for Automated Lead Gen",
+        "source": "reddit_forhire",
+        "url": "https://reddit.com/r/forhire/comments/example",
+        "budget": "$1,500 - $3,000",
+    }
+    pitch = build_vibecode_pitch_text(lead)
+    assert "@EarnWithAlfaBot" in pitch
+    assert "https://steelsv.github.io/money/" in pitch
+    assert "working prototype within 24-48 hours" in pitch
+    assert "Need a Telegram Bot for Automated Lead Gen" in pitch
+    assert "https://reddit.com/r/forhire/comments/example" in pitch
 def test_seo_sitemap_generation():
     pages = ["index.html", "python-remote-contracts.html", "rust-b2b-gigs.html"]
     base_url = "https://lead-radar.github.io"

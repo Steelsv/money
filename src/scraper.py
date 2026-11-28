@@ -33,6 +33,30 @@ STACK_KEYWORDS = {
     "typescript": [r"\btypescript\b", r"\bts\b", r"\breact\b", r"\bnext\.?js\b", r"\bvue\b", r"\bangular\b", r"\bfrontend\b", r"front-end", r"\bfullstack\b", r"full-stack"],
 }
 
+VIBECODE_KEYWORDS = [
+    r"\btelegram\b",
+    r"\bbot\b",
+    r"\bscraper\b",
+    r"\bscraping\b",
+    r"\bautomation\b",
+    r"\bmvp\b",
+    r"\blanding\b",
+    r"\bfastapi\b",
+    r"\bpython script\b",
+    r"\bai agent\b",
+    r"\bwebhook\b",
+    r"\bworkflow\b",
+]
+
+
+def is_vibecode_gig(title: str, text: str = "") -> bool:
+    """Check if task matches freelance vibecoding/automation keywords."""
+    combined = f"{title} {text}".lower()
+    for pattern in VIBECODE_KEYWORDS:
+        if re.search(pattern, combined):
+            return True
+    return False
+
 DEFAULT_BUDGETS = {
     "rust": "$130,000 - $190,000 / yr ($80 - $130 / hr)",
     "ai": "$140,000 - $210,000 / yr ($85 - $140 / hr)",
@@ -290,9 +314,93 @@ async def fetch_arbeitnow(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
                     "budget": budget,
                     "source": "arbeitnow",
                     "raw_content": description[:1000],
+                    "is_vibecode_gig": 1 if is_vibecode_gig(title, description) else 0,
                 })
     except Exception as e:
         print(f"[scraper] Info: Arbeitnow skipped ({e})")
+    return leads
+
+
+async def fetch_reddit_feed(client: httpx.AsyncClient, subreddit: str) -> List[Dict[str, Any]]:
+    """Fetch freelance gig posts from open Reddit RSS/JSON feeds."""
+    url = f"https://www.reddit.com/r/{subreddit}/.rss"
+    leads = []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadRadarBot/1.0 (by steelsv)"
+    }
+    try:
+        resp = await client.get(url, headers=headers, timeout=6.0, follow_redirects=True)
+        if resp.status_code == 200:
+            feed = feedparser.parse(resp.text)
+            for entry in feed.entries:
+                title = getattr(entry, "title", "").strip()
+                # Skip posts from users looking for work ("for hire") to focus on paid client gigs ("hiring")
+                if "[for hire]" in title.lower():
+                    continue
+
+                job_url = getattr(entry, "link", "").strip()
+                summary = clean_html(getattr(entry, "summary", "") or getattr(entry, "description", ""))
+                if not job_url or not title:
+                    continue
+
+                matched_stack = detect_stack(title, summary)
+                budget = normalize_budget(None, matched_stack)
+                vibe_flag = 1 if is_vibecode_gig(title, summary) else 0
+
+                leads.append({
+                    "title": title,
+                    "company": f"Reddit r/{subreddit}",
+                    "url": job_url,
+                    "url_hash": compute_url_hash(job_url),
+                    "stack": ", ".join(matched_stack) if matched_stack else "python, backend",
+                    "budget": budget,
+                    "source": f"reddit_{subreddit}",
+                    "raw_content": summary[:1000],
+                    "is_vibecode_gig": vibe_flag,
+                })
+    except Exception as e:
+        print(f"[scraper] Info: Reddit r/{subreddit} feed skipped ({e})")
+    return leads
+
+
+async def fetch_weworkremotely(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
+    """Fetch remote freelance and contract dev jobs from WeWorkRemotely RSS."""
+    url = "https://weworkremotely.com/categories/remote-programming-jobs.rss"
+    leads = []
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadRadar/1.0"}
+    try:
+        resp = await client.get(url, headers=headers, timeout=6.0, follow_redirects=True)
+        if resp.status_code == 200:
+            feed = feedparser.parse(resp.text)
+            for entry in feed.entries:
+                title = getattr(entry, "title", "").strip()
+                job_url = getattr(entry, "link", "").strip()
+                description = clean_html(getattr(entry, "description", ""))
+                company = "WWR Partner"
+                if ":" in title:
+                    parts = title.split(":", 1)
+                    company, title = parts[0].strip(), parts[1].strip()
+
+                matched_stack = detect_stack(title, description)
+                if not matched_stack or not job_url:
+                    continue
+
+                budget = normalize_budget(None, matched_stack)
+                vibe_flag = 1 if is_vibecode_gig(title, description) else 0
+
+                leads.append({
+                    "title": title,
+                    "company": company,
+                    "url": job_url,
+                    "url_hash": compute_url_hash(job_url),
+                    "stack": ", ".join(matched_stack),
+                    "budget": budget,
+                    "source": "weworkremotely",
+                    "raw_content": description[:1000],
+                    "is_vibecode_gig": vibe_flag,
+                })
+    except Exception as e:
+        print(f"[scraper] Info: WWR skipped ({e})")
     return leads
 
 
@@ -305,11 +413,15 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
     conn = await get_connection()
     try:
         for lead in leads:
+            vibe_flag = lead.get("is_vibecode_gig")
+            if vibe_flag is None:
+                vibe_flag = 1 if is_vibecode_gig(lead["title"], lead.get("raw_content", "")) else 0
+
             cursor = await conn.execute(
                 """
                 INSERT OR IGNORE INTO leads (
-                    title, company, url, url_hash, stack, budget, source, raw_content
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     lead["title"],
@@ -320,6 +432,7 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
                     lead["budget"],
                     lead["source"],
                     lead["raw_content"],
+                    vibe_flag,
                 ),
             )
             if cursor.rowcount > 0:
@@ -416,6 +529,9 @@ async def scrape_and_update() -> Dict[str, Any]:
             fetch_lobsters(client),
             fetch_remotive(client),
             fetch_arbeitnow(client),
+            fetch_reddit_feed(client, "forhire"),
+            fetch_reddit_feed(client, "freelance_forhire"),
+            fetch_weworkremotely(client),
             return_exceptions=True,
         )
 

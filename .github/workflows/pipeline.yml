@@ -34,6 +34,7 @@ jobs:
           BOT_USERNAME: ${{ secrets.BOT_USERNAME }}
           PUBLIC_CHANNEL_ID: ${{ secrets.PUBLIC_CHANNEL_ID }}
           VIP_CHANNEL_ID: ${{ secrets.VIP_CHANNEL_ID }}
+          ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
         run: |
@@ -45,6 +46,7 @@ jobs:
           BOT_USERNAME: ${{ secrets.BOT_USERNAME }}
           PUBLIC_CHANNEL_ID: ${{ secrets.PUBLIC_CHANNEL_ID }}
           VIP_CHANNEL_ID: ${{ secrets.VIP_CHANNEL_ID }}
+          ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
         run: |
@@ -56,10 +58,30 @@ jobs:
           BOT_USERNAME: ${{ secrets.BOT_USERNAME }}
           PUBLIC_CHANNEL_ID: ${{ secrets.PUBLIC_CHANNEL_ID }}
           VIP_CHANNEL_ID: ${{ secrets.VIP_CHANNEL_ID }}
+          ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
         run: |
           python3 -m src.seo_builder
+
+      - name: Ping IndexNow API
+        run: |
+          curl -s -X POST "https://api.indexnow.org/indexnow" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            -d '{
+              "host": "steelsv.github.io",
+              "key": "9f8b4c2a1e7d3f5b0a9c8e7d6b5a4f3e",
+              "keyLocation": "https://steelsv.github.io/money/9f8b4c2a1e7d3f5b0a9c8e7d6b5a4f3e.txt",
+              "urlList": [
+                "https://steelsv.github.io/money/index.html",
+                "https://steelsv.github.io/money/python-remote-contracts.html",
+                "https://steelsv.github.io/money/ai-remote-contracts.html",
+                "https://steelsv.github.io/money/backend-remote-contracts.html",
+                "https://steelsv.github.io/money/devops-remote-contracts.html",
+                "https://steelsv.github.io/money/rust-remote-contracts.html",
+                "https://steelsv.github.io/money/typescript-remote-contracts.html"
+              ]
+            }' || true
 
       - name: Commit and push updated leads and docs
         run: |

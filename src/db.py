@@ -26,9 +26,18 @@ async def init_db():
                 source TEXT,
                 raw_content TEXT,
                 posted INTEGER DEFAULT 0,
+                is_vibecode_gig INTEGER DEFAULT 0,
+                admin_notified INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # Safe migrations for existing databases
+        for col, col_type in [("is_vibecode_gig", "INTEGER DEFAULT 0"), ("admin_notified", "INTEGER DEFAULT 0")]:
+            try:
+                await db.execute(f"ALTER TABLE leads ADD COLUMN {col} {col_type}")
+            except Exception:
+                pass
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS payments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

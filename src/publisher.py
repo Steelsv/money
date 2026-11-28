@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import html
 import logging
 from typing import List, Dict, Any
 
@@ -13,6 +14,34 @@ from src.db import get_connection
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+
+def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
+    """Format pitch notification for ADMIN_USER_ID with ready-to-send English pitch."""
+    title = lead.get("title", "Freelance Task")
+    source = lead.get("source") or "radar"
+    url = lead.get("url", "")
+    budget = lead.get("budget") or "Negotiable / Market"
+
+    pitch_template = (
+        f"Hi! I saw your post regarding \"{title}\" and I'd love to help you build a working prototype within 24-48 hours.\n\n"
+        f"I specialize in rapid MVP engineering, Telegram bots, web scrapers, and automated API workflows (FastAPI/Python/AI Agents).\n\n"
+        f"Portfolio & live cases:\n"
+        f"• Production Telegram Bot: @EarnWithAlfaBot\n"
+        f"• Curated Tech Gigs & Contracts: https://steelsv.github.io/money/\n\n"
+        f"Let me know if you'd like to see a quick demo or review architecture options."
+    )
+
+    text = (
+        f"🎯 <b>[Vibecoding Opportunity] Новый заказ!</b>\n\n"
+        f"💼 <b>Задача:</b> {html.escape(title)}\n"
+        f"📡 <b>Источник:</b> {html.escape(source)}\n"
+        f"💰 <b>Бюджет:</b> {html.escape(budget)}\n"
+        f"🔗 <b>Прямая ссылка:</b>\n{url}\n\n"
+        f"📝 <b>Шаблон питча (English):</b>\n"
+        f"<code>{html.escape(pitch_template)}</code>"
+    )
+    return text
 
 
 def build_teaser_text(lead: Dict[str, Any]) -> str:
@@ -86,6 +115,26 @@ async def fetch_unposted_leads(limit: int = 5) -> List[Dict[str, Any]]:
         await conn.close()
 
 
+async def fetch_unnotified_vibecode_leads(limit: int = 10) -> List[Dict[str, Any]]:
+    """Fetch new vibecoding gigs that haven't been alerted to ADMIN_USER_ID."""
+    conn = await get_connection()
+    try:
+        async with conn.execute(
+            """
+            SELECT id, title, company, url, stack, budget, source, raw_content, is_vibecode_gig
+            FROM leads
+            WHERE is_vibecode_gig = 1 AND admin_notified = 0
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+    finally:
+        await conn.close()
+
+
 async def mark_lead_posted(lead_id: int):
     """Mark lead as posted in SQLite database."""
     conn = await get_connection()
@@ -96,20 +145,55 @@ async def mark_lead_posted(lead_id: int):
         await conn.close()
 
 
+async def mark_lead_admin_notified(lead_id: int):
+    """Mark lead as alerted to admin in SQLite database."""
+    conn = await get_connection()
+    try:
+        await conn.execute("UPDATE leads SET admin_notified = 1 WHERE id = ?", (lead_id,))
+        await conn.commit()
+    finally:
+        await conn.close()
+
+
 async def publish_leads(dry_run: bool = False, limit: int = 5):
-    """Publish unposted leads to public and VIP channels."""
+    """Publish unposted leads to public and VIP channels, and notify admin of vibecode gigs."""
     leads = await fetch_unposted_leads(limit=limit)
-    if not leads:
-        logger.info("No unposted leads found.")
+    vibe_leads = await fetch_unnotified_vibecode_leads(limit=10) if settings.ADMIN_USER_ID else []
+
+    if not leads and not vibe_leads:
+        logger.info("No unposted leads or vibecode alerts found.")
         return
 
-    logger.info(f"Found {len(leads)} unposted leads to publish. Dry-run: {dry_run}")
+    logger.info(f"Found {len(leads)} unposted leads, {len(vibe_leads)} vibecode alerts. Dry-run: {dry_run}")
 
     bot = None
     if not dry_run:
         bot = Bot(token=settings.BOT_TOKEN)
 
     try:
+        # 1. Notify Admin directly of vibecoding / freelance gigs
+        if vibe_leads and settings.ADMIN_USER_ID:
+            for vlead in vibe_leads:
+                vlead_id = vlead["id"]
+                pitch_msg = build_vibecode_pitch_text(vlead)
+                if dry_run:
+                    logger.info(f"[DRY-RUN] Would notify ADMIN ({settings.ADMIN_USER_ID}) of vibecode gig #{vlead_id}")
+                    continue
+
+                try:
+                    await bot.send_message(
+                        chat_id=settings.ADMIN_USER_ID,
+                        text=pitch_msg,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                    await mark_lead_admin_notified(vlead_id)
+                    logger.info(f"Notified ADMIN ({settings.ADMIN_USER_ID}) of vibecode gig #{vlead_id}")
+                    await asyncio.sleep(1)
+                except Exception as e:
+                    logger.error(f"Failed to notify admin of vibecode gig #{vlead_id}: {e}")
+
+        # 2. Publish regular leads to public and VIP channels
         for lead in leads:
             lead_id = lead["id"]
             teaser_text = build_teaser_text(lead)

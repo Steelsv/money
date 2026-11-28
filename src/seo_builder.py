@@ -70,6 +70,15 @@ async def fetch_all_leads() -> List[Dict[str, Any]]:
         await conn.close()
 
 
+INDEXNOW_KEY = "9f8b4c2a1e7d3f5b0a9c8e7d6b5a4f3e"
+DEFAULT_BASE_URL = "https://steelsv.github.io/money"
+
+
+def generate_robots_txt(sitemap_url: str = f"{DEFAULT_BASE_URL}/sitemap.xml") -> str:
+    """Generate robots.txt directing web crawlers to the sitemap."""
+    return f"User-agent: *\nAllow: /\n\nSitemap: {sitemap_url}\n"
+
+
 def generate_sitemap(pages: List[str], base_url: str) -> str:
     """Generate valid XML sitemap with lastmod."""
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -107,11 +116,11 @@ def sanitize_teaser_snippet(text: str, max_len: int = 240) -> str:
 
 
 async def build_seo_pages():
-    """Build programmatic SEO landing pages and sitemap.xml."""
+    """Build programmatic SEO landing pages, robots.txt, IndexNow key, and sitemap.xml."""
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     raw_leads = await fetch_all_leads()
     bot_username = get_bot_username()
-    base_url = "https://lead-radar.github.io"
+    base_url = DEFAULT_BASE_URL
 
     # Prepare public teasers: sanitize text and strip direct contact URL completely
     all_leads = []
@@ -173,11 +182,20 @@ async def build_seo_pages():
     sitemap_content = generate_sitemap(generated_pages, base_url)
     (DOCS_DIR / "sitemap.xml").write_text(sitemap_content, encoding="utf-8")
 
+    # 4. Build robots.txt
+    robots_content = generate_robots_txt(f"{base_url}/sitemap.xml")
+    (DOCS_DIR / "robots.txt").write_text(robots_content, encoding="utf-8")
+
+    # 5. Build IndexNow Key verification file
+    (DOCS_DIR / f"{INDEXNOW_KEY}.txt").write_text(INDEXNOW_KEY, encoding="utf-8")
+
     return {
         "pages_count": len(generated_pages),
         "pages": generated_pages,
         "docs_dir": str(DOCS_DIR),
         "total_leads_used": len(all_leads),
+        "robots_txt": str(DOCS_DIR / "robots.txt"),
+        "indexnow_key": INDEXNOW_KEY,
     }
 
 

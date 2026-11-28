@@ -26,3 +26,4 @@ Thumbs.db
 # Data exports & private contacts
 data/*.csv
 data/leads_latest.csv
+MARKETING_POSTS.md
