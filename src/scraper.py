@@ -86,6 +86,43 @@ BOUNTY_STOP_WORDS = [
     "not funded yet",
 ]
 
+RU_FREELANCE_SOURCES = {"fl_ru", "habr_freelance", "weblancer", "kwork"}
+
+RU_VIBECODE_KEYWORDS = [
+    r"\bбот\w*",
+    r"\btelegram\b",
+    r"\bтелеграм\w*",
+    r"\bпарсер\w*",
+    r"\bпарсинг\w*",
+    r"\bскрипт\w*",
+    r"\bpython\b",
+    r"\bавтоматизаци\w*",
+    r"\bлендинг\w*",
+    r"\bсайт\w*",
+    r"\bmvp\b",
+    r"\bapi\b",
+    r"\bнейросет\w*",
+    r"\bai\b",
+    r"\bии\b",
+    r"\bfastapi\b",
+    r"\bвебхук\w*",
+]
+
+
+def extract_ru_budget(text: str) -> Optional[str]:
+    """Extract real RUB/USD/EUR budget from Russian freelance task text."""
+    if not text:
+        return None
+    m = re.search(
+        r"([1-9][0-9\s\u00a0.,]*\s*(?:₽|руб\.?|RUB|\$|USD|€|EUR))",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        val = re.sub(r"\s+", " ", m.group(1).replace("\u00a0", " ")).strip()
+        return val
+    return extract_bounty_amount(text)
+
 
 def extract_bounty_amount(text: str) -> Optional[str]:
     """Extract real monetary amount ($100, $500, 200 USDC, 500 USDT) from text."""
@@ -154,6 +191,14 @@ def is_vibecode_gig(
     # 1. GitHub Bounty leads (passed corporate exclusions)
     if "github_bounty" in source_lower:
         return True
+
+    # 2. Russian freelance exchanges (fl_ru, habr_freelance, weblancer, kwork)
+    if source_lower in RU_FREELANCE_SOURCES:
+        combined_ru = f"{title} {text}".lower()
+        for pat in RU_VIBECODE_KEYWORDS:
+            if re.search(pat, combined_ru, re.IGNORECASE):
+                return True
+        return False
 
     # 2. HN Freelance comments
     if "hn_freelance" in source_lower:
@@ -568,6 +613,46 @@ async def fetch_weworkremotely(client: httpx.AsyncClient) -> List[Dict[str, Any]
     return leads
 
 
+async def fetch_fl_ru(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
+    """Fetch live Russian freelance orders from FL.ru official RSS feed."""
+    url = "https://www.fl.ru/rss/all.xml"
+    leads = []
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadRadar/1.0"}
+    try:
+        resp = await client.get(url, headers=headers, timeout=10.0, follow_redirects=True)
+        if resp.status_code == 200:
+            feed = feedparser.parse(resp.text)
+            for entry in feed.entries:
+                raw_title = clean_html(getattr(entry, "title", ""))
+                job_url = getattr(entry, "link", "").strip()
+                description = clean_html(getattr(entry, "description", ""))
+                if not raw_title or not job_url:
+                    continue
+
+                budget = extract_ru_budget(raw_title) or extract_ru_budget(description) or "Договорная"
+                title = re.sub(r"\s*\([^)]*(?:Бюджет:|для всех)[^)]*\)\s*$", "", raw_title).strip() or raw_title
+
+                if not is_vibecode_gig(title, text=description, budget=budget, source="fl_ru"):
+                    continue
+
+                matched_stack = detect_stack(title, description)
+                leads.append({
+                    "title": title,
+                    "company": "FL.ru Заказчик",
+                    "url": job_url,
+                    "url_hash": compute_url_hash(job_url),
+                    "stack": ", ".join(matched_stack) if matched_stack else "python, automation",
+                    "budget": budget,
+                    "source": "fl_ru",
+                    "raw_content": description[:1000],
+                    "is_vibecode_gig": 1,
+                    "posted": 1,
+                })
+    except Exception as e:
+        print(f"[scraper] Info: FL.ru skipped ({e})")
+    return leads
+
+
 async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
     """Save scraped leads with sha256 url deduplication to SQLite."""
     if not leads:
@@ -581,11 +666,14 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
             if vibe_flag is None:
                 vibe_flag = 1 if is_vibecode_gig(lead["title"], lead.get("raw_content", ""), budget=lead.get("budget", ""), source=lead.get("source", "")) else 0
 
+            source = lead.get("source", "")
+            posted_flag = lead.get("posted", 1 if source in RU_FREELANCE_SOURCES else 0)
+
             cursor = await conn.execute(
                 """
                 INSERT OR IGNORE INTO leads (
-                    title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig, posted
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     lead["title"],
@@ -594,9 +682,10 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
                     lead["url_hash"],
                     lead["stack"],
                     lead["budget"],
-                    lead["source"],
+                    source,
                     lead["raw_content"],
                     vibe_flag,
+                    posted_flag,
                 ),
             )
             if cursor.rowcount > 0:
@@ -696,6 +785,7 @@ async def scrape_and_update() -> Dict[str, Any]:
             fetch_hn_algolia(client),
             fetch_github_bounty(client),
             fetch_weworkremotely(client),
+            fetch_fl_ru(client),
             return_exceptions=True,
         )
 

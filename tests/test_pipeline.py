@@ -13,14 +13,24 @@ from src.scraper import (
     get_or_build_leads_csv,
     is_vibecode_gig,
     extract_bounty_amount,
+    extract_ru_budget,
+    fetch_fl_ru,
+    save_leads_to_db,
     _CSV_CACHE,
 )
-from src.seo_builder import generate_sitemap, generate_robots_txt, get_bot_username, sanitize_teaser_snippet
+from src.seo_builder import (
+    generate_sitemap,
+    generate_robots_txt,
+    get_bot_username,
+    sanitize_teaser_snippet,
+    fetch_all_leads as seo_fetch_all_leads,
+)
 from src.publisher import (
     build_teaser_text,
     build_teaser_keyboard,
     build_vibecode_pitch_text,
     publish_leads,
+    fetch_unposted_leads,
     load_sent_hashes,
     save_sent_hashes,
 )
@@ -871,5 +881,102 @@ def test_scraper_fetch_hn_algolia_and_github_bounty():
         assert gh_leads[0]["source"] == "github_bounty"
         assert gh_leads[0]["is_vibecode_gig"] == 1
         assert gh_leads[0]["url"] == "https://github.com/org/repo/issues/10"
+
+    asyncio.run(_test())
+
+
+def test_ru_freelance_budget_and_filter():
+    assert extract_ru_budget("Нужен бот (Бюджет: 50 000 &#8381;, для всех)") is None
+    assert extract_ru_budget("Нужен бот (Бюджет: 50 000 ₽, для всех)") == "50 000 ₽"
+    assert extract_ru_budget("Парсер сайта за 15000 руб.") == "15000 руб."
+    assert extract_ru_budget("Лендинг без бюджета") is None
+
+    # RU vibecode filter
+    assert is_vibecode_gig("Разработать Telegram бота на Python", source="fl_ru")
+    assert is_vibecode_gig("Сделать парсинг маркетплейсов", text="Через API и FastAPI", source="fl_ru")
+    assert is_vibecode_gig("Автоматизация воронки с ИИ", text="Интеграция нейросети и вебхуков", source="habr_freelance")
+    assert is_vibecode_gig("Быстрый MVP лендинг", source="weblancer")
+    assert not is_vibecode_gig("Дизайн визитки в CorelDraw", text="Нужен макет для печати", source="fl_ru")
+    assert not is_vibecode_gig("Водитель на доставку", text="Развоз по городу", source="fl_ru")
+
+
+def test_ru_pitch_template_and_routing_isolation(tmp_path, monkeypatch):
+    import asyncio
+    import httpx
+
+    test_sent_file = tmp_path / "sent_hashes_ru.json"
+    monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+
+    async def _test():
+        await init_db()
+        conn = await get_connection()
+        try:
+            await conn.execute("DELETE FROM leads")
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>FL.ru</title>
+          <item>
+            <title>Нужен Telegram бот для заявок (Бюджет: 25 000 &#8381;, для всех)</title>
+            <link>https://www.fl.ru/projects/999001/bot.html</link>
+            <description>Требуется бот на Python и FastAPI с вебхуком.</description>
+          </item>
+          <item>
+            <title>Парсер товаров с сайта (для всех)</title>
+            <link>https://www.fl.ru/projects/999002/parser.html</link>
+            <description>Сбор каталога в CSV.</description>
+          </item>
+          <item>
+            <title>Нарисовать логотип кофейни (Бюджет: 3 000 &#8381;, для всех)</title>
+            <link>https://www.fl.ru/projects/999003/logo.html</link>
+            <description>Векторная графика.</description>
+          </item>
+        </channel></rss>"""
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = rss_xml
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get = AsyncMock(return_value=mock_resp)
+
+        fl_leads = await fetch_fl_ru(mock_client)
+        assert len(fl_leads) == 2
+        assert fl_leads[0]["title"] == "Нужен Telegram бот для заявок"
+        assert fl_leads[0]["budget"] == "25 000 ₽"
+        assert fl_leads[0]["source"] == "fl_ru"
+        assert fl_leads[0]["is_vibecode_gig"] == 1
+        assert fl_leads[1]["budget"] == "Договорная"
+        assert "/ yr" not in fl_leads[1]["budget"]
+
+        # Verify RU pitch text
+        pitch = build_vibecode_pitch_text(fl_leads[0])
+        assert "Здравствуйте! Увидел вашу задачу" in pitch
+        assert "@EarnWithAlfaBot" in pitch
+        assert "24–48 часов" in pitch
+        assert "Шаблон отклика (RU)" in pitch
+
+        # Save to DB and verify strict isolation from public/VIP and SEO site
+        await save_leads_to_db(fl_leads)
+        assert await fetch_unposted_leads(limit=10) == []
+        assert await seo_fetch_all_leads() == []
+
+        # Verify publish_leads sends RU leads ONLY to ADMIN_USER_ID DM
+        mock_send_msg = AsyncMock()
+        mock_bot_instance = AsyncMock()
+        mock_bot_instance.send_message = mock_send_msg
+        mock_bot_instance.session.close = AsyncMock()
+
+        with patch("src.publisher.Bot", return_value=mock_bot_instance), \
+             patch("src.publisher.settings.ADMIN_USER_ID", 123456), \
+             patch("src.publisher.settings.PUBLIC_CHANNEL_ID", "@public"), \
+             patch("src.publisher.settings.VIP_CHANNEL_ID", "@vip"):
+            await publish_leads(dry_run=False, limit=5)
+
+        assert mock_send_msg.call_count == 2
+        for call in mock_send_msg.call_args_list:
+            assert call.kwargs["chat_id"] == 123456
+            assert "Здравствуйте! Увидел вашу задачу" in call.kwargs["text"]
 
     asyncio.run(_test())

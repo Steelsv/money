@@ -54,13 +54,14 @@ def get_bot_username() -> str:
 
 
 async def fetch_all_leads() -> List[Dict[str, Any]]:
-    """Retrieve all leads from SQLite database."""
+    """Retrieve all English/B2B leads from SQLite database (excluding RU freelance DM-only sources)."""
     conn = await get_connection()
     try:
         async with conn.execute(
             """
             SELECT id, title, company, url, stack, budget, source, raw_content, created_at
             FROM leads
+            WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
             ORDER BY id DESC
             """
         ) as cursor:

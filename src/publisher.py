@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 SENT_HASHES_PATH = DATA_DIR / "sent_hashes.json"
+RU_FREELANCE_SOURCES = {"fl_ru", "habr_freelance", "weblancer", "kwork"}
 
 
 def load_sent_hashes() -> Set[str]:
@@ -48,20 +49,30 @@ def save_sent_hashes(hashes: Set[str]):
 
 
 def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
-    """Format pitch notification for ADMIN_USER_ID with ready-to-send English pitch."""
+    """Format pitch notification for ADMIN_USER_ID with ready-to-send RU or EN pitch."""
     title = lead.get("title", "Freelance Task")
     source = lead.get("source") or "radar"
     url = lead.get("url", "")
-    budget = lead.get("budget") or "Negotiable / Market"
+    is_ru = source.lower() in RU_FREELANCE_SOURCES
+    budget = lead.get("budget") or ("Договорная" if is_ru else "Negotiable / Market")
 
-    pitch_template = (
-        f"Hi! I saw your post regarding \"{title}\" and I'd love to help you build a working prototype within 24-48 hours.\n\n"
-        f"I specialize in rapid MVP engineering, Telegram bots, web scrapers, and automated API workflows (FastAPI/Python/AI Agents).\n\n"
-        f"Portfolio & live cases:\n"
-        f"• Production Telegram Bot: @EarnWithAlfaBot\n"
-        f"• Curated Tech Gigs & Contracts: https://steelsv.github.io/money/\n\n"
-        f"Let me know if you'd like to see a quick demo or review architecture options."
-    )
+    if is_ru:
+        pitch_template = (
+            f'Здравствуйте! Увидел вашу задачу "{title}" — готов быстро собрать рабочий прототип за 24–48 часов. '
+            f"Специализируюсь на Telegram-ботах, парсерах, автоматизации на Python/FastAPI и быстрых MVP. "
+            f"Пример живого проекта в продакшене: @EarnWithAlfaBot. Подскажите детали, могу показать черновую демку уже сегодня."
+        )
+        pitch_label = "📝 <b>Шаблон отклика (RU):</b>"
+    else:
+        pitch_template = (
+            f"Hi! I saw your post regarding \"{title}\" and I'd love to help you build a working prototype within 24-48 hours.\n\n"
+            f"I specialize in rapid MVP engineering, Telegram bots, web scrapers, and automated API workflows (FastAPI/Python/AI Agents).\n\n"
+            f"Portfolio & live cases:\n"
+            f"• Production Telegram Bot: @EarnWithAlfaBot\n"
+            f"• Curated Tech Gigs & Contracts: https://steelsv.github.io/money/\n\n"
+            f"Let me know if you'd like to see a quick demo or review architecture options."
+        )
+        pitch_label = "📝 <b>Шаблон питча (English):</b>"
 
     text = (
         f"🎯 <b>[Vibecoding Opportunity] Новый заказ!</b>\n\n"
@@ -69,7 +80,7 @@ def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
         f"📡 <b>Источник:</b> {html.escape(source)}\n"
         f"💰 <b>Бюджет:</b> {html.escape(budget)}\n"
         f"🔗 <b>Прямая ссылка:</b>\n{url}\n\n"
-        f"📝 <b>Шаблон питча (English):</b>\n"
+        f"{pitch_label}\n"
         f"<code>{html.escape(pitch_template)}</code>"
     )
     return text
@@ -127,7 +138,7 @@ def build_vip_text(lead: Dict[str, Any]) -> str:
 
 
 async def fetch_unposted_leads(limit: int = 5) -> List[Dict[str, Any]]:
-    """Fetch unposted leads from SQLite database."""
+    """Fetch unposted English/B2B leads from SQLite database (excludes RU freelance DM-only sources)."""
     conn = await get_connection()
     try:
         async with conn.execute(
@@ -135,6 +146,7 @@ async def fetch_unposted_leads(limit: int = 5) -> List[Dict[str, Any]]:
             SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, posted
             FROM leads
             WHERE posted = 0
+              AND source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
             ORDER BY id ASC
             LIMIT ?
             """,
