@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import html
 import io
+import os
 import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
@@ -48,6 +49,22 @@ PROJECT_TITLE_KEYWORDS = [
     r"\bai agent\b",
 ]
 
+HN_FREELANCE_KEYWORDS = [
+    r"\bpython\b",
+    r"\bbot\b",
+    r"\btelegram\b",
+    r"\bscraper\b",
+    r"\bautomation\b",
+    r"\bmvp\b",
+    r"\bfastapi\b",
+    r"\bweb\b",
+    r"\bai\b",
+    r"\bscript\b",
+    r"\blanding\b",
+    r"\bfreelance\b",
+    r"\bcontract\b",
+]
+
 CORPORATE_EXCLUSIONS = [
     r"\bsenior\b",
     r"\bstaff\b",
@@ -62,37 +79,6 @@ CORPORATE_EXCLUSIONS = [
 
 VIBECODE_KEYWORDS = PROJECT_TITLE_KEYWORDS
 
-
-def is_vibecode_gig(title: str, text: str = "", budget: str = "", source: str = "") -> bool:
-    """
-    Check if task matches freelance/project requirements:
-    1. Returns False if title or budget contains corporate full-time keywords:
-       senior, staff, principal, manager, director, head of, full-time, / yr, salary.
-    2. Returns True ONLY if:
-       - Reddit [Hiring] post from r/forhire, r/freelance_forhire
-       - OR title itself contains project keywords:
-         telegram, bot, scraper, scraping, automation, mvp, landing, script, freelance, gig, contract, ai agent.
-    """
-    check_corporate = f"{title} {budget}".lower()
-    for pat in CORPORATE_EXCLUSIONS:
-        if re.search(pat, check_corporate, re.IGNORECASE):
-            return False
-
-    title_lower = title.lower()
-
-    # Reddit [Hiring] check
-    if "[hiring]" in title_lower:
-        context = f"{title} {text} {source}".lower()
-        if any(r in context for r in ["forhire", "freelance_forhire", "r/forhire", "r/freelance_forhire"]):
-            return True
-
-    # Title-only project keywords check
-    for pat in PROJECT_TITLE_KEYWORDS:
-        if re.search(pat, title, re.IGNORECASE):
-            return True
-
-    return False
-
 DEFAULT_BUDGETS = {
     "rust": "$130,000 - $190,000 / yr ($80 - $130 / hr)",
     "ai": "$140,000 - $210,000 / yr ($85 - $140 / hr)",
@@ -101,6 +87,69 @@ DEFAULT_BUDGETS = {
     "backend": "$100,000 - $155,000 / yr ($65 - $100 / hr)",
     "typescript": "$95,000 - $145,000 / yr ($60 - $95 / hr)",
 }
+
+DEFAULT_BUDGET_VALUES = set(DEFAULT_BUDGETS.values()) | {"$95,000 - $150,000 / yr ($60 - $100 / hr)"}
+
+
+def is_vibecode_gig(
+    title: str,
+    text: str = "",
+    budget: str = "",
+    source: str = "",
+    raw_salary: Optional[str] = None,
+) -> bool:
+    """
+    Check if task matches freelance/project requirements:
+    1. Returns False if title or real source budget contains corporate full-time keywords:
+       senior, staff, principal, manager, director, head of, full-time, / yr, salary.
+       (Ignores synthetic DEFAULT_BUDGETS values so fallback rates don't block gigs).
+    2. Returns True for:
+       - github_bounty (open paid bounties, not corporate)
+       - hn_freelance (if comment text contains project keywords)
+       - Reddit [Hiring] posts
+       - Other sources if title contains project keywords.
+    """
+    budget_to_check = ""
+    if raw_salary is not None:
+        budget_to_check = str(raw_salary)
+    elif budget and budget.strip() not in DEFAULT_BUDGET_VALUES:
+        budget_to_check = str(budget)
+
+    check_corporate = f"{title} {budget_to_check}".lower()
+    for pat in CORPORATE_EXCLUSIONS:
+        if re.search(pat, check_corporate, re.IGNORECASE):
+            return False
+
+    title_lower = title.lower()
+    source_lower = source.lower()
+
+    # 1. GitHub Bounty leads (passed corporate exclusions)
+    if "github_bounty" in source_lower:
+        return True
+
+    # 2. HN Freelance comments
+    if "hn_freelance" in source_lower:
+        for pat in CORPORATE_EXCLUSIONS:
+            if re.search(pat, text, re.IGNORECASE):
+                return False
+        text_lower = text.lower()
+        for pat in HN_FREELANCE_KEYWORDS:
+            if re.search(pat, text_lower, re.IGNORECASE):
+                return True
+        return False
+
+    # 3. Reddit [Hiring] check
+    if "[hiring]" in title_lower:
+        context = f"{title} {text} {source}".lower()
+        if any(r in context for r in ["forhire", "freelance_forhire", "r/forhire", "r/freelance_forhire"]):
+            return True
+
+    # 4. Title-only project keywords check
+    for pat in PROJECT_TITLE_KEYWORDS:
+        if re.search(pat, title, re.IGNORECASE):
+            return True
+
+    return False
 
 SEED_LEADS = [
     {
@@ -357,45 +406,81 @@ async def fetch_arbeitnow(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
     return leads
 
 
-async def fetch_reddit_feed(client: httpx.AsyncClient, subreddit: str) -> List[Dict[str, Any]]:
-    """Fetch freelance gig posts from open Reddit RSS/JSON feeds."""
-    url = f"https://www.reddit.com/r/{subreddit}/.rss"
+async def fetch_hn_algolia(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
+    """Fetch direct freelance queries from Hacker News Algolia comments API."""
+    url = 'https://hn.algolia.com/api/v1/search_by_date?query="SEEKING+FREELANCER"&tags=comment&hitsPerPage=20'
     leads = []
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadRadarBot/1.0 (by steelsv)"
-    }
+    headers = {"User-Agent": "LeadRadarBot/1.0"}
     try:
-        resp = await client.get(url, headers=headers, timeout=6.0, follow_redirects=True)
+        resp = await client.get(url, headers=headers, timeout=8.0)
         if resp.status_code == 200:
-            feed = feedparser.parse(resp.text)
-            for entry in feed.entries:
-                title = getattr(entry, "title", "").strip()
-                # Skip posts from users looking for work ("for hire") to focus on paid client gigs ("hiring")
-                if "[for hire]" in title.lower():
+            hits = resp.json().get("hits", [])
+            for h in hits:
+                cid = h.get("objectID")
+                raw_comment = h.get("comment_text") or ""
+                comment = clean_html(raw_comment)
+                if not cid or not comment:
                     continue
-
-                job_url = getattr(entry, "link", "").strip()
-                summary = clean_html(getattr(entry, "summary", "") or getattr(entry, "description", ""))
-                if not job_url or not title:
-                    continue
-
-                matched_stack = detect_stack(title, summary)
+                author = h.get("author") or "HN Client"
+                first_line = comment.split(".")[0].strip()
+                title = f"HN Freelance: {first_line[:90]}" if first_line else f"HN Freelance Request by {author}"
+                job_url = f"https://news.ycombinator.com/item?id={cid}"
+                matched_stack = detect_stack(title, comment)
                 budget = normalize_budget(None, matched_stack)
-                vibe_flag = 1 if is_vibecode_gig(title, summary, budget=budget, source=f"reddit_{subreddit}") else 0
-
+                vibe_flag = 1 if is_vibecode_gig(title, text=comment, budget=budget, source="hn_freelance") else 0
                 leads.append({
                     "title": title,
-                    "company": f"Reddit r/{subreddit}",
+                    "company": f"HN ({author})",
                     "url": job_url,
                     "url_hash": compute_url_hash(job_url),
                     "stack": ", ".join(matched_stack) if matched_stack else "python, backend",
                     "budget": budget,
-                    "source": f"reddit_{subreddit}",
-                    "raw_content": summary[:1000],
+                    "source": "hn_freelance",
+                    "raw_content": comment[:1000],
                     "is_vibecode_gig": vibe_flag,
                 })
     except Exception as e:
-        print(f"[scraper] Info: Reddit r/{subreddit} feed skipped ({e})")
+        print(f"[scraper] Info: HN Algolia skipped ({e})")
+    return leads
+
+
+async def fetch_github_bounty(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
+    """Fetch open paid bounty issues from GitHub Issues API."""
+    url = "https://api.github.com/search/issues?q=label:bounty+state:open+is:issue&sort=created&order=desc&per_page=15"
+    leads = []
+    headers = {
+        "User-Agent": "LeadRadarBot/1.0",
+        "Accept": "application/vnd.github.v3+json",
+    }
+    gh_token = os.getenv("GITHUB_TOKEN")
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+    try:
+        resp = await client.get(url, headers=headers, timeout=8.0)
+        if resp.status_code == 200:
+            items = resp.json().get("items", [])
+            for item in items:
+                title = item.get("title", "").strip()
+                job_url = item.get("html_url", "").strip()
+                body = clean_html(item.get("body") or "")
+                repo_url = item.get("repository_url", "")
+                company = repo_url.split("/repos/")[-1] if "/repos/" in repo_url else "GitHub Project"
+                matched_stack = detect_stack(title, body)
+                budget = normalize_budget(None, matched_stack)
+                vibe_flag = 1 if is_vibecode_gig(title, text=body, budget=budget, source="github_bounty") else 0
+                leads.append({
+                    "title": title,
+                    "company": company,
+                    "url": job_url,
+                    "url_hash": compute_url_hash(job_url),
+                    "stack": ", ".join(matched_stack) if matched_stack else "python, backend",
+                    "budget": budget,
+                    "source": "github_bounty",
+                    "raw_content": body[:1000],
+                    "is_vibecode_gig": vibe_flag,
+                })
+    except Exception as e:
+        print(f"[scraper] Info: GitHub Bounty skipped ({e})")
     return leads
 
 
@@ -565,8 +650,8 @@ async def scrape_and_update() -> Dict[str, Any]:
             fetch_lobsters(client),
             fetch_remotive(client),
             fetch_arbeitnow(client),
-            fetch_reddit_feed(client, "forhire"),
-            fetch_reddit_feed(client, "freelance_forhire"),
+            fetch_hn_algolia(client),
+            fetch_github_bounty(client),
             fetch_weworkremotely(client),
             return_exceptions=True,
         )

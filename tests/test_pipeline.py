@@ -70,7 +70,8 @@ def test_scraper_url_hash_deduplication():
 
 
 def test_scraper_is_vibecode_gig():
-    # Corporate full-time exclusions (title or budget)
+    from src.scraper import DEFAULT_BUDGETS
+    # Corporate full-time exclusions (title or real budget)
     assert not is_vibecode_gig("Senior Telegram bot developer")
     assert not is_vibecode_gig("Staff Automation Engineer")
     assert not is_vibecode_gig("Principal Scraper Architect")
@@ -82,7 +83,24 @@ def test_scraper_is_vibecode_gig():
     assert not is_vibecode_gig("Telegram bot developer", budget="Annual Salary $90k")
     assert not is_vibecode_gig("[Hiring] Senior Automation Engineer", source="reddit_forhire")
 
-    # Reddit [Hiring] from r/forhire, r/freelance_forhire
+    # Default synthetic budgets must NOT trigger corporate exclusion
+    default_python_budget = DEFAULT_BUDGETS["python"]
+    assert is_vibecode_gig("Need a Telegram bot developer for crypto project", budget=default_python_budget)
+    assert is_vibecode_gig("Python script for web scraping and data extraction", budget=DEFAULT_BUDGETS["ai"])
+    assert is_vibecode_gig("Real estate scraper tool", budget="$95,000 - $150,000 / yr ($60 - $100 / hr)")
+
+    # GitHub Bounty source
+    assert is_vibecode_gig("[radar] SN open bounty", source="github_bounty")
+    assert is_vibecode_gig("Add explorerUrl: GIWA link ($100 bounty)", source="github_bounty")
+    assert not is_vibecode_gig("Senior Cloud Infrastructure Architect", source="github_bounty")
+
+    # HN Freelance source
+    assert is_vibecode_gig("HN Freelance Request", text="Need a Python developer for Telegram bot and web scraper", source="hn_freelance")
+    assert is_vibecode_gig("HN Freelance: MVP", text="Looking for freelance contractor to build FastAPI MVP", source="hn_freelance")
+    assert not is_vibecode_gig("HN Freelance Request", text="We need senior staff manager full-time", source="hn_freelance")
+    assert not is_vibecode_gig("HN Freelance Request", text="Seeking manual tax accounting help", source="hn_freelance")
+
+    # Reddit [Hiring] backwards compatibility
     assert is_vibecode_gig("[Hiring] Need a quick web tool", source="reddit_forhire")
     assert is_vibecode_gig("[Hiring] Simple database fix", text="r/freelance_forhire")
     assert is_vibecode_gig("[Hiring] Build prototype", source="reddit_freelance_forhire")
@@ -101,7 +119,7 @@ def test_scraper_is_vibecode_gig():
     assert is_vibecode_gig("Quick gig: connect Stripe webhook")
     assert is_vibecode_gig("Short contract for backend API")
 
-    # Negative: keywords only in company or text, not in title
+    # Negative: keywords only in company or text, not in title (for generic sources)
     assert not is_vibecode_gig("Software Engineer", text="We build telegram bots and web scraping tools")
     assert not is_vibecode_gig("Backend Developer", text="Looking for freelance gig contract work")
 
@@ -507,4 +525,63 @@ def test_bot_invoices_xtr_currency():
         assert csv_kwargs["prices"][0].amount == settings.STARS_PRICE_CSV
 
     import asyncio
+    asyncio.run(_test())
+
+
+def test_scraper_fetch_hn_algolia_and_github_bounty():
+    from src.scraper import fetch_hn_algolia, fetch_github_bounty
+    import asyncio
+    import httpx
+
+    async def _test():
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+        # Mock HN Algolia
+        mock_hn_resp = MagicMock()
+        mock_hn_resp.status_code = 200
+        mock_hn_resp.json.return_value = {
+            "hits": [
+                {
+                    "objectID": "99901",
+                    "comment_text": "<p>Need a Python dev to build a Telegram bot &amp; web scraper. Budget: $1,500.</p>",
+                    "author": "hn_founder",
+                }
+            ]
+        }
+
+        # Mock GitHub Bounty
+        mock_gh_resp = MagicMock()
+        mock_gh_resp.status_code = 200
+        mock_gh_resp.json.return_value = {
+            "items": [
+                {
+                    "title": "Add exporter module ($250 bounty)",
+                    "html_url": "https://github.com/org/repo/issues/10",
+                    "body": "Looking for help building automated pipeline",
+                    "repository_url": "https://api.github.com/repos/org/repo",
+                }
+            ]
+        }
+
+        async def _mock_get(url, **kwargs):
+            if "algolia" in url:
+                return mock_hn_resp
+            elif "github.com" in url:
+                return mock_gh_resp
+            return MagicMock(status_code=404)
+
+        mock_client.get.side_effect = _mock_get
+
+        hn_leads = await fetch_hn_algolia(mock_client)
+        assert len(hn_leads) == 1
+        assert hn_leads[0]["source"] == "hn_freelance"
+        assert hn_leads[0]["is_vibecode_gig"] == 1
+        assert "https://news.ycombinator.com/item?id=99901" in hn_leads[0]["url"]
+
+        gh_leads = await fetch_github_bounty(mock_client)
+        assert len(gh_leads) == 1
+        assert gh_leads[0]["source"] == "github_bounty"
+        assert gh_leads[0]["is_vibecode_gig"] == 1
+        assert gh_leads[0]["url"] == "https://github.com/org/repo/issues/10"
+
     asyncio.run(_test())
