@@ -23,6 +23,11 @@ from src.bot import (
     process_buy_sub,
     process_buy_csv,
     handle_test_invoice,
+    handle_start,
+    handle_terms,
+    handle_paysupport,
+    get_main_menu_keyboard,
+    get_user_lang,
 )
 from src.db import init_db, get_connection
 
@@ -65,14 +70,44 @@ def test_scraper_url_hash_deduplication():
 
 
 def test_scraper_is_vibecode_gig():
+    # Corporate full-time exclusions (title or budget)
+    assert not is_vibecode_gig("Senior Telegram bot developer")
+    assert not is_vibecode_gig("Staff Automation Engineer")
+    assert not is_vibecode_gig("Principal Scraper Architect")
+    assert not is_vibecode_gig("Engineering Manager for Telegram bot")
+    assert not is_vibecode_gig("Director of Web Scraping")
+    assert not is_vibecode_gig("Head of Automation Systems")
+    assert not is_vibecode_gig("Telegram bot developer (Full-time)")
+    assert not is_vibecode_gig("Telegram bot developer", budget="$120,000 / yr")
+    assert not is_vibecode_gig("Telegram bot developer", budget="Annual Salary $90k")
+    assert not is_vibecode_gig("[Hiring] Senior Automation Engineer", source="reddit_forhire")
+
+    # Reddit [Hiring] from r/forhire, r/freelance_forhire
+    assert is_vibecode_gig("[Hiring] Need a quick web tool", source="reddit_forhire")
+    assert is_vibecode_gig("[Hiring] Simple database fix", text="r/freelance_forhire")
+    assert is_vibecode_gig("[Hiring] Build prototype", source="reddit_freelance_forhire")
+
+    # Project keywords strictly in title
     assert is_vibecode_gig("Need a Telegram bot developer for crypto project")
     assert is_vibecode_gig("Python script for web scraping and data extraction")
     assert is_vibecode_gig("FastAPI MVP landing backend for AI startup")
     assert is_vibecode_gig("Autonomous AI Agent workflow with LangGraph")
     assert is_vibecode_gig("Webhook integration and automation pipeline")
-    # Negative cases
+    assert is_vibecode_gig("Discord bot builder for community")
+    assert is_vibecode_gig("Real estate scraper tool")
+    assert is_vibecode_gig("Web scraping task with Playwright")
+    assert is_vibecode_gig("Landing page redesign in Tailwind")
+    assert is_vibecode_gig("Freelance Python dev for 1 week")
+    assert is_vibecode_gig("Quick gig: connect Stripe webhook")
+    assert is_vibecode_gig("Short contract for backend API")
+
+    # Negative: keywords only in company or text, not in title
+    assert not is_vibecode_gig("Software Engineer", text="We build telegram bots and web scraping tools")
+    assert not is_vibecode_gig("Backend Developer", text="Looking for freelance gig contract work")
+
+    # Negative: non-project corporate jobs
     assert not is_vibecode_gig("Manual Financial Auditor", "Corporate accounting in SAP")
-    assert not is_vibecode_gig("Senior Java Architect", "Enterprise banking monolith maintenance")
+    assert not is_vibecode_gig("Java Architect", "Enterprise banking monolith maintenance")
 
 
 # ---------------- SEO Builder Tests ----------------
@@ -203,6 +238,7 @@ def test_bot_successful_payment():
         mock_message = AsyncMock()
         mock_message.successful_payment = mock_payment
         mock_message.from_user.id = 123456789
+        mock_message.from_user.language_code = "ru"
 
         invite_mock = MagicMock()
         invite_mock.invite_link = "https://t.me/+vip_invite_mock"
@@ -210,15 +246,20 @@ def test_bot_successful_payment():
         send_msg_mock = AsyncMock()
         send_doc_mock = AsyncMock()
 
+        settings.VIP_CHANNEL_ID = "@leak_vip_channel_never_post_here"
+        settings.ADMIN_LOG_CHAT_ID = "-100777888999"
+        settings.ADMIN_USER_ID = 99999
+
         with patch("src.bot.bot.create_chat_invite_link", new=AsyncMock(return_value=invite_mock)), \
              patch("src.bot.bot.send_message", new=send_msg_mock), \
              patch("src.bot.bot.send_document", new=send_doc_mock):
             await process_successful_payment(mock_message)
 
-        # Verify service audit log post sent to channel
+        # 1. STRICT SECURITY CHECK: payment log must go to ADMIN_LOG_CHAT_ID and NEVER to VIP_CHANNEL_ID
         send_msg_mock.assert_called_once()
         log_call_args = send_msg_mock.call_args.kwargs
-        assert log_call_args["chat_id"] in [settings.ADMIN_LOG_CHAT_ID, settings.VIP_CHANNEL_ID]
+        assert log_call_args["chat_id"] == "-100777888999"
+        assert log_call_args["chat_id"] != settings.VIP_CHANNEL_ID
         assert "123456789" in log_call_args["text"]
         assert "test_charge_stars_777" in log_call_args["text"]
         assert "sub_vip_30d" in log_call_args["text"]
@@ -229,12 +270,29 @@ def test_bot_successful_payment():
         doc_call_args = send_doc_mock.call_args.kwargs
         assert doc_call_args["chat_id"] == 123456789
         assert doc_call_args["document"].filename == "leads_latest.csv"
+        assert "Актуальный срез" in doc_call_args["caption"]
 
-        # Verify message sent to user contains invite link
+        # Verify message sent to user contains invite link in Russian
         mock_message.answer.assert_called_once()
         reply_text = mock_message.answer.call_args[0][0]
         assert "Оплата успешно получена (250 Stars)" in reply_text
         assert "https://t.me/+vip_invite_mock" in reply_text
+
+        # 2. Check fallback to ADMIN_USER_ID when ADMIN_LOG_CHAT_ID is None (STILL NEVER VIP_CHANNEL_ID)
+        settings.ADMIN_LOG_CHAT_ID = None
+        settings.ADMIN_USER_ID = 888123
+        send_msg_mock.reset_mock()
+        mock_message.answer.reset_mock()
+
+        with patch("src.bot.bot.create_chat_invite_link", new=AsyncMock(return_value=invite_mock)), \
+             patch("src.bot.bot.send_message", new=send_msg_mock), \
+             patch("src.bot.bot.send_document", new=send_doc_mock):
+            await process_successful_payment(mock_message)
+
+        send_msg_mock.assert_called_once()
+        fallback_chat_id = send_msg_mock.call_args.kwargs["chat_id"]
+        assert fallback_chat_id == 888123
+        assert fallback_chat_id != settings.VIP_CHANNEL_ID
 
         # Verify payment recorded in SQLite
         conn = await get_connection()
@@ -251,6 +309,112 @@ def test_bot_successful_payment():
                 assert row[3] == "sub_vip_30d"
         finally:
             await conn.close()
+
+    import asyncio
+    asyncio.run(_test())
+
+
+def test_bot_bilingual_interface():
+    async def _test():
+        # 1. get_user_lang helper
+        user_ru = MagicMock(language_code="ru")
+        user_ru_sub = MagicMock(language_code="ru-RU")
+        user_en = MagicMock(language_code="en")
+        user_es = MagicMock(language_code="es")
+        user_none = MagicMock(language_code=None)
+
+        assert get_user_lang(user_ru) == "ru"
+        assert get_user_lang(user_ru_sub) == "ru"
+        assert get_user_lang(user_en) == "en"
+        assert get_user_lang(user_es) == "en"
+        assert get_user_lang(user_none) == "en"
+        assert get_user_lang(None) == "en"
+
+        # 2. Keyboards
+        kb_ru = get_main_menu_keyboard("ru")
+        kb_en = get_main_menu_keyboard("en")
+        assert "Подписка VIP" in kb_ru.inline_keyboard[0][0].text
+        assert "Полная база CSV" in kb_ru.inline_keyboard[1][0].text
+        assert "Публичный радар" in kb_ru.inline_keyboard[2][0].text
+
+        assert "VIP Subscription" in kb_en.inline_keyboard[0][0].text
+        assert "Full CSV Database" in kb_en.inline_keyboard[1][0].text
+        assert "Public Radar" in kb_en.inline_keyboard[2][0].text
+
+        # 3. /terms command
+        msg_ru = AsyncMock()
+        msg_ru.from_user.language_code = "ru"
+        await handle_terms(msg_ru)
+        assert "Условия предоставления услуг" in msg_ru.answer.call_args[0][0]
+
+        msg_en = AsyncMock()
+        msg_en.from_user.language_code = "en"
+        await handle_terms(msg_en)
+        assert "Terms of Service" in msg_en.answer.call_args[0][0]
+
+        # 4. /paysupport command
+        msg_ru.answer.reset_mock()
+        await handle_paysupport(msg_ru)
+        assert "Поддержка по оплатам" in msg_ru.answer.call_args[0][0]
+
+        msg_en.answer.reset_mock()
+        await handle_paysupport(msg_en)
+        assert "Payment Support" in msg_en.answer.call_args[0][0]
+
+        # 5. /start command
+        cmd_obj = MagicMock(args=None)
+        msg_ru.answer.reset_mock()
+        msg_ru.from_user.first_name = "Алексей"
+        await handle_start(msg_ru, cmd_obj)
+        assert "Привет, Алексей!" in msg_ru.answer.call_args[0][0]
+        assert "Что доступно:" in msg_ru.answer.call_args[0][0]
+
+        msg_en.answer.reset_mock()
+        msg_en.from_user.first_name = "John"
+        await handle_start(msg_en, cmd_obj)
+        assert "Hello, John!" in msg_en.answer.call_args[0][0]
+        assert "Available options:" in msg_en.answer.call_args[0][0]
+
+        # 6. Invoices (buy_sub and buy_csv)
+        cb_ru = AsyncMock()
+        cb_ru.from_user.language_code = "ru"
+        await process_buy_sub(cb_ru)
+        assert "VIP Подписка Lead Radar" in cb_ru.message.answer_invoice.call_args.kwargs["title"]
+
+        cb_en = AsyncMock()
+        cb_en.from_user.language_code = "en"
+        await process_buy_sub(cb_en)
+        assert "Lead Radar VIP Subscription" in cb_en.message.answer_invoice.call_args.kwargs["title"]
+
+        await process_buy_csv(cb_ru)
+        assert "Выгрузка полной базы" in cb_ru.message.answer_invoice.call_args.kwargs["title"]
+
+        await process_buy_csv(cb_en)
+        assert "Full Leads Database Export" in cb_en.message.answer_invoice.call_args.kwargs["title"]
+
+        # 7. Successful payment for EN user
+        mock_payment = MagicMock(
+            telegram_payment_charge_id="test_charge_en_999",
+            invoice_payload="sub_vip_30d",
+            total_amount=250,
+            currency="XTR",
+        )
+        msg_pay_en = AsyncMock()
+        msg_pay_en.successful_payment = mock_payment
+        msg_pay_en.from_user.id = 555666
+        msg_pay_en.from_user.language_code = "en"
+
+        invite_mock = MagicMock(invite_link="https://t.me/+vip_en")
+        send_doc_mock = AsyncMock()
+
+        with patch("src.bot.bot.create_chat_invite_link", new=AsyncMock(return_value=invite_mock)), \
+             patch("src.bot.bot.send_message", new=AsyncMock()), \
+             patch("src.bot.bot.send_document", new=send_doc_mock):
+            await process_successful_payment(msg_pay_en)
+
+        assert "Payment successfully received" in msg_pay_en.answer.call_args[0][0]
+        assert "Your one-time invite link" in msg_pay_en.answer.call_args[0][0]
+        assert "Latest leads database export" in send_doc_mock.call_args.kwargs["caption"]
 
     import asyncio
     asyncio.run(_test())

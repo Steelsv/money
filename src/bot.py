@@ -35,24 +35,31 @@ bot = Bot(token=settings.BOT_TOKEN)
 dp = Dispatcher()
 
 
+def get_user_lang(from_user) -> str:
+    """Detect language from user object: 'ru' if Russian, otherwise 'en'."""
+    if from_user and getattr(from_user, "language_code", None):
+        if str(from_user.language_code).lower().startswith("ru"):
+            return "ru"
+    return "en"
+
+
 # ---------------- Keyboards ----------------
-def get_main_menu_keyboard() -> InlineKeyboardMarkup:
+def get_main_menu_keyboard(lang: str = "ru") -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    if lang == "ru":
+        sub_text = f"⭐ Подписка VIP ({settings.STARS_PRICE_SUB} Stars)"
+        csv_text = f"📁 Полная база CSV ({settings.STARS_PRICE_CSV} Stars)"
+        channel_text = "📢 Публичный радар"
+    else:
+        sub_text = f"⭐ VIP Subscription ({settings.STARS_PRICE_SUB} Stars)"
+        csv_text = f"📁 Full CSV Database ({settings.STARS_PRICE_CSV} Stars)"
+        channel_text = "📢 Public Radar"
+
+    builder.row(InlineKeyboardButton(text=sub_text, callback_data="buy_sub"))
+    builder.row(InlineKeyboardButton(text=csv_text, callback_data="buy_csv"))
     builder.row(
         InlineKeyboardButton(
-            text=f"⭐ Подписка VIP ({settings.STARS_PRICE_SUB} Stars)",
-            callback_data="buy_sub",
-        )
-    )
-    builder.row(
-        InlineKeyboardButton(
-            text=f"📁 Полная база CSV ({settings.STARS_PRICE_CSV} Stars)",
-            callback_data="buy_csv",
-        )
-    )
-    builder.row(
-        InlineKeyboardButton(
-            text="📢 Публичный радар",
+            text=channel_text,
             url=f"https://t.me/{settings.PUBLIC_CHANNEL_ID.lstrip('@')}",
         )
     )
@@ -101,7 +108,9 @@ async def get_lead_by_id(lead_id: int):
 async def handle_start(message: Message, command: CommandObject):
     """Handle /start with optional deep-link payload (e.g. lead_12)."""
     args = command.args
-    user_name = message.from_user.first_name if message.from_user else "друг"
+    lang = get_user_lang(message.from_user)
+    default_name = "друг" if lang == "ru" else "friend"
+    user_name = message.from_user.first_name if (message.from_user and message.from_user.first_name) else default_name
 
     if args and args.startswith("lead_"):
         try:
@@ -109,63 +118,108 @@ async def handle_start(message: Message, command: CommandObject):
             lead = await get_lead_by_id(lead_id)
             if lead:
                 title = lead.get("title", "")
-                budget = lead.get("budget", "По договоренности")
+                budget = lead.get("budget", "По договоренности" if lang == "ru" else "Negotiable")
                 stack = lead.get("stack", "")
                 url = lead.get("url", "")
-                company = lead.get("company", "Прямой работодатель")
+                default_company = "Прямой работодатель" if lang == "ru" else "Direct Employer"
+                company = lead.get("company", default_company)
                 desc = (lead.get("raw_content") or "")[:300]
 
-                text = (
-                    f"🎁 <b>Бесплатный демо-доступ к лиду #{lead_id}:</b>\n\n"
-                    f"📌 <b>{title}</b>\n"
-                    f"🏢 <b>Компания:</b> {company}\n"
-                    f"🛠 <b>Стек:</b> {stack}\n"
-                    f"💰 <b>Бюджет:</b> {budget}\n\n"
-                    f"📝 <b>Описание:</b> {desc}...\n\n"
-                    f"🔗 <b>Прямой контакт:</b> {url}\n\n"
-                    f"💡 <i>В закрытом VIP-канале ежедневно публикуются десятки таких заказов с проверенными прямыми контактами!</i>"
-                )
-                await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard())
+                if lang == "ru":
+                    text = (
+                        f"🎁 <b>Бесплатный демо-доступ к лиду #{lead_id}:</b>\n\n"
+                        f"📌 <b>{title}</b>\n"
+                        f"🏢 <b>Компания:</b> {company}\n"
+                        f"🛠 <b>Стек:</b> {stack}\n"
+                        f"💰 <b>Бюджет:</b> {budget}\n\n"
+                        f"📝 <b>Описание:</b> {desc}...\n\n"
+                        f"🔗 <b>Прямой контакт:</b> {url}\n\n"
+                        f"💡 <i>В закрытом VIP-канале ежедневно публикуются десятки таких заказов с проверенными прямыми контактами!</i>"
+                    )
+                else:
+                    text = (
+                        f"🎁 <b>Free demo access to lead #{lead_id}:</b>\n\n"
+                        f"📌 <b>{title}</b>\n"
+                        f"🏢 <b>Company:</b> {company}\n"
+                        f"🛠 <b>Stack:</b> {stack}\n"
+                        f"💰 <b>Budget:</b> {budget}\n\n"
+                        f"📝 <b>Description:</b> {desc}...\n\n"
+                        f"🔗 <b>Direct Contact:</b> {url}\n\n"
+                        f"💡 <i>Dozens of verified gigs with direct client contacts are posted daily in the VIP channel!</i>"
+                    )
+                await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard(lang))
                 return
         except Exception as e:
             logger.warning(f"Error handling deep link {args}: {e}")
 
-    welcome_text = (
-        f"👋 Привет, {user_name}!\n\n"
-        f"Это <b>Lead Radar</b> — радар высокооплачиваемых удаленных B2B-контрактов, грантов и IT-заказов.\n\n"
-        f"Мы парсим и фильтруем вакансии и прямые лиды из закрытых источников, Hacker News, Remotive и агрегаторов.\n\n"
-        f"<b>Что доступно:</b>\n"
-        f"⭐ <b>VIP-канал (30 дней)</b> — моментальные уведомления о новых заказах с прямыми контактами ({settings.STARS_PRICE_SUB} Stars).\n"
-        f"📁 <b>Полная база CSV</b> — выгрузка актуальных лидов за последние 30 дней ({settings.STARS_PRICE_CSV} Stars).\n\n"
-        f"Выберите действие ниже:"
-    )
-    await message.answer(welcome_text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard())
+    if lang == "ru":
+        welcome_text = (
+            f"👋 Привет, {user_name}!\n\n"
+            f"Это <b>Lead Radar</b> — радар высокооплачиваемых удаленных B2B-контрактов, грантов и IT-заказов.\n\n"
+            f"Мы парсим и фильтруем вакансии и прямые лиды из закрытых источников, Hacker News, Remotive и агрегаторов.\n\n"
+            f"<b>Что доступно:</b>\n"
+            f"⭐ <b>VIP-канал (30 дней)</b> — моментальные уведомления о новых заказах с прямыми контактами ({settings.STARS_PRICE_SUB} Stars).\n"
+            f"📁 <b>Полная база CSV</b> — выгрузка актуальных лидов за последние 30 дней ({settings.STARS_PRICE_CSV} Stars).\n\n"
+            f"Выберите действие ниже:"
+        )
+    else:
+        welcome_text = (
+            f"👋 Hello, {user_name}!\n\n"
+            f"This is <b>Lead Radar</b> — high-paying remote B2B contracts, freelance gigs, and tech projects.\n\n"
+            f"We aggregate and filter direct leads from Hacker News, Remotive, Reddit, and global tech boards.\n\n"
+            f"<b>Available options:</b>\n"
+            f"⭐ <b>VIP Channel (30 days)</b> — instant alerts for new gigs with direct client contacts ({settings.STARS_PRICE_SUB} Stars).\n"
+            f"📁 <b>Full CSV Database</b> — export of verified leads for the last 30 days ({settings.STARS_PRICE_CSV} Stars).\n\n"
+            f"Select an option below:"
+        )
+    await message.answer(welcome_text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard(lang))
 
 
 @dp.message(Command("terms"))
 async def handle_terms(message: Message):
     """Handle /terms command (Terms of Service for Telegram Stars compliance)."""
-    terms_text = (
-        "📄 <b>Условия предоставления услуг (Terms of Service)</b>\n\n"
-        "1. <b>Предмет:</b> Сервис Lead Radar предоставляет информационный доступ к базе удаленных вакансий, B2B-контрактов и заказов.\n"
-        "2. <b>Оплата:</b> Оплата производится цифровой валютой Telegram Stars (XTR).\n"
-        "3. <b>Доступ:</b> После подтверждения оплаты цифровой доступ в приватный VIP-канал и/или файл базы данных CSV предоставляется автоматически и моментально.\n"
-        "4. <b>Возвраты:</b> В силу цифровой природы продукта возврат осуществляется в соответствии с правилами платформы Telegram.\n"
-        "5. <b>Поддержка:</b> По всем вопросам обращайтесь через команду /paysupport."
-    )
+    lang = get_user_lang(message.from_user)
+    if lang == "ru":
+        terms_text = (
+            "📄 <b>Условия предоставления услуг (Terms of Service)</b>\n\n"
+            "1. <b>Предмет:</b> Сервис Lead Radar предоставляет информационный доступ к базе удаленных вакансий, B2B-контрактов и заказов.\n"
+            "2. <b>Оплата:</b> Оплата производится цифровой валютой Telegram Stars (XTR).\n"
+            "3. <b>Доступ:</b> После подтверждения оплаты цифровой доступ в приватный VIP-канал и/или файл базы данных CSV предоставляется автоматически и моментально.\n"
+            "4. <b>Возвраты:</b> В силу цифровой природы продукта возврат осуществляется в соответствии с правилами платформы Telegram.\n"
+            "5. <b>Поддержка:</b> По всем вопросам обращайтесь через команду /paysupport."
+        )
+    else:
+        terms_text = (
+            "📄 <b>Terms of Service</b>\n\n"
+            "1. <b>Subject:</b> Lead Radar provides digital information access to remote vacancies, B2B contracts, and IT gigs.\n"
+            "2. <b>Payment:</b> Payments are processed in Telegram Stars (XTR) digital currency.\n"
+            "3. <b>Access:</b> Digital access to the private VIP channel and/or CSV database export is granted automatically and instantly upon payment confirmation.\n"
+            "4. <b>Refunds:</b> Due to the digital nature of goods, refunds are handled according to Telegram platform policies.\n"
+            "5. <b>Support:</b> For any inquiries, contact support using /paysupport."
+        )
     await message.answer(terms_text, parse_mode=ParseMode.HTML)
 
 
 @dp.message(Command("paysupport"))
 async def handle_paysupport(message: Message):
     """Handle /paysupport command (Customer support for payments)."""
-    support_text = (
-        "🛠 <b>Поддержка по оплатам (Payment Support)</b>\n\n"
-        "Если у вас возникли вопросы по списанию Telegram Stars или выдаче доступа:\n"
-        "• Напишите администратору: @dopetrovichmoney\n"
-        "• Укажите ID вашего платежа (charge_id) и ваш Telegram ID.\n"
-        "Мы оперативно поможем решить любую проблему!"
-    )
+    lang = get_user_lang(message.from_user)
+    if lang == "ru":
+        support_text = (
+            "🛠 <b>Поддержка по оплатам (Payment Support)</b>\n\n"
+            "Если у вас возникли вопросы по списанию Telegram Stars или выдаче доступа:\n"
+            "• Напишите администратору: @dopetrovichmoney\n"
+            "• Укажите ID вашего платежа (charge_id) и ваш Telegram ID.\n"
+            "Мы оперативно поможем решить любую проблему!"
+        )
+    else:
+        support_text = (
+            "🛠 <b>Payment Support</b>\n\n"
+            "If you have questions regarding Telegram Stars charges or access delivery:\n"
+            "• Contact administrator: @dopetrovichmoney\n"
+            "• Provide your payment charge_id and your Telegram ID.\n"
+            "We will resolve any issue promptly!"
+        )
     await message.answer(support_text, parse_mode=ParseMode.HTML)
 
 
@@ -191,12 +245,22 @@ async def handle_test_invoice(message: Message):
 @dp.callback_query(F.data == "buy_sub")
 async def process_buy_sub(callback):
     """Send invoice for VIP subscription via Telegram Stars."""
+    lang = get_user_lang(callback.from_user)
+    if lang == "ru":
+        title = "VIP Подписка Lead Radar (30 дней)"
+        description = "Доступ в закрытый VIP-канал с полными контактами заказчиков и мгновенными уведомлениями."
+        label = "Подписка на 30 дней"
+    else:
+        title = "Lead Radar VIP Subscription (30 days)"
+        description = "Access to the private VIP channel with verified client contacts and instant alerts."
+        label = "30-day VIP Subscription"
+
     await callback.message.answer_invoice(
-        title="VIP Подписка Lead Radar (30 дней)",
-        description="Доступ в закрытый VIP-канал с полными контактами заказчиков и мгновенными уведомлениями.",
+        title=title,
+        description=description,
         payload="sub_vip_30d",
         currency="XTR",
-        prices=[LabeledPrice(label="Подписка на 30 дней", amount=settings.STARS_PRICE_SUB)],
+        prices=[LabeledPrice(label=label, amount=settings.STARS_PRICE_SUB)],
         provider_token="",  # Required empty for Telegram Stars
     )
     await callback.answer()
@@ -205,12 +269,22 @@ async def process_buy_sub(callback):
 @dp.callback_query(F.data == "buy_csv")
 async def process_buy_csv(callback):
     """Send invoice for latest CSV database export."""
+    lang = get_user_lang(callback.from_user)
+    if lang == "ru":
+        title = "Выгрузка полной базы лидов (CSV)"
+        description = "Свежий срез сотен верифицированных контрактов и прямых контактов в формате CSV."
+        label = "База лидов CSV"
+    else:
+        title = "Full Leads Database Export (CSV)"
+        description = "Fresh export of hundreds of verified contracts and direct contacts in CSV format."
+        label = "Leads Database CSV"
+
     await callback.message.answer_invoice(
-        title="Выгрузка полной базы лидов (CSV)",
-        description="Свежий срез сотен верифицированных контрактов и прямых контактов в формате CSV.",
+        title=title,
+        description=description,
         payload="export_csv_leads",
         currency="XTR",
-        prices=[LabeledPrice(label="База лидов CSV", amount=settings.STARS_PRICE_CSV)],
+        prices=[LabeledPrice(label=label, amount=settings.STARS_PRICE_CSV)],
         provider_token="",  # Required empty for Telegram Stars
     )
     await callback.answer()
@@ -232,6 +306,7 @@ async def process_successful_payment(message: Message):
     payload = payment.invoice_payload
     amount = payment.total_amount
     user_id = message.from_user.id
+    lang = get_user_lang(message.from_user)
 
     logger.info(f"Successful payment! User: {user_id}, Charge: {charge_id}, Amount: {amount} {payment.currency}, Payload: {payload}")
 
@@ -245,26 +320,30 @@ async def process_successful_payment(message: Message):
         days_valid=days,
     )
 
-    # 1. Audit log post to VIP_CHANNEL_ID / ADMIN_LOG_CHAT_ID
-    log_chat_id = settings.ADMIN_LOG_CHAT_ID or settings.VIP_CHANNEL_ID
-    log_text = (
-        f"🧾 <b>Новая оплата Telegram Stars:</b>\n"
-        f"• <b>User ID:</b> <code>{user_id}</code>\n"
-        f"• <b>Payload:</b> <code>{payload}</code>\n"
-        f"• <b>Сумма:</b> <code>{amount} {payment.currency}</code>\n"
-        f"• <b>Charge ID:</b> <code>{charge_id}</code>\n"
-        f"• <b>Время (UTC):</b> <code>{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}</code>"
-    )
-    try:
-        await bot.send_message(
-            chat_id=log_chat_id,
-            text=log_text,
-            parse_mode=ParseMode.HTML,
+    # 1. Audit log strictly to ADMIN_LOG_CHAT_ID (or ADMIN_USER_ID DM), NEVER VIP_CHANNEL_ID
+    log_chat_id = settings.ADMIN_LOG_CHAT_ID or settings.ADMIN_USER_ID
+    if log_chat_id:
+        log_text = (
+            f"🧾 <b>Новая оплата Telegram Stars:</b>\n"
+            f"• <b>User ID:</b> <code>{user_id}</code>\n"
+            f"• <b>Payload:</b> <code>{payload}</code>\n"
+            f"• <b>Сумма:</b> <code>{amount} {payment.currency}</code>\n"
+            f"• <b>Charge ID:</b> <code>{charge_id}</code>\n"
+            f"• <b>Время (UTC):</b> <code>{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}</code>"
         )
-    except Exception as e:
-        logger.error(f"Failed to send payment audit log to {log_chat_id}: {e}")
+        try:
+            await bot.send_message(
+                chat_id=log_chat_id,
+                text=log_text,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as e:
+            logger.error(f"Failed to send payment audit log to {log_chat_id}: {e}")
 
-    success_msg = f"🎉 <b>Оплата успешно получена ({amount} Stars)!</b>\n\n"
+    if lang == "ru":
+        success_msg = f"🎉 <b>Оплата успешно получена ({amount} Stars)!</b>\n\n"
+    else:
+        success_msg = f"🎉 <b>Payment successfully received ({amount} Stars)!</b>\n\n"
 
     # 2. VIP Subscription: create single-use invite link
     if "sub" in payload or "test" in payload:
@@ -275,27 +354,41 @@ async def process_successful_payment(message: Message):
                 expire_date=timedelta(days=2),
                 name=f"VIP user {user_id}",
             )
-            success_msg += (
-                f"🔗 <b>Ваша одноразовая ссылка для входа в VIP-канал:</b>\n"
-                f"{invite.invite_link}\n\n"
-                f"<i>Ссылка действительна для 1 перехода. Сохраните её!</i>\n\n"
-            )
+            if lang == "ru":
+                success_msg += (
+                    f"🔗 <b>Ваша одноразовая ссылка для входа в VIP-канал:</b>\n"
+                    f"{invite.invite_link}\n\n"
+                    f"<i>Ссылка действительна для 1 перехода. Сохраните её!</i>\n\n"
+                )
+            else:
+                success_msg += (
+                    f"🔗 <b>Your one-time invite link to the VIP channel:</b>\n"
+                    f"{invite.invite_link}\n\n"
+                    f"<i>The link is valid for 1 join. Save it!</i>\n\n"
+                )
         except Exception as e:
             logger.error(f"Failed to create VIP invite link: {e}")
-            success_msg += (
-                "⚠️ Не удалось сгенерировать автоматическую ссылку. "
-                "Администратор уже уведомлен и добавит вас вручную: /paysupport\n\n"
-            )
+            if lang == "ru":
+                success_msg += (
+                    "⚠️ Не удалось сгенерировать автоматическую ссылку. "
+                    "Администратор уже уведомлен и добавит вас вручную: /paysupport\n\n"
+                )
+            else:
+                success_msg += (
+                    "⚠️ Failed to generate invite link automatically. "
+                    "The administrator has been notified and will add you manually: /paysupport\n\n"
+                )
 
     # 3. Dynamic in-memory leads CSV export
     try:
         csv_bytes = await get_or_build_leads_csv()
         if csv_bytes:
             csv_file = BufferedInputFile(csv_bytes, filename="leads_latest.csv")
+            caption = "📊 <b>Актуальный срез базы лидов в формате CSV</b>" if lang == "ru" else "📊 <b>Latest leads database export (CSV)</b>"
             await bot.send_document(
                 chat_id=user_id,
                 document=csv_file,
-                caption="📊 <b>Актуальный срез базы лидов в формате CSV</b>",
+                caption=caption,
                 parse_mode=ParseMode.HTML,
             )
     except Exception as e:

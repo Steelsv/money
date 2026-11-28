@@ -33,7 +33,7 @@ STACK_KEYWORDS = {
     "typescript": [r"\btypescript\b", r"\bts\b", r"\breact\b", r"\bnext\.?js\b", r"\bvue\b", r"\bangular\b", r"\bfrontend\b", r"front-end", r"\bfullstack\b", r"full-stack"],
 }
 
-VIBECODE_KEYWORDS = [
+PROJECT_TITLE_KEYWORDS = [
     r"\btelegram\b",
     r"\bbot\b",
     r"\bscraper\b",
@@ -41,20 +41,56 @@ VIBECODE_KEYWORDS = [
     r"\bautomation\b",
     r"\bmvp\b",
     r"\blanding\b",
-    r"\bfastapi\b",
-    r"\bpython script\b",
+    r"\bscript\b",
+    r"\bfreelance\b",
+    r"\bgig\b",
+    r"\bcontract\b",
     r"\bai agent\b",
-    r"\bwebhook\b",
-    r"\bworkflow\b",
 ]
 
+CORPORATE_EXCLUSIONS = [
+    r"\bsenior\b",
+    r"\bstaff\b",
+    r"\bprincipal\b",
+    r"\bmanager\b",
+    r"\bdirector\b",
+    r"\bhead of\b",
+    r"\bfull[- ]time\b",
+    r"/\s*yr\b",
+    r"\bsalary\b",
+]
 
-def is_vibecode_gig(title: str, text: str = "") -> bool:
-    """Check if task matches freelance vibecoding/automation keywords."""
-    combined = f"{title} {text}".lower()
-    for pattern in VIBECODE_KEYWORDS:
-        if re.search(pattern, combined):
+VIBECODE_KEYWORDS = PROJECT_TITLE_KEYWORDS
+
+
+def is_vibecode_gig(title: str, text: str = "", budget: str = "", source: str = "") -> bool:
+    """
+    Check if task matches freelance/project requirements:
+    1. Returns False if title or budget contains corporate full-time keywords:
+       senior, staff, principal, manager, director, head of, full-time, / yr, salary.
+    2. Returns True ONLY if:
+       - Reddit [Hiring] post from r/forhire, r/freelance_forhire
+       - OR title itself contains project keywords:
+         telegram, bot, scraper, scraping, automation, mvp, landing, script, freelance, gig, contract, ai agent.
+    """
+    check_corporate = f"{title} {budget}".lower()
+    for pat in CORPORATE_EXCLUSIONS:
+        if re.search(pat, check_corporate, re.IGNORECASE):
+            return False
+
+    title_lower = title.lower()
+
+    # Reddit [Hiring] check
+    if "[hiring]" in title_lower:
+        context = f"{title} {text} {source}".lower()
+        if any(r in context for r in ["forhire", "freelance_forhire", "r/forhire", "r/freelance_forhire"]):
             return True
+
+    # Title-only project keywords check
+    for pat in PROJECT_TITLE_KEYWORDS:
+        if re.search(pat, title, re.IGNORECASE):
+            return True
+
     return False
 
 DEFAULT_BUDGETS = {
@@ -314,7 +350,7 @@ async def fetch_arbeitnow(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
                     "budget": budget,
                     "source": "arbeitnow",
                     "raw_content": description[:1000],
-                    "is_vibecode_gig": 1 if is_vibecode_gig(title, description) else 0,
+                    "is_vibecode_gig": 1 if is_vibecode_gig(title, description, budget=budget, source="arbeitnow") else 0,
                 })
     except Exception as e:
         print(f"[scraper] Info: Arbeitnow skipped ({e})")
@@ -345,7 +381,7 @@ async def fetch_reddit_feed(client: httpx.AsyncClient, subreddit: str) -> List[D
 
                 matched_stack = detect_stack(title, summary)
                 budget = normalize_budget(None, matched_stack)
-                vibe_flag = 1 if is_vibecode_gig(title, summary) else 0
+                vibe_flag = 1 if is_vibecode_gig(title, summary, budget=budget, source=f"reddit_{subreddit}") else 0
 
                 leads.append({
                     "title": title,
@@ -386,7 +422,7 @@ async def fetch_weworkremotely(client: httpx.AsyncClient) -> List[Dict[str, Any]
                     continue
 
                 budget = normalize_budget(None, matched_stack)
-                vibe_flag = 1 if is_vibecode_gig(title, description) else 0
+                vibe_flag = 1 if is_vibecode_gig(title, description, budget=budget, source="weworkremotely") else 0
 
                 leads.append({
                     "title": title,
@@ -415,7 +451,7 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
         for lead in leads:
             vibe_flag = lead.get("is_vibecode_gig")
             if vibe_flag is None:
-                vibe_flag = 1 if is_vibecode_gig(lead["title"], lead.get("raw_content", "")) else 0
+                vibe_flag = 1 if is_vibecode_gig(lead["title"], lead.get("raw_content", ""), budget=lead.get("budget", ""), source=lead.get("source", "")) else 0
 
             cursor = await conn.execute(
                 """
