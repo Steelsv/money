@@ -984,3 +984,74 @@ def test_ru_pitch_template_and_routing_isolation(tmp_path, monkeypatch):
             assert "Здравствуйте! Увидел вашу задачу" in call.kwargs["text"]
 
     asyncio.run(_test())
+
+
+def test_fl_only_radar_mode(tmp_path, monkeypatch):
+    import asyncio
+    from src.scraper import scrape_and_update
+
+    test_sent_file = tmp_path / "sent_hashes_fl_only.json"
+    monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+
+    async def _test():
+        await init_db()
+        conn = await get_connection()
+        try:
+            await conn.execute("DELETE FROM leads")
+            await conn.execute(
+                """
+                INSERT INTO leads (title, company, url, url_hash, stack, budget, source, raw_content, posted, is_vibecode_gig, admin_notified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0)
+                """,
+                (
+                    "Need Telegram Bot",
+                    "RemoteCo",
+                    "https://example.com/en-bot",
+                    "hash_en_bot",
+                    "python",
+                    "$1000",
+                    "reddit_forhire",
+                    "Build a bot",
+                ),
+            )
+            await conn.execute(
+                """
+                INSERT INTO leads (title, company, url, url_hash, stack, budget, source, raw_content, posted, is_vibecode_gig, admin_notified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0)
+                """,
+                (
+                    "Нужен парсер на Python",
+                    "FL.ru Заказчик",
+                    "https://www.fl.ru/projects/999111/parser.html",
+                    "hash_fl_parser",
+                    "python",
+                    "15 000 ₽",
+                    "fl_ru",
+                    "Парсер каталога",
+                ),
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        with patch("src.scraper.fetch_fl_ru", new_callable=AsyncMock, return_value=[]):
+            stats = await scrape_and_update(fl_only=True)
+            assert stats["fetched_total"] == 0
+            assert stats["csv_path"] == ""
+
+        mock_send_msg = AsyncMock()
+        mock_bot_instance = AsyncMock()
+        mock_bot_instance.send_message = mock_send_msg
+        mock_bot_instance.session.close = AsyncMock()
+
+        with patch("src.publisher.Bot", return_value=mock_bot_instance), \
+             patch("src.publisher.settings.ADMIN_USER_ID", 123456), \
+             patch("src.publisher.settings.PUBLIC_CHANNEL_ID", "@public"), \
+             patch("src.publisher.settings.VIP_CHANNEL_ID", "@vip"):
+            await publish_leads(dry_run=False, limit=5, fl_only=True)
+
+        assert mock_send_msg.call_count == 1
+        assert mock_send_msg.call_args.kwargs["chat_id"] == 123456
+        assert "Нужен парсер на Python" in mock_send_msg.call_args.kwargs["text"]
+
+    asyncio.run(_test())

@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import csv
 from datetime import datetime, timezone, timedelta
@@ -783,22 +784,25 @@ async def export_latest_csv(limit: int = 500) -> Path:
     return CSV_PATH
 
 
-async def scrape_and_update() -> Dict[str, Any]:
-    """Run full scraping, deduplication, DB insertion, and CSV generation."""
+async def scrape_and_update(fl_only: bool = False) -> Dict[str, Any]:
+    """Run full scraping (or FL.ru-only fast radar), deduplication, DB insertion, and CSV generation."""
     await init_db()
 
     async with httpx.AsyncClient(follow_redirects=True) as client:
-        results = await asyncio.gather(
-            fetch_hacker_news(client),
-            fetch_lobsters(client),
-            fetch_remotive(client),
-            fetch_arbeitnow(client),
-            fetch_hn_algolia(client),
-            fetch_github_bounty(client),
-            fetch_weworkremotely(client),
-            fetch_fl_ru(client),
-            return_exceptions=True,
-        )
+        if fl_only:
+            results = await asyncio.gather(fetch_fl_ru(client), return_exceptions=True)
+        else:
+            results = await asyncio.gather(
+                fetch_hacker_news(client),
+                fetch_lobsters(client),
+                fetch_remotive(client),
+                fetch_arbeitnow(client),
+                fetch_hn_algolia(client),
+                fetch_github_bounty(client),
+                fetch_weworkremotely(client),
+                fetch_fl_ru(client),
+                return_exceptions=True,
+            )
 
     all_leads: List[Dict[str, Any]] = []
     for res in results:
@@ -811,7 +815,7 @@ async def scrape_and_update() -> Dict[str, Any]:
         unique_leads[lead["url_hash"]] = lead
 
     # If sources returned few leads, supplement with verified seed contracts
-    if len(unique_leads) < 10:
+    if not fl_only and len(unique_leads) < 10:
         for seed in SEED_LEADS:
             seed_hash = compute_url_hash(seed["url"])
             if seed_hash not in unique_leads:
@@ -821,21 +825,26 @@ async def scrape_and_update() -> Dict[str, Any]:
 
     deduped_leads = list(unique_leads.values())
     new_inserted = await save_leads_to_db(deduped_leads)
-    csv_file = await export_latest_csv()
+    csv_path = "" if fl_only else str(await export_latest_csv())
 
     return {
         "fetched_total": len(all_leads),
         "unique_fetched": len(deduped_leads),
         "new_inserted": new_inserted,
-        "csv_path": str(csv_file),
+        "csv_path": csv_path,
     }
 
 
 def main():
-    stats = asyncio.run(scrape_and_update())
+    parser = argparse.ArgumentParser(description="Scrape leads into SQLite database")
+    parser.add_argument("--fl-only", action="store_true", help="Fast radar: scrape only FL.ru without CSV/seed fallback")
+    args = parser.parse_args()
+
+    stats = asyncio.run(scrape_and_update(fl_only=args.fl_only))
     print(f"[scraper] Success: Fetched {stats['fetched_total']} leads ({stats['unique_fetched']} unique).")
     print(f"[scraper] Inserted {stats['new_inserted']} new leads to leads.db.")
-    print(f"[scraper] Exported latest leads snapshot to: {stats['csv_path']}")
+    if stats["csv_path"]:
+        print(f"[scraper] Exported latest leads snapshot to: {stats['csv_path']}")
 
 
 if __name__ == "__main__":

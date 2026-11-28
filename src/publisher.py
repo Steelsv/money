@@ -158,15 +158,16 @@ async def fetch_unposted_leads(limit: int = 5) -> List[Dict[str, Any]]:
         await conn.close()
 
 
-async def fetch_unnotified_vibecode_leads(limit: int = 10) -> List[Dict[str, Any]]:
+async def fetch_unnotified_vibecode_leads(limit: int = 10, fl_only: bool = False) -> List[Dict[str, Any]]:
     """Fetch new vibecoding gigs that haven't been alerted to ADMIN_USER_ID."""
     conn = await get_connection()
     try:
+        source_filter = "AND source = 'fl_ru'" if fl_only else ""
         async with conn.execute(
-            """
+            f"""
             SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig
             FROM leads
-            WHERE is_vibecode_gig = 1 AND admin_notified = 0
+            WHERE is_vibecode_gig = 1 AND admin_notified = 0 {source_filter}
             ORDER BY id ASC
             LIMIT ?
             """,
@@ -198,11 +199,15 @@ async def mark_lead_admin_notified(lead_id: int):
         await conn.close()
 
 
-async def publish_leads(dry_run: bool = False, limit: int = 5):
+async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = False):
     """Publish unposted leads to public and VIP channels, and notify admin of vibecode gigs."""
     sent_hashes = load_sent_hashes()
-    leads = await fetch_unposted_leads(limit=limit)
-    vibe_leads = await fetch_unnotified_vibecode_leads(limit=10) if settings.ADMIN_USER_ID else []
+    leads = [] if fl_only else await fetch_unposted_leads(limit=limit)
+    vibe_leads = (
+        await fetch_unnotified_vibecode_leads(limit=10, fl_only=fl_only)
+        if settings.ADMIN_USER_ID
+        else []
+    )
 
     if not leads and not vibe_leads:
         logger.info("No unposted leads or vibecode alerts found.")
@@ -316,6 +321,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Publish leads to Telegram channels")
     parser.add_argument("--dry-run", action="store_true", help="Simulate posting without contacting Telegram API")
     parser.add_argument("--limit", type=int, default=5, help="Maximum number of leads to publish per run")
+    parser.add_argument("--fl-only", action="store_true", help="Fast radar: notify ADMIN_USER_ID only with FL.ru leads")
     args = parser.parse_args()
 
-    asyncio.run(publish_leads(dry_run=args.dry_run, limit=args.limit))
+    asyncio.run(publish_leads(dry_run=args.dry_run, limit=args.limit, fl_only=args.fl_only))

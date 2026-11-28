@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: git-push
+  cancel-in-progress: false
+
 jobs:
   pipeline:
     runs-on: ubuntu-latest
