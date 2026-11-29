@@ -1,0 +1,18 @@
+"""Custom Telegram iOS emoji constants (<tg-emoji emoji-id="...">fallback</tg-emoji>, HTML mode only)."""
+
+ICON_BOT = '<tg-emoji emoji-id="6030400221232501136">🤖</tg-emoji>'
+ICON_VIP = '<tg-emoji emoji-id="5836907383292436018">💎</tg-emoji>'
+ICON_BRIEFCASE = '<tg-emoji emoji-id="5938492039971737551">💼</tg-emoji>'
+ICON_STACK = '<tg-emoji emoji-id="5884428842780594914">⚡</tg-emoji>'
+ICON_CODE = '<tg-emoji emoji-id="5940433880585605708">🔨</tg-emoji>'
+ICON_MONEY = '<tg-emoji emoji-id="5904462880941545555">🪙</tg-emoji>'
+ICON_LOCK = '<tg-emoji emoji-id="6037249452824072506">🔒</tg-emoji>'
+ICON_STAR = '<tg-emoji emoji-id="6028338546736107668">⭐️</tg-emoji>'
+ICON_SUB = '<tg-emoji emoji-id="5805331990618053402">🌟</tg-emoji>'
+ICON_FILE = '<tg-emoji emoji-id="6037475557082403885">📁</tg-emoji>'
+ICON_LINK = '<tg-emoji emoji-id="6028171274939797252">🔗</tg-emoji>'
+ICON_RADAR = '<tg-emoji emoji-id="6048723247501938454">🛜</tg-emoji>'
+ICON_TARGET = '<tg-emoji emoji-id="6032949275732742941">🎯</tg-emoji>'
+ICON_DOC = '<tg-emoji emoji-id="6050643982646513651">📄</tg-emoji>'
+ICON_CHANNEL = '<tg-emoji emoji-id="6021418126061605425">📢</tg-emoji>'
+ICON_CHECK = '<tg-emoji emoji-id="5774022692642492953">✅</tg-emoji>'

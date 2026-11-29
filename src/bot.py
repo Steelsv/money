@@ -25,6 +25,17 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 
 from src.config import settings
 from src.db import get_connection, init_db
+from src.icons import (
+    ICON_BOT,
+    ICON_BRIEFCASE,
+    ICON_CHECK,
+    ICON_CODE,
+    ICON_DOC,
+    ICON_FILE,
+    ICON_LINK,
+    ICON_MONEY,
+    ICON_SUB,
+)
 from src.scraper import get_or_build_leads_csv, SEED_LEADS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -167,35 +178,33 @@ async def handle_start(message: Message, command: CommandObject):
 
                 if lang == "ru":
                     header = (
-                        "🎁 <b>Свежий демо-лид из базы Lead Radar:</b>\n\n"
+                        f"{ICON_BOT} <b>Свежий демо-лид из базы Lead Radar:</b>\n\n"
                         if is_fallback
-                        else f"🎁 <b>Бесплатный демо-доступ к лиду #{lead_id}:</b>\n\n"
+                        else f"{ICON_BOT} <b>Бесплатный демо-доступ к лиду #{lead_id}:</b>\n\n"
                     )
                     text = (
                         f"{header}"
-                        f"📌 <b>{title}</b>\n"
-                        f"🏢 <b>Компания:</b> {company}\n"
-                        f"🛠 <b>Стек:</b> {stack}\n"
-                        f"💰 <b>Бюджет:</b> {budget}\n\n"
-                        f"📝 <b>Описание:</b> {desc}...\n\n"
-                        f"🔗 <b>Прямой контакт:</b> {url}\n\n"
-                        f"💡 <i>В закрытом VIP-канале ежедневно публикуются десятки таких заказов с проверенными прямыми контактами!</i>"
+                        f"{ICON_BRIEFCASE} <b>{title}</b>  ·  {company}\n"
+                        f"{ICON_CODE} <b>Стек:</b> {stack}\n"
+                        f"{ICON_MONEY} <b>Бюджет:</b> {budget}\n\n"
+                        f"{ICON_DOC} <b>Описание:</b> {desc}...\n\n"
+                        f"{ICON_LINK} <b>Прямой контакт:</b> {url}\n\n"
+                        f"{ICON_SUB} <i>В закрытом VIP-канале ежедневно публикуются десятки таких заказов с проверенными прямыми контактами!</i>"
                     )
                 else:
                     header = (
-                        "🎁 <b>Fresh demo lead from Lead Radar:</b>\n\n"
+                        f"{ICON_BOT} <b>Fresh demo lead from Lead Radar:</b>\n\n"
                         if is_fallback
-                        else f"🎁 <b>Free demo access to lead #{lead_id}:</b>\n\n"
+                        else f"{ICON_BOT} <b>Free demo access to lead #{lead_id}:</b>\n\n"
                     )
                     text = (
                         f"{header}"
-                        f"📌 <b>{title}</b>\n"
-                        f"🏢 <b>Company:</b> {company}\n"
-                        f"🛠 <b>Stack:</b> {stack}\n"
-                        f"💰 <b>Budget:</b> {budget}\n\n"
-                        f"📝 <b>Description:</b> {desc}...\n\n"
-                        f"🔗 <b>Direct Contact:</b> {url}\n\n"
-                        f"💡 <i>Dozens of verified gigs with direct client contacts are posted daily in the VIP channel!</i>"
+                        f"{ICON_BRIEFCASE} <b>{title}</b>  ·  {company}\n"
+                        f"{ICON_CODE} <b>Stack:</b> {stack}\n"
+                        f"{ICON_MONEY} <b>Budget:</b> {budget}\n\n"
+                        f"{ICON_DOC} <b>Description:</b> {desc}...\n\n"
+                        f"{ICON_LINK} <b>Direct Contact:</b> {url}\n\n"
+                        f"{ICON_SUB} <i>Dozens of verified gigs with direct client contacts are posted daily in the VIP channel!</i>"
                     )
                 await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard(lang))
                 return
@@ -204,22 +213,22 @@ async def handle_start(message: Message, command: CommandObject):
 
     if lang == "ru":
         welcome_text = (
-            f"👋 Привет, {user_name}!\n\n"
+            f"{ICON_BOT} Привет, {user_name}!\n\n"
             f"Это <b>Lead Radar</b> — радар высокооплачиваемых удаленных B2B-контрактов, грантов и IT-заказов.\n\n"
             f"Мы парсим и фильтруем вакансии и прямые лиды из закрытых источников, Hacker News, Remotive и агрегаторов.\n\n"
             f"<b>Что доступно:</b>\n"
-            f"⭐ <b>VIP-канал (30 дней)</b> — моментальные уведомления о новых заказах с прямыми контактами ({settings.STARS_PRICE_SUB} Stars).\n"
-            f"📁 <b>Полная база CSV</b> — выгрузка актуальных лидов за последние 30 дней ({settings.STARS_PRICE_CSV} Stars).\n\n"
+            f"{ICON_SUB} <b>VIP-канал (30 дней)</b> — моментальные уведомления о новых заказах с прямыми контактами ({settings.STARS_PRICE_SUB} Stars).\n"
+            f"{ICON_FILE} <b>Полная база CSV</b> — выгрузка актуальных лидов за последние 30 дней ({settings.STARS_PRICE_CSV} Stars).\n\n"
             f"Выберите действие ниже:"
         )
     else:
         welcome_text = (
-            f"👋 Hello, {user_name}!\n\n"
+            f"{ICON_BOT} Hello, {user_name}!\n\n"
             f"This is <b>Lead Radar</b> — high-paying remote B2B contracts, freelance gigs, and tech projects.\n\n"
             f"We aggregate and filter direct leads from Hacker News, Remotive, Reddit, and global tech boards.\n\n"
             f"<b>Available options:</b>\n"
-            f"⭐ <b>VIP Channel (30 days)</b> — instant alerts for new gigs with direct client contacts ({settings.STARS_PRICE_SUB} Stars).\n"
-            f"📁 <b>Full CSV Database</b> — export of verified leads for the last 30 days ({settings.STARS_PRICE_CSV} Stars).\n\n"
+            f"{ICON_SUB} <b>VIP Channel (30 days)</b> — instant alerts for new gigs with direct client contacts ({settings.STARS_PRICE_SUB} Stars).\n"
+            f"{ICON_FILE} <b>Full CSV Database</b> — export of verified leads for the last 30 days ({settings.STARS_PRICE_CSV} Stars).\n\n"
             f"Select an option below:"
         )
     await message.answer(welcome_text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard(lang))
@@ -445,9 +454,9 @@ async def process_successful_payment(message: Message):
             logger.error(f"Failed to send payment audit log to {log_chat_id}: {e}")
 
     if lang == "ru":
-        success_msg = f"🎉 <b>Оплата успешно получена ({amount} Stars)!</b>\n\n"
+        success_msg = f"{ICON_CHECK} <b>Оплата успешно получена ({amount} Stars)!</b>\n\n"
     else:
-        success_msg = f"🎉 <b>Payment successfully received ({amount} Stars)!</b>\n\n"
+        success_msg = f"{ICON_CHECK} <b>Payment successfully received ({amount} Stars)!</b>\n\n"
 
     # 2. VIP Subscription: create single-use invite link
     if "sub" in payload or "test" in payload:
@@ -460,13 +469,13 @@ async def process_successful_payment(message: Message):
             )
             if lang == "ru":
                 success_msg += (
-                    f"🔗 <b>Ваша одноразовая ссылка для входа в VIP-канал:</b>\n"
+                    f"{ICON_LINK} <b>Ваша одноразовая ссылка для входа в VIP-канал:</b>\n"
                     f"{invite.invite_link}\n\n"
                     f"<i>Ссылка действительна для 1 перехода. Сохраните её!</i>\n\n"
                 )
             else:
                 success_msg += (
-                    f"🔗 <b>Your one-time invite link to the VIP channel:</b>\n"
+                    f"{ICON_LINK} <b>Your one-time invite link to the VIP channel:</b>\n"
                     f"{invite.invite_link}\n\n"
                     f"<i>The link is valid for 1 join. Save it!</i>\n\n"
                 )
@@ -488,7 +497,7 @@ async def process_successful_payment(message: Message):
         csv_bytes = await get_or_build_leads_csv()
         if csv_bytes:
             csv_file = BufferedInputFile(csv_bytes, filename="leads_latest.csv")
-            caption = "📊 <b>Актуальный срез базы лидов в формате CSV</b>" if lang == "ru" else "📊 <b>Latest leads database export (CSV)</b>"
+            caption = f"{ICON_FILE} <b>Актуальный срез базы лидов в формате CSV</b>" if lang == "ru" else f"{ICON_FILE} <b>Latest leads database export (CSV)</b>"
             await bot.send_document(
                 chat_id=user_id,
                 document=csv_file,

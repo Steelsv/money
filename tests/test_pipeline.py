@@ -166,6 +166,8 @@ def test_seo_robots_txt():
 
 
 def test_publisher_vibecode_pitch_text():
+    from src.icons import ICON_TARGET, ICON_MONEY, ICON_RADAR, ICON_DOC
+
     lead = {
         "title": "Need a Telegram Bot for Automated Lead Gen",
         "source": "reddit_forhire",
@@ -174,9 +176,9 @@ def test_publisher_vibecode_pitch_text():
         "raw_content": "<p>Build a <b>Python</b> bot &amp; scraper.</p>",
     }
     alert = build_vibecode_pitch_text(lead)
-    assert "🎯 <b>Need a Telegram Bot for Automated Lead Gen</b>" in alert
-    assert "💰 $1,500 - $3,000  |  📡 reddit_forhire" in alert
-    assert "📝 Build a Python bot &amp; scraper." in alert
+    assert f"{ICON_TARGET} <b>Need a Telegram Bot for Automated Lead Gen</b>" in alert
+    assert f"{ICON_MONEY} $1,500 - $3,000  ·  {ICON_RADAR} reddit_forhire" in alert
+    assert f"{ICON_DOC} Build a Python bot &amp; scraper." in alert
     assert "Шаблон" not in alert
     assert "working prototype" not in alert
     assert "https://reddit.com/r/forhire/comments/example" not in alert
@@ -184,11 +186,14 @@ def test_publisher_vibecode_pitch_text():
     kb = build_admin_alert_keyboard(lead["url"])
     assert kb is not None
     btn = kb.inline_keyboard[0][0]
-    assert btn.text == "🔗 Открыть заказ"
+    assert btn.text == "Открыть заказ ↗"
     assert btn.url == "https://reddit.com/r/forhire/comments/example"
+    assert "<tg-emoji" not in btn.text
 
 
 def test_publisher_vip_clean_html_and_keyboard():
+    from src.icons import ICON_VIP, ICON_DOC
+
     lead = {
         "title": "Senior Python Engineer",
         "company": "Acme Corp",
@@ -199,6 +204,8 @@ def test_publisher_vip_clean_html_and_keyboard():
         "raw_content": '<div class="content-intro"><p>Join our <strong>core</strong> team &amp; build APIs.</p></div>',
     }
     vip_text = build_vip_text(lead)
+    assert ICON_VIP in vip_text
+    assert ICON_DOC in vip_text
     assert "<div" not in vip_text
     assert "<p>" not in vip_text
     assert "Join our core team &amp; build APIs." in vip_text
@@ -207,8 +214,9 @@ def test_publisher_vip_clean_html_and_keyboard():
     kb = build_vip_keyboard(lead["url"])
     assert kb is not None
     btn = kb.inline_keyboard[0][0]
-    assert btn.text == "🔗 Прямая ссылка / Отклик"
+    assert btn.text == "Прямая ссылка / Отклик ↗"
     assert btn.url == "https://example.com/jobs/python-senior"
+    assert "<tg-emoji" not in btn.text
 def test_seo_sitemap_generation():
     pages = ["index.html", "python-remote-contracts.html", "rust-b2b-gigs.html"]
     base_url = "https://lead-radar.github.io"
@@ -249,7 +257,8 @@ def test_publisher_teaser_keyboard():
 
     expected_url = f"https://t.me/EarnWithAlfaBot?start=lead_{lead_id}"
     assert button.url == expected_url
-    assert "Получить контакт лида" in button.text
+    assert "Открыть контакт в боте" in button.text
+    assert "<tg-emoji" not in button.text
 
 
 def test_publisher_deduplication_via_sent_hashes(tmp_path, monkeypatch):
@@ -1062,7 +1071,7 @@ def test_ru_pitch_template_and_routing_isolation(tmp_path, monkeypatch):
 
         # Verify compact RU alert text (no pitch template)
         pitch = build_vibecode_pitch_text(fl_leads[0])
-        assert "🎯 <b>Нужен Telegram бот для заявок</b>" in pitch
+        assert "<b>Нужен Telegram бот для заявок</b>" in pitch
         assert "25 000 ₽" in pitch
         assert "fl_ru" in pitch
         assert "Шаблон отклика" not in pitch
@@ -1088,9 +1097,9 @@ def test_ru_pitch_template_and_routing_isolation(tmp_path, monkeypatch):
         assert mock_send_msg.call_count == 2
         for call in mock_send_msg.call_args_list:
             assert call.kwargs["chat_id"] == 123456
-            assert "🎯 <b>" in call.kwargs["text"]
+            assert "<tg-emoji" in call.kwargs["text"]
             assert "Шаблон" not in call.kwargs["text"]
-            assert call.kwargs["reply_markup"].inline_keyboard[0][0].text == "🔗 Открыть заказ"
+            assert call.kwargs["reply_markup"].inline_keyboard[0][0].text == "Открыть заказ ↗"
 
     asyncio.run(_test())
 
@@ -1235,7 +1244,7 @@ def test_fetch_telegram_public_channels(tmp_path, monkeypatch):
         assert lead["is_vibecode_gig"] == 1
 
         pitch = build_vibecode_pitch_text(lead)
-        assert "🎯 <b>Нужен Telegram бот для приёма заявок</b>" in pitch
+        assert "<b>Нужен Telegram бот для приёма заявок</b>" in pitch
         assert "Шаблон отклика" not in pitch
         assert "Здравствуйте! Увидел вашу задачу" not in pitch
 

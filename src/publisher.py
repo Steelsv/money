@@ -16,6 +16,16 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from src.config import settings
 from src.db import get_connection
+from src.icons import (
+    ICON_BRIEFCASE,
+    ICON_CODE,
+    ICON_DOC,
+    ICON_LOCK,
+    ICON_MONEY,
+    ICON_RADAR,
+    ICON_TARGET,
+    ICON_VIP,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -73,9 +83,9 @@ def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
     desc = html.escape(desc_clean) if desc_clean else title
 
     return (
-        f"🎯 <b>{title}</b>\n"
-        f"💰 {budget}  |  📡 {source}\n"
-        f"📝 {desc}"
+        f"{ICON_TARGET} <b>{title}</b>\n"
+        f"{ICON_MONEY} {budget}  ·  {ICON_RADAR} {source}\n"
+        f"{ICON_DOC} {desc}"
     )
 
 
@@ -85,21 +95,22 @@ def build_admin_alert_keyboard(url: str) -> Optional[InlineKeyboardMarkup]:
     if not clean_url:
         return None
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text="🔗 Открыть заказ", url=clean_url))
+    builder.row(InlineKeyboardButton(text="Открыть заказ ↗", url=clean_url))
     return builder.as_markup()
 
 
 def build_teaser_text(lead: Dict[str, Any]) -> str:
-    """Format a compact anonymized teaser for the public channel."""
+    """Format a compact premium teaser for the public channel."""
     title = html.escape(_clean_short_text(str(lead.get("title") or "Remote Contract"), max_len=140))
     stack = html.escape(str(lead.get("stack") or "General Tech"))
     budget = html.escape(str(lead.get("budget") or "Рыночная ставка"))
 
     return (
-        f"🔥 <b>{title}</b>\n"
-        f"⚡ #{stack.replace(', ', ' #')}\n"
-        f"💰 {budget}\n\n"
-        f"🔒 Прямые контакты заказчика — в закрытой базе. Заберите доступ в боте 👇"
+        f"{ICON_RADAR} <b>Новый B2B-контракт</b>\n\n"
+        f"{ICON_BRIEFCASE} <b>Позиция:</b> {title}\n"
+        f"{ICON_CODE} <b>Стек:</b> #{stack.replace(', ', ' #')}\n"
+        f"{ICON_MONEY} <b>Бюджет:</b> {budget}\n\n"
+        f"{ICON_LOCK} Прямые контакты заказчика — в закрытой базе. Откройте доступ в боте:"
     )
 
 
@@ -108,7 +119,7 @@ def build_teaser_keyboard(lead_id: int) -> InlineKeyboardMarkup:
     bot_username = settings.BOT_USERNAME.lstrip("@")
     deep_link = f"https://t.me/{bot_username}?start=lead_{lead_id}"
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text="🎯 Получить контакт лида", url=deep_link))
+    builder.row(InlineKeyboardButton(text="Открыть контакт в боте ↗", url=deep_link))
     return builder.as_markup()
 
 
@@ -122,15 +133,13 @@ def build_vip_text(lead: Dict[str, Any]) -> str:
     desc = html.escape(_clean_short_text(str(lead.get("raw_content") or ""), max_len=450))
 
     text = (
-        f"💎 <b>[VIP] Эксклюзивный контракт</b>\n\n"
-        f"📌 <b>Проект:</b> {title}\n"
-        f"🏢 <b>Компания/Заказчик:</b> {company}\n"
-        f"🛠 <b>Стек:</b> {stack}\n"
-        f"💵 <b>Бюджет:</b> {budget}\n"
-        f"📡 <b>Источник:</b> {source}"
+        f"{ICON_VIP} <b>[VIP] Эксклюзивный контракт</b>\n\n"
+        f"{ICON_BRIEFCASE} <b>Проект:</b> {title}  ·  {company}\n"
+        f"{ICON_CODE} <b>Стек:</b> {stack}\n"
+        f"{ICON_MONEY} <b>Бюджет:</b> {budget}  ·  {source}"
     )
     if desc:
-        text += f"\n\n📝 <b>Описание:</b>\n{desc}"
+        text += f"\n\n{ICON_DOC} <b>Описание:</b>\n{desc}"
     return text
 
 
@@ -140,7 +149,7 @@ def build_vip_keyboard(url: str) -> Optional[InlineKeyboardMarkup]:
     if not clean_url:
         return None
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text="🔗 Прямая ссылка / Отклик", url=clean_url))
+    builder.row(InlineKeyboardButton(text="Прямая ссылка / Отклик ↗", url=clean_url))
     return builder.as_markup()
 
 
