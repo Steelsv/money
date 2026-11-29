@@ -1034,7 +1034,8 @@ def test_fl_only_radar_mode(tmp_path, monkeypatch):
         finally:
             await conn.close()
 
-        with patch("src.scraper.fetch_fl_ru", new_callable=AsyncMock, return_value=[]):
+        with patch("src.scraper.fetch_fl_ru", new_callable=AsyncMock, return_value=[]), \
+             patch("src.scraper.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]):
             stats = await scrape_and_update(fl_only=True)
             assert stats["fetched_total"] == 0
             assert stats["csv_path"] == ""
@@ -1053,6 +1054,87 @@ def test_fl_only_radar_mode(tmp_path, monkeypatch):
         assert mock_send_msg.call_count == 1
         assert mock_send_msg.call_args.kwargs["chat_id"] == 123456
         assert "Нужен парсер на Python" in mock_send_msg.call_args.kwargs["text"]
+
+    asyncio.run(_test())
+
+
+def test_fetch_telegram_public_channels(tmp_path, monkeypatch):
+    """Verify t.me/s/<channel> parsing, 48h freshness filter, corporate/senior/middle exclusion, and RU DM-only isolation."""
+    import asyncio
+    import httpx
+    from datetime import datetime, timezone, timedelta
+    from src.scraper import fetch_telegram_public_channels, save_leads_to_db
+    from src.publisher import fetch_unposted_leads, fetch_unnotified_vibecode_leads, build_vibecode_pitch_text
+    from src.seo_builder import fetch_all_leads as seo_fetch_all_leads
+
+    now = datetime.now(timezone.utc)
+    fresh_dt = (now - timedelta(hours=3)).isoformat()
+    old_dt = (now - timedelta(hours=72)).isoformat()
+
+    mock_html = f"""
+    <html><body>
+      <div class="tgme_widget_message_wrap js-widget_message_wrap">
+        <div class="tgme_widget_message js-widget_message" data-post="job_python/101">
+          <div class="tgme_widget_message_text js-message_text">Нужен Telegram бот для приёма заявок<br>Стек: Python, FastAPI<br>Бюджет: 30 000 ₽</div>
+          <div class="tgme_widget_message_footer">
+            <a class="tgme_widget_message_date" href="https://t.me/job_python/101"><time datetime="{fresh_dt}"></time></a>
+          </div>
+        </div>
+      </div>
+      <div class="tgme_widget_message_wrap js-widget_message_wrap">
+        <div class="tgme_widget_message js-widget_message" data-post="job_python/102">
+          <div class="tgme_widget_message_text js-message_text">Ищем Middle / Senior Python разработчика на фулл-тайм<br>Telegram бот и API</div>
+          <div class="tgme_widget_message_footer">
+            <a class="tgme_widget_message_date" href="https://t.me/job_python/102"><time datetime="{fresh_dt}"></time></a>
+          </div>
+        </div>
+      </div>
+      <div class="tgme_widget_message_wrap js-widget_message_wrap">
+        <div class="tgme_widget_message js-widget_message" data-post="job_python/100">
+          <div class="tgme_widget_message_text js-message_text">Старый парсер на Python за 15 000 ₽</div>
+          <div class="tgme_widget_message_footer">
+            <a class="tgme_widget_message_date" href="https://t.me/job_python/100"><time datetime="{old_dt}"></time></a>
+          </div>
+        </div>
+      </div>
+    </body></html>
+    """
+
+    async def _test():
+        await init_db()
+        conn = await get_connection()
+        try:
+            await conn.execute("DELETE FROM leads")
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = mock_html
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get = AsyncMock(return_value=mock_resp)
+
+        tg_leads = await fetch_telegram_public_channels(mock_client, channels=["job_python"])
+        assert len(tg_leads) == 1
+        lead = tg_leads[0]
+        assert lead["title"] == "Нужен Telegram бот для приёма заявок"
+        assert lead["url"] == "https://t.me/job_python/101"
+        assert lead["budget"] == "30 000 ₽"
+        assert lead["source"] == "tg_freelance"
+        assert lead["posted"] == 1
+        assert lead["is_vibecode_gig"] == 1
+
+        pitch = build_vibecode_pitch_text(lead)
+        assert "Шаблон отклика (RU)" in pitch
+        assert "Здравствуйте! Увидел вашу задачу" in pitch
+
+        await save_leads_to_db(tg_leads)
+        assert await fetch_unposted_leads(limit=10) == []
+        assert await seo_fetch_all_leads() == []
+        fl_radar_leads = await fetch_unnotified_vibecode_leads(limit=10, fl_only=True)
+        assert len(fl_radar_leads) == 1
+        assert fl_radar_leads[0]["source"] == "tg_freelance"
 
     asyncio.run(_test())
 

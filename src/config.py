@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     STARS_PRICE_SUB: int = 250
     STARS_PRICE_CSV: int = 100
     ENABLE_TEST_INVOICE: bool = False
+    TG_ORDER_CHANNELS: str = "job_python,FreeVacanciesIT"
 
     @field_validator("ADMIN_USER_ID", mode="before")
     @classmethod

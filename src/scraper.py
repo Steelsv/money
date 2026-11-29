@@ -4,6 +4,7 @@ import csv
 from datetime import datetime, timezone, timedelta
 import hashlib
 import html
+from html.parser import HTMLParser
 import io
 import os
 import re
@@ -13,6 +14,7 @@ from typing import List, Dict, Any, Optional
 import feedparser
 import httpx
 
+from src.config import settings
 from src.db import get_connection, init_db
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -68,12 +70,16 @@ HN_FREELANCE_KEYWORDS = [
 
 CORPORATE_EXCLUSIONS = [
     r"\bsenior\b",
+    r"\bmiddle\b",
     r"\bstaff\b",
     r"\bprincipal\b",
     r"\bmanager\b",
     r"\bdirector\b",
     r"\bhead of\b",
     r"\bfull[- ]time\b",
+    r"фулл[- ]?тайм",
+    r"\bв штат\b",
+    r"\bполный (?:рабочий )?день\b",
     r"/\s*yr\b",
     r"\bsalary\b",
 ]
@@ -87,7 +93,7 @@ BOUNTY_STOP_WORDS = [
     "not funded yet",
 ]
 
-RU_FREELANCE_SOURCES = {"fl_ru", "habr_freelance", "weblancer", "kwork"}
+RU_FREELANCE_SOURCES = {"fl_ru", "habr_freelance", "weblancer", "kwork", "tg_freelance"}
 
 RU_VIBECODE_KEYWORDS = [
     r"(?<!\w)(?:бот|боты|бота)(?!\w)",
@@ -202,11 +208,14 @@ def is_vibecode_gig(
     if "github_bounty" in source_lower:
         return True
 
-    # 2. Russian freelance exchanges (fl_ru, habr_freelance, weblancer, kwork)
+    # 2. Russian freelance exchanges (fl_ru, habr_freelance, weblancer, kwork, tg_freelance)
     if source_lower in RU_FREELANCE_SOURCES:
         if any(ex in title_lower for ex in RU_TITLE_EXCLUSIONS):
             return False
         combined_ru = f"{title} {text}".lower()
+        for pat in CORPORATE_EXCLUSIONS:
+            if re.search(pat, combined_ru, re.IGNORECASE):
+                return False
         for pat in RU_VIBECODE_KEYWORDS:
             if re.search(pat, combined_ru, re.IGNORECASE):
                 return True
@@ -665,6 +674,138 @@ async def fetch_fl_ru(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
     return leads
 
 
+class _TelegramChannelParser(HTMLParser):
+    """Lightweight HTML parser for public Telegram web previews (https://t.me/s/<channel>)."""
+
+    def __init__(self):
+        super().__init__()
+        self.posts: List[Dict[str, str]] = []
+        self._current: Optional[Dict[str, Any]] = None
+        self._msg_depth = 0
+        self._text_depth = 0
+
+    def handle_starttag(self, tag: str, attrs):
+        attr_map = dict(attrs)
+        cls = attr_map.get("class", "")
+
+        if tag == "div":
+            if self._current is None and "tgme_widget_message" in cls.split():
+                data_post = attr_map.get("data-post", "")
+                self._current = {"data_post": data_post, "text_parts": [], "datetime": "", "url": ""}
+                self._msg_depth = 1
+                self._text_depth = 0
+                return
+            if self._current is not None:
+                self._msg_depth += 1
+                if self._text_depth > 0:
+                    self._text_depth += 1
+                elif "tgme_widget_message_text" in cls.split():
+                    self._text_depth = 1
+        elif self._current is not None:
+            if tag == "br" and self._text_depth > 0:
+                self._current["text_parts"].append("\n")
+            elif tag == "a" and "tgme_widget_message_date" in cls.split():
+                href = attr_map.get("href", "")
+                if href:
+                    self._current["url"] = href
+            elif tag == "time" and not self._current["datetime"]:
+                dt = attr_map.get("datetime", "")
+                if dt:
+                    self._current["datetime"] = dt
+
+    def handle_endtag(self, tag: str):
+        if tag == "div" and self._current is not None:
+            if self._text_depth > 0:
+                self._text_depth -= 1
+            self._msg_depth -= 1
+            if self._msg_depth <= 0:
+                text = "".join(self._current["text_parts"]).strip()
+                self.posts.append({
+                    "data_post": self._current["data_post"],
+                    "text": re.sub(r"\n{3,}", "\n\n", text),
+                    "datetime": self._current["datetime"],
+                    "url": self._current["url"],
+                })
+                self._current = None
+                self._msg_depth = 0
+                self._text_depth = 0
+
+    def handle_data(self, data: str):
+        if self._current is not None and self._text_depth > 0:
+            self._current["text_parts"].append(data)
+
+
+async def fetch_telegram_public_channels(
+    client: httpx.AsyncClient,
+    channels: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch fresh (<48h) RU freelance/order posts from public Telegram web previews (t.me/s/<channel>)."""
+    if channels is None:
+        channels = [c.strip().lstrip("@") for c in settings.TG_ORDER_CHANNELS.split(",") if c.strip()]
+
+    leads: List[Dict[str, Any]] = []
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadRadar/1.0"}
+    now = datetime.now(timezone.utc)
+    max_age = timedelta(hours=48)
+
+    for channel in channels:
+        url = f"https://t.me/s/{channel}"
+        try:
+            resp = await client.get(url, headers=headers, timeout=15.0, follow_redirects=True)
+            if resp.status_code != 200:
+                continue
+
+            parser = _TelegramChannelParser()
+            parser.feed(resp.text)
+
+            for post in parser.posts:
+                raw_text = post["text"]
+                dt_str = post["datetime"]
+                if not raw_text or not dt_str:
+                    continue
+
+                try:
+                    post_dt = datetime.fromisoformat(dt_str)
+                    if post_dt.tzinfo is None:
+                        post_dt = post_dt.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+
+                if (now - post_dt) > max_age:
+                    continue
+
+                post_url = post["url"].strip()
+                if not post_url and post["data_post"]:
+                    post_url = f"https://t.me/{post['data_post']}"
+                if not post_url:
+                    continue
+
+                first_line = next((ln.strip() for ln in raw_text.splitlines() if ln.strip()), raw_text)
+                title = (first_line[:117] + "...") if len(first_line) > 120 else first_line
+                budget = extract_ru_budget(raw_text) or "Договорная"
+
+                if not is_vibecode_gig(title, text=raw_text, budget=budget, source="tg_freelance"):
+                    continue
+
+                matched_stack = detect_stack(title, raw_text)
+                leads.append({
+                    "title": title,
+                    "company": f"Telegram @{channel}",
+                    "url": post_url,
+                    "url_hash": compute_url_hash(post_url),
+                    "stack": ", ".join(matched_stack) if matched_stack else "python, automation",
+                    "budget": budget,
+                    "source": "tg_freelance",
+                    "raw_content": raw_text[:1000],
+                    "is_vibecode_gig": 1,
+                    "posted": 1,
+                })
+        except Exception as e:
+            print(f"[scraper] Info: Telegram channel @{channel} skipped ({e})")
+
+    return leads
+
+
 async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
     """Save scraped leads with sha256 url deduplication to SQLite."""
     if not leads:
@@ -729,7 +870,7 @@ async def get_or_build_leads_csv(force_refresh: bool = False, limit: int = 500) 
             """
             SELECT id, title, company, url, stack, budget, source, created_at
             FROM leads
-            WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
+            WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork', 'tg_freelance')
             ORDER BY id DESC
             LIMIT ?
             """,
@@ -747,7 +888,7 @@ async def get_or_build_leads_csv(force_refresh: bool = False, limit: int = 500) 
                 """
                 SELECT id, title, company, url, stack, budget, source, created_at
                 FROM leads
-                WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
+                WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork', 'tg_freelance')
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -793,7 +934,11 @@ async def scrape_and_update(fl_only: bool = False) -> Dict[str, Any]:
 
     async with httpx.AsyncClient(follow_redirects=True) as client:
         if fl_only:
-            results = await asyncio.gather(fetch_fl_ru(client), return_exceptions=True)
+            results = await asyncio.gather(
+                fetch_fl_ru(client),
+                fetch_telegram_public_channels(client),
+                return_exceptions=True,
+            )
         else:
             results = await asyncio.gather(
                 fetch_hacker_news(client),
@@ -804,6 +949,7 @@ async def scrape_and_update(fl_only: bool = False) -> Dict[str, Any]:
                 fetch_github_bounty(client),
                 fetch_weworkremotely(client),
                 fetch_fl_ru(client),
+                fetch_telegram_public_channels(client),
                 return_exceptions=True,
             )
 

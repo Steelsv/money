@@ -102,7 +102,7 @@ async def get_lead_by_id(lead_id: int):
             SELECT id, title, company, url, stack, budget, source, raw_content
             FROM leads
             WHERE id = ?
-              AND source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
+              AND source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork', 'tg_freelance')
             """,
             (lead_id,),
         ) as cursor:
@@ -122,7 +122,7 @@ async def get_fallback_demo_lead():
                 """
                 SELECT id, title, company, url, stack, budget, source, raw_content
                 FROM leads
-                WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
+                WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork', 'tg_freelance')
                 ORDER BY id DESC
                 LIMIT 1
                 """

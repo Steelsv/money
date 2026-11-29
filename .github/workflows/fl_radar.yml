@@ -32,7 +32,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run FL.ru Scraper (--fl-only)
+      - name: Run FL.ru & Telegram Radar Scraper (--fl-only)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           BOT_USERNAME: ${{ secrets.BOT_USERNAME }}
@@ -44,7 +44,7 @@ jobs:
         run: |
           python3 -m src.scraper --fl-only
 
-      - name: Run FL.ru Publisher (--fl-only)
+      - name: Run FL.ru & Telegram Radar Publisher (--fl-only)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           BOT_USERNAME: ${{ secrets.BOT_USERNAME }}

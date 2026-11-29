@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 SENT_HASHES_PATH = DATA_DIR / "sent_hashes.json"
-RU_FREELANCE_SOURCES = {"fl_ru", "habr_freelance", "weblancer", "kwork"}
+RU_FREELANCE_SOURCES = {"fl_ru", "habr_freelance", "weblancer", "kwork", "tg_freelance"}
 
 
 def load_sent_hashes() -> Set[str]:
@@ -147,7 +147,7 @@ async def fetch_unposted_leads(limit: int = 5) -> List[Dict[str, Any]]:
             SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, posted
             FROM leads
             WHERE posted = 0
-              AND source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
+              AND source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork', 'tg_freelance')
             ORDER BY id ASC
             LIMIT ?
             """,
@@ -163,7 +163,7 @@ async def fetch_unnotified_vibecode_leads(limit: int = 10, fl_only: bool = False
     """Fetch new vibecoding gigs that haven't been alerted to ADMIN_USER_ID."""
     conn = await get_connection()
     try:
-        source_filter = "AND source = 'fl_ru'" if fl_only else ""
+        source_filter = "AND source IN ('fl_ru', 'tg_freelance')" if fl_only else ""
         async with conn.execute(
             f"""
             SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig

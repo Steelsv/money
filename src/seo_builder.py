@@ -61,7 +61,7 @@ async def fetch_all_leads() -> List[Dict[str, Any]]:
             """
             SELECT id, title, company, url, stack, budget, source, raw_content, created_at
             FROM leads
-            WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork')
+            WHERE source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork', 'tg_freelance')
             ORDER BY id DESC
             """
         ) as cursor:
