@@ -309,6 +309,71 @@ def test_publisher_deduplication_via_sent_hashes(tmp_path, monkeypatch):
     asyncio.run(_test())
 
 
+def test_publisher_limit_applied_after_sent_hashes_filter(tmp_path, monkeypatch):
+    """Regression test: LIMIT must be applied AFTER filtering out leads already in sent_hashes.json."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    from src.db import init_db, get_connection
+
+    test_sent_file = tmp_path / "sent_hashes.json"
+    monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+
+    async def _test():
+        await init_db()
+        conn = await get_connection()
+        try:
+            await conn.execute("DELETE FROM leads")
+            for i in range(1, 9):
+                await conn.execute(
+                    """
+                    INSERT INTO leads (title, company, url, url_hash, stack, budget, source, raw_content, posted, is_vibecode_gig, admin_notified)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
+                    """,
+                    (
+                        f"Lead {i}",
+                        f"Company {i}",
+                        f"https://example.com/lead/{i}",
+                        f"hash_lead_{i}",
+                        "python",
+                        "$100,000",
+                        "remotive",
+                        f"content {i}",
+                    ),
+                )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        # First 5 leads are already in sent_hashes.json; leads 6..8 are new
+        save_sent_hashes({f"hash_lead_{i}" for i in range(1, 6)})
+
+        mock_send_msg = AsyncMock()
+        mock_bot_instance = AsyncMock()
+        mock_bot_instance.send_message = mock_send_msg
+        mock_bot_instance.session.close = AsyncMock()
+
+        with patch("src.publisher.Bot", return_value=mock_bot_instance), \
+             patch("src.publisher.settings.ADMIN_USER_ID", None), \
+             patch("src.publisher.settings.PUBLIC_CHANNEL_ID", "@public"), \
+             patch("src.publisher.settings.VIP_CHANNEL_ID", "@vip"):
+            await publish_leads(dry_run=False, limit=5)
+
+        # Leads 6, 7, 8 -> 3 leads * (1 public teaser + 1 VIP card) = 6 messages
+        assert mock_send_msg.call_count == 6
+        sent_texts = [call.kwargs["text"] for call in mock_send_msg.call_args_list]
+        joined = "\n".join(sent_texts)
+        for i in range(6, 9):
+            assert f"Lead {i}" in joined
+        for i in range(1, 6):
+            assert f"Lead {i}" not in joined
+
+        saved = load_sent_hashes()
+        for i in range(1, 9):
+            assert f"hash_lead_{i}" in saved
+
+    asyncio.run(_test())
+
+
 # ---------------- Bot & FastAPI Tests ----------------
 @pytest.fixture
 def client():

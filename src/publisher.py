@@ -1,10 +1,11 @@
 import argparse
 import asyncio
+import hashlib
 import html
 import json
 import logging
 from pathlib import Path
-from typing import List, Dict, Any, Set
+from typing import List, Dict, Any, Optional, Set
 
 from aiogram import Bot
 from aiogram.enums import ParseMode
@@ -138,8 +139,34 @@ def build_vip_text(lead: Dict[str, Any]) -> str:
     return text
 
 
-async def fetch_unposted_leads(limit: int = 5) -> List[Dict[str, Any]]:
+def _resolve_url_hash(lead: Dict[str, Any]) -> str:
+    """Return existing url_hash or compute SHA-256 from lead URL."""
+    url_hash = lead.get("url_hash")
+    if not url_hash and lead.get("url"):
+        url_hash = hashlib.sha256(lead["url"].strip().encode("utf-8")).hexdigest()
+    return url_hash or ""
+
+
+def _filter_unsent(rows: List[Any], sent_hashes: Set[str], limit: Optional[int]) -> List[Dict[str, Any]]:
+    """Filter out rows already present in sent_hashes BEFORE applying limit."""
+    filtered: List[Dict[str, Any]] = []
+    for row in rows:
+        lead = dict(row)
+        url_hash = _resolve_url_hash(lead)
+        if url_hash and url_hash in sent_hashes:
+            continue
+        filtered.append(lead)
+        if limit is not None and len(filtered) >= limit:
+            break
+    return filtered
+
+
+async def fetch_unposted_leads(
+    limit: int = 5,
+    sent_hashes: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
     """Fetch unposted English/B2B leads from SQLite database (excludes RU freelance DM-only sources)."""
+    hashes = load_sent_hashes() if sent_hashes is None else sent_hashes
     conn = await get_connection()
     try:
         async with conn.execute(
@@ -149,18 +176,21 @@ async def fetch_unposted_leads(limit: int = 5) -> List[Dict[str, Any]]:
             WHERE posted = 0
               AND source NOT IN ('fl_ru', 'habr_freelance', 'weblancer', 'kwork', 'tg_freelance')
             ORDER BY id ASC
-            LIMIT ?
-            """,
-            (limit,),
+            """
         ) as cursor:
             rows = await cursor.fetchall()
-            return [dict(row) for row in rows]
+            return _filter_unsent(rows, hashes, limit)
     finally:
         await conn.close()
 
 
-async def fetch_unnotified_vibecode_leads(limit: int = 10, fl_only: bool = False) -> List[Dict[str, Any]]:
+async def fetch_unnotified_vibecode_leads(
+    limit: int = 10,
+    fl_only: bool = False,
+    sent_hashes: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
     """Fetch new vibecoding gigs that haven't been alerted to ADMIN_USER_ID."""
+    hashes = load_sent_hashes() if sent_hashes is None else sent_hashes
     conn = await get_connection()
     try:
         source_filter = "AND source IN ('fl_ru', 'tg_freelance')" if fl_only else ""
@@ -170,12 +200,10 @@ async def fetch_unnotified_vibecode_leads(limit: int = 10, fl_only: bool = False
             FROM leads
             WHERE is_vibecode_gig = 1 AND admin_notified = 0 {source_filter}
             ORDER BY id ASC
-            LIMIT ?
-            """,
-            (limit,),
+            """
         ) as cursor:
             rows = await cursor.fetchall()
-            return [dict(row) for row in rows]
+            return _filter_unsent(rows, hashes, limit)
     finally:
         await conn.close()
 
@@ -223,9 +251,9 @@ async def _send_message_with_retry(bot: Bot, label: str, **kwargs) -> bool:
 async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = False):
     """Publish unposted leads to public and VIP channels, and notify admin of vibecode gigs."""
     sent_hashes = load_sent_hashes()
-    leads = [] if fl_only else await fetch_unposted_leads(limit=limit)
+    leads = [] if fl_only else await fetch_unposted_leads(limit=limit, sent_hashes=sent_hashes)
     vibe_leads = (
-        await fetch_unnotified_vibecode_leads(limit=10, fl_only=fl_only)
+        await fetch_unnotified_vibecode_leads(limit=10, fl_only=fl_only, sent_hashes=sent_hashes)
         if settings.ADMIN_USER_ID
         else []
     )
