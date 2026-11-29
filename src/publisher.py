@@ -4,6 +4,7 @@ import hashlib
 import html
 import json
 import logging
+import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
 
@@ -50,59 +51,56 @@ def save_sent_hashes(hashes: Set[str]):
         logger.error(f"Failed to save sent hashes to {SENT_HASHES_PATH}: {e}")
 
 
-def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
-    """Format pitch notification for ADMIN_USER_ID with ready-to-send RU or EN pitch."""
-    title = lead.get("title", "Freelance Task")
-    source = lead.get("source") or "radar"
-    url = lead.get("url", "")
-    is_ru = source.lower() in RU_FREELANCE_SOURCES
-    budget = lead.get("budget") or ("Договорная" if is_ru else "Negotiable / Market")
-
-    if is_ru:
-        pitch_template = (
-            f'Здравствуйте! Увидел вашу задачу "{title}" — готов быстро собрать рабочий прототип за 24–48 часов. '
-            f"Специализируюсь на Telegram-ботах, парсерах, автоматизации на Python/FastAPI и быстрых MVP. "
-            f"Пример живого проекта в продакшене: @EarnWithAlfaBot. Подскажите детали, могу показать черновую демку уже сегодня."
-        )
-        pitch_label = "📝 <b>Шаблон отклика (RU):</b>"
-    else:
-        pitch_template = (
-            f"Hi! I saw your post regarding \"{title}\" and I'd love to help you build a working prototype within 24-48 hours.\n\n"
-            f"I specialize in rapid MVP engineering, Telegram bots, web scrapers, and automated API workflows (FastAPI/Python/AI Agents).\n\n"
-            f"Portfolio & live cases:\n"
-            f"• Production Telegram Bot: @EarnWithAlfaBot\n"
-            f"• Curated Tech Gigs & Contracts: https://steelsv.github.io/money/\n\n"
-            f"Let me know if you'd like to see a quick demo or review architecture options."
-        )
-        pitch_label = "📝 <b>Шаблон питча (English):</b>"
-
-    text = (
-        f"🎯 <b>[Vibecoding Opportunity] Новый заказ!</b>\n\n"
-        f"💼 <b>Задача:</b> {html.escape(title)}\n"
-        f"📡 <b>Источник:</b> {html.escape(source)}\n"
-        f"💰 <b>Бюджет:</b> {html.escape(budget)}\n"
-        f"🔗 <b>Прямая ссылка:</b>\n{url}\n\n"
-        f"{pitch_label}\n"
-        f"<code>{html.escape(pitch_template)}</code>"
-    )
+def _clean_short_text(raw: str, max_len: int = 180) -> str:
+    """Strip HTML tags/entities, collapse whitespace, and truncate cleanly."""
+    if not raw:
+        return ""
+    text = re.sub(r"<[^>]+>", " ", str(raw))
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        return text[: max_len - 3].rstrip() + "..."
     return text
+
+
+def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
+    """Format ultra-compact alert card for ADMIN_USER_ID."""
+    title = html.escape(_clean_short_text(str(lead.get("title") or "Freelance Task"), max_len=140))
+    source = html.escape(str(lead.get("source") or "radar"))
+    is_ru = source.lower() in RU_FREELANCE_SOURCES
+    budget = html.escape(str(lead.get("budget") or ("Договорная" if is_ru else "Negotiable / Market")))
+    desc_clean = _clean_short_text(str(lead.get("raw_content") or ""), max_len=180)
+    desc = html.escape(desc_clean) if desc_clean else title
+
+    return (
+        f"🎯 <b>{title}</b>\n"
+        f"💰 {budget}  |  📡 {source}\n"
+        f"📝 {desc}"
+    )
+
+
+def build_admin_alert_keyboard(url: str) -> Optional[InlineKeyboardMarkup]:
+    """Inline button with direct link to the freelance order."""
+    clean_url = (url or "").strip()
+    if not clean_url:
+        return None
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="🔗 Открыть заказ", url=clean_url))
+    return builder.as_markup()
 
 
 def build_teaser_text(lead: Dict[str, Any]) -> str:
-    """Format an anonymized teaser for the public channel."""
-    title = html.escape(str(lead.get("title") or "Remote Contract"))
+    """Format a compact anonymized teaser for the public channel."""
+    title = html.escape(_clean_short_text(str(lead.get("title") or "Remote Contract"), max_len=140))
     stack = html.escape(str(lead.get("stack") or "General Tech"))
     budget = html.escape(str(lead.get("budget") or "Рыночная ставка"))
 
-    text = (
-        f"🔥 <b>Новый B2B-контракт / Проект</b>\n\n"
-        f"💼 <b>Позиция:</b> {title}\n"
-        f"⚡ <b>Стек:</b> #{stack.replace(', ', ' #')}\n"
-        f"💰 <b>Бюджет:</b> {budget}\n"
-        f"🔒 <i>Прямые контакты заказчика и ссылка доступны в закрытой базе.</i>\n\n"
-        f"👇 Заберите демо-доступ и полный контакт в боте:"
+    return (
+        f"🔥 <b>{title}</b>\n"
+        f"⚡ #{stack.replace(', ', ' #')}\n"
+        f"💰 {budget}\n\n"
+        f"🔒 Прямые контакты заказчика — в закрытой базе. Заберите доступ в боте 👇"
     )
-    return text
 
 
 def build_teaser_keyboard(lead_id: int) -> InlineKeyboardMarkup:
@@ -115,16 +113,13 @@ def build_teaser_keyboard(lead_id: int) -> InlineKeyboardMarkup:
 
 
 def build_vip_text(lead: Dict[str, Any]) -> str:
-    """Format full VIP lead card with direct links."""
-    title = html.escape(str(lead.get("title") or "Remote Contract"))
-    company = html.escape(str(lead.get("company") or "Прямой заказчик"))
-    url = str(lead.get("url") or "")
+    """Format clean VIP lead card (link is placed in inline button)."""
+    title = html.escape(_clean_short_text(str(lead.get("title") or "Remote Contract"), max_len=160))
+    company = html.escape(_clean_short_text(str(lead.get("company") or "Прямой заказчик"), max_len=100))
     stack = html.escape(str(lead.get("stack") or "General Tech"))
     budget = html.escape(str(lead.get("budget") or "Рыночная ставка"))
     source = html.escape(str(lead.get("source") or "radar"))
-    raw_content = str(lead.get("raw_content") or "")
-    # Truncate raw content for VIP telegram message length limit
-    desc = html.escape((raw_content[:450] + "...") if len(raw_content) > 450 else raw_content)
+    desc = html.escape(_clean_short_text(str(lead.get("raw_content") or ""), max_len=450))
 
     text = (
         f"💎 <b>[VIP] Эксклюзивный контракт</b>\n\n"
@@ -132,11 +127,21 @@ def build_vip_text(lead: Dict[str, Any]) -> str:
         f"🏢 <b>Компания/Заказчик:</b> {company}\n"
         f"🛠 <b>Стек:</b> {stack}\n"
         f"💵 <b>Бюджет:</b> {budget}\n"
-        f"📡 <b>Источник:</b> {source}\n\n"
-        f"📝 <b>Описание:</b>\n{desc}\n\n"
-        f"🔗 <b>Прямая ссылка / Отклик:</b>\n{url}"
+        f"📡 <b>Источник:</b> {source}"
     )
+    if desc:
+        text += f"\n\n📝 <b>Описание:</b>\n{desc}"
     return text
+
+
+def build_vip_keyboard(url: str) -> Optional[InlineKeyboardMarkup]:
+    """Inline button with direct application link for VIP channel."""
+    clean_url = (url or "").strip()
+    if not clean_url:
+        return None
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="🔗 Прямая ссылка / Отклик", url=clean_url))
+    return builder.as_markup()
 
 
 def _resolve_url_hash(lead: Dict[str, Any]) -> str:
@@ -284,6 +289,7 @@ async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = F
                     continue
 
                 pitch_msg = build_vibecode_pitch_text(vlead)
+                admin_kb = build_admin_alert_keyboard(vlead.get("url", ""))
                 if dry_run:
                     logger.info(f"[DRY-RUN] Would notify ADMIN ({settings.ADMIN_USER_ID}) of vibecode gig #{vlead_id}")
                     if url_hash:
@@ -291,13 +297,19 @@ async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = F
                         save_sent_hashes(sent_hashes)
                     continue
 
-                sent_ok = await _send_message_with_retry(
-                    bot,
-                    label=f"vibecode gig #{vlead_id} to ADMIN",
+                send_kwargs = dict(
                     chat_id=settings.ADMIN_USER_ID,
                     text=pitch_msg,
                     parse_mode=ParseMode.HTML,
                     disable_web_page_preview=True,
+                )
+                if admin_kb is not None:
+                    send_kwargs["reply_markup"] = admin_kb
+
+                sent_ok = await _send_message_with_retry(
+                    bot,
+                    label=f"vibecode gig #{vlead_id} to ADMIN",
+                    **send_kwargs,
                 )
                 if sent_ok:
                     await mark_lead_admin_notified(vlead_id)
@@ -327,6 +339,7 @@ async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = F
             teaser_text = build_teaser_text(lead)
             teaser_kb = build_teaser_keyboard(lead_id)
             vip_text = build_vip_text(lead)
+            vip_kb = build_vip_keyboard(lead.get("url", ""))
 
             if dry_run:
                 logger.info(f"[DRY-RUN] Would post teaser for lead #{lead_id} to {settings.PUBLIC_CHANNEL_ID}")
@@ -351,13 +364,19 @@ async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = F
                 logger.info(f"Published teaser #{lead_id} to {settings.PUBLIC_CHANNEL_ID}")
 
             # 2. Post full card to VIP channel
-            vip_ok = await _send_message_with_retry(
-                bot,
-                label=f"VIP card #{lead_id} to {settings.VIP_CHANNEL_ID}",
+            vip_kwargs = dict(
                 chat_id=settings.VIP_CHANNEL_ID,
                 text=vip_text,
                 parse_mode=ParseMode.HTML,
-                disable_web_page_preview=False,
+                disable_web_page_preview=True,
+            )
+            if vip_kb is not None:
+                vip_kwargs["reply_markup"] = vip_kb
+
+            vip_ok = await _send_message_with_retry(
+                bot,
+                label=f"VIP card #{lead_id} to {settings.VIP_CHANNEL_ID}",
+                **vip_kwargs,
             )
             if vip_ok:
                 logger.info(f"Published VIP card #{lead_id} to {settings.VIP_CHANNEL_ID}")

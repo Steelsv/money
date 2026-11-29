@@ -122,7 +122,38 @@ RU_TITLE_EXCLUSIONS = [
     "таргет",
     "алкомаркет",
     "обзвон",
+    "монтаж",
+    "ретушь",
+    "рилс",
+    "видео",
+    "реклам",
+    "tiktok",
+    "контекст",
+    "приглашать людей",
+    "по продажам",
+    "ищешь работу",
 ]
+
+NON_IT_ROLE_PATTERNS = [
+    r"\bcounsel\b",
+    r"\battorney\b",
+    r"\blegal\b",
+    r"\brecruiter\b",
+    r"\baccount\s+executive\b",
+    r"\bsales\s+representative\b",
+]
+
+BOUNTY_ORG_BLACKLIST = {
+    "ies-boilerroom",
+}
+
+
+def is_non_it_role(title: str) -> bool:
+    """Return True if job title is a non-IT role (legal, recruiting, sales) unsuitable for public/VIP channels."""
+    if not title:
+        return False
+    t = title.lower()
+    return any(re.search(pat, t) for pat in NON_IT_ROLE_PATTERNS)
 
 
 def extract_ru_budget(text: str) -> Optional[str]:
@@ -352,7 +383,7 @@ async def fetch_hacker_news(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
                     item = r.json()
                     if not item:
                         continue
-                    title = item.get("title", "").strip()
+                    title = clean_html(item.get("title", ""))
                     text = clean_html(item.get("text", ""))
                     job_url = item.get("url", "").strip() or f"https://news.ycombinator.com/item?id={item.get('id')}"
                     company = ""
@@ -368,6 +399,9 @@ async def fetch_hacker_news(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
                     elif " is hiring " in title:
                         parts = title.split(" is hiring ", 1)
                         company, title = parts[0].strip(), parts[1].strip()
+
+                    if is_non_it_role(title):
+                        continue
 
                     matched_stack = detect_stack(title, text)
                     budget = normalize_budget(None, matched_stack)
@@ -396,7 +430,7 @@ async def fetch_lobsters(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
         if resp.status_code == 200:
             feed = feedparser.parse(resp.text)
             for entry in feed.entries:
-                title = getattr(entry, "title", "").strip()
+                title = clean_html(getattr(entry, "title", ""))
                 job_url = getattr(entry, "link", "").strip()
                 description = clean_html(getattr(entry, "description", ""))
                 company = ""
@@ -406,6 +440,9 @@ async def fetch_lobsters(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
                 elif " at " in title:
                     parts = title.split(" at ", 1)
                     title, company = parts[0].strip(), parts[1].strip()
+
+                if is_non_it_role(title):
+                    continue
 
                 matched_stack = detect_stack(title, description)
                 budget = normalize_budget(None, matched_stack)
@@ -434,8 +471,10 @@ async def fetch_remotive(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
             data = resp.json()
             jobs = data.get("jobs", [])
             for job in jobs:
-                title = job.get("title", "").strip()
-                company = job.get("company_name", "").strip()
+                title = clean_html(job.get("title", ""))
+                if is_non_it_role(title):
+                    continue
+                company = clean_html(job.get("company_name", ""))
                 job_url = job.get("url", "").strip()
                 description = clean_html(job.get("description", ""))
                 tags = job.get("tags", [])
@@ -473,8 +512,10 @@ async def fetch_arbeitnow(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
             for job in jobs:
                 if not job.get("remote", False):
                     continue
-                title = job.get("title", "").strip()
-                company = job.get("company_name", "").strip()
+                title = clean_html(job.get("title", ""))
+                if is_non_it_role(title):
+                    continue
+                company = clean_html(job.get("company_name", ""))
                 job_url = job.get("url", "").strip()
                 description = clean_html(job.get("description", ""))
                 tags = job.get("tags", [])
@@ -561,11 +602,15 @@ async def fetch_github_bounty(client: httpx.AsyncClient) -> List[Dict[str, Any]]
                 if comments_count >= 5:
                     continue
 
-                title = item.get("title", "").strip()
+                title = clean_html(item.get("title", ""))
                 job_url = item.get("html_url", "").strip()
                 body = clean_html(item.get("body") or "")
                 repo_url = item.get("repository_url", "")
                 company = repo_url.split("/repos/")[-1] if "/repos/" in repo_url else "GitHub Project"
+                org_name = company.split("/")[0].strip().lower()
+
+                if org_name in BOUNTY_ORG_BLACKLIST:
+                    continue
 
                 check_text = f"{company} {title} {body}".lower()
                 if any(stop_word in check_text for stop_word in BOUNTY_STOP_WORDS):
@@ -603,13 +648,16 @@ async def fetch_weworkremotely(client: httpx.AsyncClient) -> List[Dict[str, Any]
         if resp.status_code == 200:
             feed = feedparser.parse(resp.text)
             for entry in feed.entries:
-                title = getattr(entry, "title", "").strip()
+                title = clean_html(getattr(entry, "title", ""))
                 job_url = getattr(entry, "link", "").strip()
                 description = clean_html(getattr(entry, "description", ""))
                 company = "WWR Partner"
                 if ":" in title:
                     parts = title.split(":", 1)
                     company, title = parts[0].strip(), parts[1].strip()
+
+                if is_non_it_role(title):
+                    continue
 
                 matched_stack = detect_stack(title, description)
                 if not matched_stack or not job_url:
@@ -815,11 +863,18 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
     conn = await get_connection()
     try:
         for lead in leads:
+            source = lead.get("source", "")
+            clean_title = clean_html(str(lead.get("title") or ""))
+            if source not in RU_FREELANCE_SOURCES and is_non_it_role(clean_title):
+                continue
+
+            clean_company = clean_html(str(lead.get("company") or ""))
+            clean_raw = clean_html(str(lead.get("raw_content") or ""))[:1000]
+
             vibe_flag = lead.get("is_vibecode_gig")
             if vibe_flag is None:
-                vibe_flag = 1 if is_vibecode_gig(lead["title"], lead.get("raw_content", ""), budget=lead.get("budget", ""), source=lead.get("source", "")) else 0
+                vibe_flag = 1 if is_vibecode_gig(clean_title, clean_raw, budget=lead.get("budget", ""), source=source) else 0
 
-            source = lead.get("source", "")
             posted_flag = lead.get("posted", 1 if source in RU_FREELANCE_SOURCES else 0)
             url_hash = lead.get("url_hash") or compute_url_hash(lead["url"])
 
@@ -830,14 +885,14 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    lead["title"],
-                    lead["company"],
+                    clean_title,
+                    clean_company,
                     lead["url"],
                     url_hash,
                     lead["stack"],
                     lead["budget"],
                     source,
-                    lead["raw_content"],
+                    clean_raw,
                     vibe_flag,
                     posted_flag,
                 ),

@@ -29,6 +29,9 @@ from src.publisher import (
     build_teaser_text,
     build_teaser_keyboard,
     build_vibecode_pitch_text,
+    build_admin_alert_keyboard,
+    build_vip_text,
+    build_vip_keyboard,
     publish_leads,
     fetch_unposted_leads,
     load_sent_hashes,
@@ -168,13 +171,44 @@ def test_publisher_vibecode_pitch_text():
         "source": "reddit_forhire",
         "url": "https://reddit.com/r/forhire/comments/example",
         "budget": "$1,500 - $3,000",
+        "raw_content": "<p>Build a <b>Python</b> bot &amp; scraper.</p>",
     }
-    pitch = build_vibecode_pitch_text(lead)
-    assert "@EarnWithAlfaBot" in pitch
-    assert "https://steelsv.github.io/money/" in pitch
-    assert "working prototype within 24-48 hours" in pitch
-    assert "Need a Telegram Bot for Automated Lead Gen" in pitch
-    assert "https://reddit.com/r/forhire/comments/example" in pitch
+    alert = build_vibecode_pitch_text(lead)
+    assert "🎯 <b>Need a Telegram Bot for Automated Lead Gen</b>" in alert
+    assert "💰 $1,500 - $3,000  |  📡 reddit_forhire" in alert
+    assert "📝 Build a Python bot &amp; scraper." in alert
+    assert "Шаблон" not in alert
+    assert "working prototype" not in alert
+    assert "https://reddit.com/r/forhire/comments/example" not in alert
+
+    kb = build_admin_alert_keyboard(lead["url"])
+    assert kb is not None
+    btn = kb.inline_keyboard[0][0]
+    assert btn.text == "🔗 Открыть заказ"
+    assert btn.url == "https://reddit.com/r/forhire/comments/example"
+
+
+def test_publisher_vip_clean_html_and_keyboard():
+    lead = {
+        "title": "Senior Python Engineer",
+        "company": "Acme Corp",
+        "url": "https://example.com/jobs/python-senior",
+        "stack": "python, backend",
+        "budget": "$120,000 / yr",
+        "source": "remotive",
+        "raw_content": '<div class="content-intro"><p>Join our <strong>core</strong> team &amp; build APIs.</p></div>',
+    }
+    vip_text = build_vip_text(lead)
+    assert "<div" not in vip_text
+    assert "<p>" not in vip_text
+    assert "Join our core team &amp; build APIs." in vip_text
+    assert "https://example.com/jobs/python-senior" not in vip_text
+
+    kb = build_vip_keyboard(lead["url"])
+    assert kb is not None
+    btn = kb.inline_keyboard[0][0]
+    assert btn.text == "🔗 Прямая ссылка / Отклик"
+    assert btn.url == "https://example.com/jobs/python-senior"
 def test_seo_sitemap_generation():
     pages = ["index.html", "python-remote-contracts.html", "rust-b2b-gigs.html"]
     base_url = "https://lead-radar.github.io"
@@ -913,6 +947,13 @@ def test_scraper_fetch_hn_algolia_and_github_bounty():
                     "repository_url": "https://api.github.com/repos/org/testnet",
                     "comments": 1,  # Should be excluded (testnet/faucet/demo)
                 },
+                {
+                    "title": "Build automation bot ($400 bounty)",
+                    "html_url": "https://github.com/IES-BoilerRoom/app/issues/14",
+                    "body": "Python bot for IES-BoilerRoom",
+                    "repository_url": "https://api.github.com/repos/IES-BoilerRoom/app",
+                    "comments": 0,  # Should be excluded (blacklisted org IES-BoilerRoom)
+                },
             ]
         }
 
@@ -1019,19 +1060,20 @@ def test_ru_pitch_template_and_routing_isolation(tmp_path, monkeypatch):
         assert fl_leads[1]["budget"] == "Договорная"
         assert "/ yr" not in fl_leads[1]["budget"]
 
-        # Verify RU pitch text
+        # Verify compact RU alert text (no pitch template)
         pitch = build_vibecode_pitch_text(fl_leads[0])
-        assert "Здравствуйте! Увидел вашу задачу" in pitch
-        assert "@EarnWithAlfaBot" in pitch
-        assert "24–48 часов" in pitch
-        assert "Шаблон отклика (RU)" in pitch
+        assert "🎯 <b>Нужен Telegram бот для заявок</b>" in pitch
+        assert "25 000 ₽" in pitch
+        assert "fl_ru" in pitch
+        assert "Шаблон отклика" not in pitch
+        assert "Здравствуйте! Увидел вашу задачу" not in pitch
 
         # Save to DB and verify strict isolation from public/VIP and SEO site
         await save_leads_to_db(fl_leads)
         assert await fetch_unposted_leads(limit=10) == []
         assert await seo_fetch_all_leads() == []
 
-        # Verify publish_leads sends RU leads ONLY to ADMIN_USER_ID DM
+        # Verify publish_leads sends RU leads ONLY to ADMIN_USER_ID DM with inline button
         mock_send_msg = AsyncMock()
         mock_bot_instance = AsyncMock()
         mock_bot_instance.send_message = mock_send_msg
@@ -1046,7 +1088,9 @@ def test_ru_pitch_template_and_routing_isolation(tmp_path, monkeypatch):
         assert mock_send_msg.call_count == 2
         for call in mock_send_msg.call_args_list:
             assert call.kwargs["chat_id"] == 123456
-            assert "Здравствуйте! Увидел вашу задачу" in call.kwargs["text"]
+            assert "🎯 <b>" in call.kwargs["text"]
+            assert "Шаблон" not in call.kwargs["text"]
+            assert call.kwargs["reply_markup"].inline_keyboard[0][0].text == "🔗 Открыть заказ"
 
     asyncio.run(_test())
 
@@ -1191,8 +1235,9 @@ def test_fetch_telegram_public_channels(tmp_path, monkeypatch):
         assert lead["is_vibecode_gig"] == 1
 
         pitch = build_vibecode_pitch_text(lead)
-        assert "Шаблон отклика (RU)" in pitch
-        assert "Здравствуйте! Увидел вашу задачу" in pitch
+        assert "🎯 <b>Нужен Telegram бот для приёма заявок</b>" in pitch
+        assert "Шаблон отклика" not in pitch
+        assert "Здравствуйте! Увидел вашу задачу" not in pitch
 
         await save_leads_to_db(tg_leads)
         assert await fetch_unposted_leads(limit=10) == []
@@ -1202,6 +1247,29 @@ def test_fetch_telegram_public_channels(tmp_path, monkeypatch):
         assert fl_radar_leads[0]["source"] == "tg_freelance"
 
     asyncio.run(_test())
+
+
+def test_non_it_role_and_ru_exclusions():
+    from src.scraper import is_non_it_role, is_vibecode_gig
+
+    assert is_non_it_role("Senior Legal Counsel")
+    assert is_non_it_role("Corporate Attorney")
+    assert is_non_it_role("Technical Recruiter")
+    assert is_non_it_role("Enterprise Account Executive")
+    assert is_non_it_role("Sales Representative")
+    assert not is_non_it_role("Senior Python Backend Engineer")
+
+    # RU exclusions
+    for bad_title in [
+        "Нужен монтаж видео для рилс",
+        "Ретушь фото для сайта",
+        "Настройка реклам в tiktok",
+        "Ведение контекст рекламы",
+        "Нужно приглашать людей в телеграм",
+        "Менеджер по продажам",
+        "Ищешь работу на удаленке?",
+    ]:
+        assert not is_vibecode_gig(bad_title, source="fl_ru"), f"Should exclude: {bad_title}"
 
 
 def test_publisher_rate_limit_429_and_no_duplicates(tmp_path, monkeypatch):
