@@ -682,6 +682,99 @@ async def fetch_weworkremotely(client: httpx.AsyncClient) -> List[Dict[str, Any]
     return leads
 
 
+FL_RU_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+FL_RU_CATEGORY_EXCLUSIONS = ("дизайн", "тексты", "реклама", "1с-битрикс", "wordpress")
+FL_RU_MAX_REPLIES = 15
+
+
+def _parse_fl_ru_page(page_html: str) -> Dict[str, Any]:
+    """Extract replies count, closed status, free-reply flag, category, and description from FL.ru HTML."""
+    lower_html = page_html.lower()
+
+    replies_match = re.search(
+        r"Откликнул(?:ись|ся)\s*:?\s*(?:<[^>]+>\s*)*(\d+)",
+        page_html,
+        re.IGNORECASE,
+    )
+    replies_count = int(replies_match.group(1)) if replies_match else None
+
+    is_closed = (
+        "заказ находится в архиве" in lower_html
+        or "заказчик выбрал исполнителя" in lower_html
+    )
+    is_for_all = bool(re.search(r"для\s+всех", page_html, re.IGNORECASE))
+
+    category = ""
+    crumb_block = re.search(
+        r"BreadcrumbList[\s\S]{0,4000}?(?=<(?:h1|div[^>]+class=\"[^\"]*fl-project)|\Z)",
+        page_html,
+        re.IGNORECASE,
+    )
+    if crumb_block:
+        crumbs = re.findall(r'<span[^>]+itemprop=["\']name["\'][^>]*>(.*?)</span>', crumb_block.group(0), re.IGNORECASE | re.DOTALL)
+        cleaned_crumbs = [clean_html(c) for c in crumbs if clean_html(c) and clean_html(c).lower() != "все проекты"]
+        if cleaned_crumbs:
+            category = " / ".join(cleaned_crumbs)
+
+    desc_match = re.search(
+        r'id=["\']projectp\d+["\'][^>]*>(.*?)</div>',
+        page_html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not desc_match:
+        desc_match = re.search(
+            r'class=["\'][^"\']*fl-project-content__description-text[^"\']*["\'][^>]*>(.*?)</div>',
+            page_html,
+            re.IGNORECASE | re.DOTALL,
+        )
+    full_desc = clean_html(desc_match.group(1))[:450] if desc_match else ""
+
+    return {
+        "replies_count": replies_count,
+        "is_closed": is_closed,
+        "is_for_all": is_for_all,
+        "category": category,
+        "full_desc": full_desc,
+    }
+
+
+async def enrich_fl_ru_lead(client: httpx.AsyncClient, lead: Dict[str, Any]) -> Dict[str, Any]:
+    """Fetch FL.ru project page to enrich lead with replies count, status, category, and full description."""
+    enriched = dict(lead)
+    job_url = (lead.get("url") or "").strip()
+    if not job_url:
+        return enriched
+
+    try:
+        resp = await client.get(
+            job_url,
+            headers=FL_RU_BROWSER_HEADERS,
+            timeout=5.0,
+            follow_redirects=True,
+        )
+        if resp.status_code != 200:
+            return enriched
+
+        parsed = _parse_fl_ru_page(resp.text)
+        enriched["replies_count"] = parsed["replies_count"]
+        enriched["is_closed"] = parsed["is_closed"]
+        enriched["is_for_all"] = parsed["is_for_all"]
+        enriched["category"] = parsed["category"]
+        if parsed["full_desc"]:
+            enriched["raw_content"] = parsed["full_desc"]
+    except Exception:
+        return enriched
+
+    return enriched
+
+
 async def fetch_fl_ru(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
     """Fetch live Russian freelance orders from FL.ru official RSS feed."""
     url = "https://www.fl.ru/rss/all.xml"
@@ -691,6 +784,7 @@ async def fetch_fl_ru(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
         resp = await client.get(url, headers=headers, timeout=10.0, follow_redirects=True)
         if resp.status_code == 200:
             feed = feedparser.parse(resp.text)
+            candidates: List[Dict[str, Any]] = []
             for entry in feed.entries:
                 raw_title = clean_html(getattr(entry, "title", ""))
                 job_url = getattr(entry, "link", "").strip()
@@ -705,7 +799,7 @@ async def fetch_fl_ru(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
                     continue
 
                 matched_stack = detect_stack(title, description)
-                leads.append({
+                candidates.append({
                     "title": title,
                     "company": "FL.ru Заказчик",
                     "url": job_url,
@@ -717,6 +811,21 @@ async def fetch_fl_ru(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
                     "is_vibecode_gig": 1,
                     "posted": 1,
                 })
+
+            if candidates:
+                enriched_leads = await asyncio.gather(
+                    *(enrich_fl_ru_lead(client, c) for c in candidates)
+                )
+                for item in enriched_leads:
+                    if item.get("is_closed"):
+                        continue
+                    replies_count = item.get("replies_count")
+                    if replies_count is not None and replies_count >= FL_RU_MAX_REPLIES:
+                        continue
+                    cat_lower = (item.get("category") or "").lower()
+                    if any(excl in cat_lower for excl in FL_RU_CATEGORY_EXCLUSIONS):
+                        continue
+                    leads.append(item)
     except Exception as e:
         print(f"[scraper] Info: FL.ru skipped ({e})")
     return leads
@@ -877,12 +986,16 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
 
             posted_flag = lead.get("posted", 1 if source in RU_FREELANCE_SOURCES else 0)
             url_hash = lead.get("url_hash") or compute_url_hash(lead["url"])
+            replies_count = lead.get("replies_count")
+            raw_is_for_all = lead.get("is_for_all")
+            is_for_all = (1 if raw_is_for_all else 0) if raw_is_for_all is not None else None
 
             cursor = await conn.execute(
                 """
                 INSERT OR IGNORE INTO leads (
-                    title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig, posted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, company, url, url_hash, stack, budget, source, raw_content,
+                    is_vibecode_gig, posted, replies_count, is_for_all
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_title,
@@ -895,6 +1008,8 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
                     clean_raw,
                     vibe_flag,
                     posted_flag,
+                    replies_count,
+                    is_for_all,
                 ),
             )
             if cursor.rowcount > 0:

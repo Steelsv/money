@@ -28,11 +28,18 @@ async def init_db():
                 posted INTEGER DEFAULT 0,
                 is_vibecode_gig INTEGER DEFAULT 0,
                 admin_notified INTEGER DEFAULT 0,
+                replies_count INTEGER,
+                is_for_all INTEGER,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
         # Safe migrations for existing databases
-        for col, col_type in [("is_vibecode_gig", "INTEGER DEFAULT 0"), ("admin_notified", "INTEGER DEFAULT 0")]:
+        for col, col_type in [
+            ("is_vibecode_gig", "INTEGER DEFAULT 0"),
+            ("admin_notified", "INTEGER DEFAULT 0"),
+            ("replies_count", "INTEGER"),
+            ("is_for_all", "INTEGER"),
+        ]:
             try:
                 await db.execute(f"ALTER TABLE leads ADD COLUMN {col} {col_type}")
             except Exception:

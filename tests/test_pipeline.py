@@ -15,6 +15,7 @@ from src.scraper import (
     extract_bounty_amount,
     extract_ru_budget,
     fetch_fl_ru,
+    enrich_fl_ru_lead,
     save_leads_to_db,
     _CSV_CACHE,
 )
@@ -1425,5 +1426,100 @@ def test_bot_cold_start_empty_db_deeplink_and_payment():
         # Audit log sent to admin, never VIP/Public
         send_msg_mock.assert_called_once()
         assert send_msg_mock.call_args.kwargs["chat_id"] == 111222
+
+    asyncio.run(_test())
+
+
+def test_enrich_fl_ru_lead_and_filtering():
+    import asyncio
+    import httpx
+
+    async def _test():
+        long_desc = "Нужен Python разработчик для создания Telegram-бота с интеграцией Stripe и FastAPI. " * 10
+        sample_html = f"""
+        <html><body>
+          <div itemtype="https://schema.org/BreadcrumbList">
+            <span itemprop="name">Все проекты</span>
+            <span itemprop="name">Программирование</span>
+            <span itemprop="name">Веб-программирование</span>
+          </div>
+          <div>Откликнулись: 4</div>
+          <span>Для всех</span>
+          <div id="projectp5530995" class="text-5 fl-project-content__description-text">{long_desc}</div>
+        </body></html>
+        """
+
+        base_lead = {
+            "title": "Telegram бот на Python",
+            "url": "https://www.fl.ru/projects/5530995/bot.html",
+            "raw_content": "Короткое RSS описание",
+            "budget": "15 000 ₽",
+            "source": "fl_ru",
+        }
+
+        mock_ok = MagicMock(status_code=200, text=sample_html)
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get = AsyncMock(return_value=mock_ok)
+
+        enriched = await enrich_fl_ru_lead(mock_client, base_lead)
+        assert enriched["replies_count"] == 4
+        assert enriched["is_closed"] is False
+        assert enriched["is_for_all"] is True
+        assert enriched["category"] == "Программирование / Веб-программирование"
+        assert len(enriched["raw_content"]) == 450
+
+        # Soft fallback on 403
+        mock_403 = MagicMock(status_code=403, text="Forbidden")
+        mock_client.get = AsyncMock(return_value=mock_403)
+        fallback = await enrich_fl_ru_lead(mock_client, base_lead)
+        assert fallback["raw_content"] == "Короткое RSS описание"
+        assert fallback.get("replies_count") is None
+
+        # Admin card formatting: status line + 400-char preview
+        pitch = build_vibecode_pitch_text(enriched)
+        assert "Откликов: 4 · Для всех" in pitch
+        assert len(enriched["raw_content"]) == 450
+        assert "..." in pitch
+
+        enriched_paid = dict(enriched, is_for_all=False, replies_count=7)
+        assert "Откликов: 7 · Платный" in build_vibecode_pitch_text(enriched_paid)
+
+        # Filtering in fetch_fl_ru: closed, >= 15 replies, excluded category
+        rss_xml = """<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0"><channel>
+          <item><title>Telegram бот 1</title><link>https://www.fl.ru/projects/1/a.html</link><description>Python бот</description></item>
+          <item><title>Telegram бот 2 (закрыт)</title><link>https://www.fl.ru/projects/2/b.html</link><description>Python бот</description></item>
+          <item><title>Telegram бот 3 (много откликов)</title><link>https://www.fl.ru/projects/3/c.html</link><description>Python бот</description></item>
+          <item><title>Сайт на WordPress и бот</title><link>https://www.fl.ru/projects/4/d.html</link><description>Python бот</description></item>
+        </channel></rss>"""
+
+        pages = {
+            "https://www.fl.ru/rss/all.xml": MagicMock(status_code=200, text=rss_xml),
+            "https://www.fl.ru/projects/1/a.html": MagicMock(
+                status_code=200,
+                text='<div itemtype="https://schema.org/BreadcrumbList"><span itemprop="name">Программирование</span></div><div>Откликнулся: 1</div>',
+            ),
+            "https://www.fl.ru/projects/2/b.html": MagicMock(
+                status_code=200,
+                text="<div>Заказ находится в архиве</div><div>Откликнулись: 2</div>",
+            ),
+            "https://www.fl.ru/projects/3/c.html": MagicMock(
+                status_code=200,
+                text="<div>Откликнулись: 15</div>",
+            ),
+            "https://www.fl.ru/projects/4/d.html": MagicMock(
+                status_code=200,
+                text='<div itemtype="https://schema.org/BreadcrumbList"><span itemprop="name">WordPress</span></div><div>Откликнулись: 3</div>',
+            ),
+        }
+
+        async def _route_get(url, **kwargs):
+            return pages[url]
+
+        mock_client.get = AsyncMock(side_effect=_route_get)
+        filtered = await fetch_fl_ru(mock_client)
+        assert len(filtered) == 1
+        assert filtered[0]["url"] == "https://www.fl.ru/projects/1/a.html"
+        assert filtered[0]["replies_count"] == 1
 
     asyncio.run(_test())

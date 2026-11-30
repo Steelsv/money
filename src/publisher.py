@@ -79,12 +79,19 @@ def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
     source = html.escape(str(lead.get("source") or "radar"))
     is_ru = source.lower() in RU_FREELANCE_SOURCES
     budget = html.escape(str(lead.get("budget") or ("Договорная" if is_ru else "Negotiable / Market")))
-    desc_clean = _clean_short_text(str(lead.get("raw_content") or ""), max_len=180)
+    desc_clean = _clean_short_text(str(lead.get("raw_content") or ""), max_len=400)
     desc = html.escape(desc_clean) if desc_clean else title
+
+    replies_count = lead.get("replies_count")
+    status_line = ""
+    if replies_count is not None:
+        access_label = "Для всех" if lead.get("is_for_all") else "Платный"
+        status_line = f"\nОткликов: {replies_count} · {access_label}"
 
     return (
         f"{ICON_TARGET} <b>{title}</b>\n"
-        f"{ICON_MONEY} {budget}  ·  {ICON_RADAR} {source}\n"
+        f"{ICON_MONEY} {budget}  ·  {ICON_RADAR} {source}"
+        f"{status_line}\n"
         f"{ICON_DOC} {desc}"
     )
 
