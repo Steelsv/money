@@ -214,7 +214,7 @@ async def fetch_unnotified_vibecode_leads(
     hashes = load_sent_hashes() if sent_hashes is None else sent_hashes
     conn = await get_connection()
     try:
-        source_filter = "AND source IN ('fl_ru', 'tg_freelance')" if fl_only else ""
+        source_filter = "AND source IN ('kwork', 'tg_freelance')" if fl_only else ""
         async with conn.execute(
             f"""
             SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig
@@ -413,7 +413,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Publish leads to Telegram channels")
     parser.add_argument("--dry-run", action="store_true", help="Simulate posting without contacting Telegram API")
     parser.add_argument("--limit", type=int, default=5, help="Maximum number of leads to publish per run")
-    parser.add_argument("--fl-only", action="store_true", help="Fast radar: notify ADMIN_USER_ID only with FL.ru leads")
+    parser.add_argument("--fl-only", action="store_true", help="Fast radar: notify ADMIN_USER_ID only with Kwork & Telegram leads")
     args = parser.parse_args()
 
     asyncio.run(publish_leads(dry_run=args.dry_run, limit=args.limit, fl_only=args.fl_only))

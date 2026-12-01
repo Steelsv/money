@@ -6,6 +6,7 @@ import hashlib
 import html
 from html.parser import HTMLParser
 import io
+import json
 import os
 import re
 from pathlib import Path
@@ -134,6 +135,32 @@ RU_TITLE_EXCLUSIONS = [
     "ищешь работу",
 ]
 
+RADAR_STOP_WORDS = (
+    "тильда",
+    "tilda",
+    "битрикс",
+    "bitrix",
+    "modx",
+    "wordpress",
+    "вордпресс",
+    "1с",
+    "ugc",
+    "ролик",
+    "рилс",
+    "reels",
+    "tiktok",
+    "монтаж",
+    "озвучк",
+    "домофон",
+    "бирж",
+)
+
+
+def has_radar_stop_words(title: str, text: str = "") -> bool:
+    """Case-insensitive check for radar stop words across title and description."""
+    combined = f"{title} {text}".lower()
+    return any(stop_word in combined for stop_word in RADAR_STOP_WORDS)
+
 NON_IT_ROLE_PATTERNS = [
     r"\bcounsel\b",
     r"\battorney\b",
@@ -239,8 +266,10 @@ def is_vibecode_gig(
     if "github_bounty" in source_lower:
         return True
 
-    # 2. Russian freelance exchanges (fl_ru, habr_freelance, weblancer, kwork, tg_freelance)
+    # 2. Russian freelance exchanges (kwork, tg_freelance, habr_freelance, weblancer)
     if source_lower in RU_FREELANCE_SOURCES:
+        if has_radar_stop_words(title, text):
+            return False
         if any(ex in title_lower for ex in RU_TITLE_EXCLUSIONS):
             return False
         combined_ru = f"{title} {text}".lower()
@@ -682,7 +711,7 @@ async def fetch_weworkremotely(client: httpx.AsyncClient) -> List[Dict[str, Any]
     return leads
 
 
-FL_RU_BROWSER_HEADERS = {
+KWORK_BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -690,144 +719,91 @@ FL_RU_BROWSER_HEADERS = {
     ),
     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
 }
-FL_RU_CATEGORY_EXCLUSIONS = ("дизайн", "тексты", "реклама", "1с-битрикс", "wordpress")
-FL_RU_MAX_REPLIES = 15
+KWORK_PROJECTS_URL = "https://kwork.ru/projects?c=41"
 
 
-def _parse_fl_ru_page(page_html: str) -> Dict[str, Any]:
-    """Extract replies count, closed status, free-reply flag, category, and description from FL.ru HTML."""
-    lower_html = page_html.lower()
+def _extract_kwork_wants(page_html: str) -> List[Dict[str, Any]]:
+    """Extract project items from Kwork's embedded window.stateData JSON."""
+    marker = "window.stateData"
+    marker_idx = page_html.find(marker)
+    if marker_idx == -1:
+        return []
 
-    replies_match = re.search(
-        r"Откликнул(?:ись|ся)\s*:?\s*(?:<[^>]+>\s*)*(\d+)",
-        page_html,
-        re.IGNORECASE,
-    )
-    replies_count = int(replies_match.group(1)) if replies_match else None
-
-    is_closed = (
-        "заказ находится в архиве" in lower_html
-        or "заказчик выбрал исполнителя" in lower_html
-    )
-    is_for_all = bool(re.search(r"для\s+всех", page_html, re.IGNORECASE))
-
-    category = ""
-    crumb_block = re.search(
-        r"BreadcrumbList[\s\S]{0,4000}?(?=<(?:h1|div[^>]+class=\"[^\"]*fl-project)|\Z)",
-        page_html,
-        re.IGNORECASE,
-    )
-    if crumb_block:
-        crumbs = re.findall(r'<span[^>]+itemprop=["\']name["\'][^>]*>(.*?)</span>', crumb_block.group(0), re.IGNORECASE | re.DOTALL)
-        cleaned_crumbs = [clean_html(c) for c in crumbs if clean_html(c) and clean_html(c).lower() != "все проекты"]
-        if cleaned_crumbs:
-            category = " / ".join(cleaned_crumbs)
-
-    desc_match = re.search(
-        r'id=["\']projectp\d+["\'][^>]*>(.*?)</div>',
-        page_html,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if not desc_match:
-        desc_match = re.search(
-            r'class=["\'][^"\']*fl-project-content__description-text[^"\']*["\'][^>]*>(.*?)</div>',
-            page_html,
-            re.IGNORECASE | re.DOTALL,
-        )
-    full_desc = clean_html(desc_match.group(1))[:450] if desc_match else ""
-
-    return {
-        "replies_count": replies_count,
-        "is_closed": is_closed,
-        "is_for_all": is_for_all,
-        "category": category,
-        "full_desc": full_desc,
-    }
-
-
-async def enrich_fl_ru_lead(client: httpx.AsyncClient, lead: Dict[str, Any]) -> Dict[str, Any]:
-    """Fetch FL.ru project page to enrich lead with replies count, status, category, and full description."""
-    enriched = dict(lead)
-    job_url = (lead.get("url") or "").strip()
-    if not job_url:
-        return enriched
+    brace_idx = page_html.find("{", marker_idx)
+    if brace_idx == -1:
+        return []
 
     try:
+        state_data, _ = json.JSONDecoder().raw_decode(page_html, brace_idx)
+    except json.JSONDecodeError:
+        return []
+
+    wants = state_data.get("wantsListData", {}).get("wants", [])
+    return wants if isinstance(wants, list) else []
+
+
+def _format_kwork_budget(want: Dict[str, Any]) -> str:
+    """Format Kwork project priceLimit/possiblePriceLimit into readable RUB string."""
+    raw_price = want.get("priceLimit") or want.get("possiblePriceLimit")
+    if raw_price is None:
+        return "Договорная"
+    try:
+        amount = int(float(raw_price))
+        return f"{amount} ₽" if amount > 0 else "Договорная"
+    except (TypeError, ValueError):
+        return "Договорная"
+
+
+async def fetch_kwork(client: httpx.AsyncClient, url: str = KWORK_PROJECTS_URL) -> List[Dict[str, Any]]:
+    """Fetch live Russian freelance orders from Kwork (scripts, bots, development)."""
+    leads: List[Dict[str, Any]] = []
+    try:
         resp = await client.get(
-            job_url,
-            headers=FL_RU_BROWSER_HEADERS,
-            timeout=5.0,
+            url,
+            headers=KWORK_BROWSER_HEADERS,
+            timeout=15.0,
             follow_redirects=True,
         )
         if resp.status_code != 200:
-            return enriched
+            return leads
 
-        parsed = _parse_fl_ru_page(resp.text)
-        enriched["replies_count"] = parsed["replies_count"]
-        enriched["is_closed"] = parsed["is_closed"]
-        enriched["is_for_all"] = parsed["is_for_all"]
-        enriched["category"] = parsed["category"]
-        if parsed["full_desc"]:
-            enriched["raw_content"] = parsed["full_desc"]
-    except Exception:
-        return enriched
+        for want in _extract_kwork_wants(resp.text):
+            if want.get("isWantArchive") or want.get("status") not in (None, "active"):
+                continue
+            if want.get("isWantActive") is False:
+                continue
 
-    return enriched
+            want_id = want.get("id")
+            title = clean_html(str(want.get("name") or ""))
+            description = clean_html(str(want.get("description") or ""))
+            if not want_id or not title:
+                continue
 
+            job_url = f"https://kwork.ru/projects/{want_id}/view"
+            budget = _format_kwork_budget(want)
 
-async def fetch_fl_ru(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
-    """Fetch live Russian freelance orders from FL.ru official RSS feed."""
-    url = "https://www.fl.ru/rss/all.xml"
-    leads = []
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LeadRadar/1.0"}
-    try:
-        resp = await client.get(url, headers=headers, timeout=10.0, follow_redirects=True)
-        if resp.status_code == 200:
-            feed = feedparser.parse(resp.text)
-            candidates: List[Dict[str, Any]] = []
-            for entry in feed.entries:
-                raw_title = clean_html(getattr(entry, "title", ""))
-                job_url = getattr(entry, "link", "").strip()
-                description = clean_html(getattr(entry, "description", ""))
-                if not raw_title or not job_url:
-                    continue
+            if not is_vibecode_gig(title, text=description, budget=budget, source="kwork"):
+                continue
 
-                budget = extract_ru_budget(raw_title) or extract_ru_budget(description) or "Договорная"
-                title = re.sub(r"\s*\([^)]*(?:Бюджет:|для всех)[^)]*\)\s*$", "", raw_title).strip() or raw_title
+            user_info = want.get("user") if isinstance(want.get("user"), dict) else {}
+            username = clean_html(str(user_info.get("username") or ""))
+            company = f"Kwork ({username})" if username else "Kwork Заказчик"
+            matched_stack = detect_stack(title, description)
 
-                if not is_vibecode_gig(title, text=description, budget=budget, source="fl_ru"):
-                    continue
-
-                matched_stack = detect_stack(title, description)
-                candidates.append({
-                    "title": title,
-                    "company": "FL.ru Заказчик",
-                    "url": job_url,
-                    "url_hash": compute_url_hash(job_url),
-                    "stack": ", ".join(matched_stack) if matched_stack else "python, automation",
-                    "budget": budget,
-                    "source": "fl_ru",
-                    "raw_content": description[:1000],
-                    "is_vibecode_gig": 1,
-                    "posted": 1,
-                })
-
-            if candidates:
-                enriched_leads = await asyncio.gather(
-                    *(enrich_fl_ru_lead(client, c) for c in candidates)
-                )
-                for item in enriched_leads:
-                    if item.get("is_closed"):
-                        continue
-                    replies_count = item.get("replies_count")
-                    if replies_count is not None and replies_count >= FL_RU_MAX_REPLIES:
-                        continue
-                    cat_lower = (item.get("category") or "").lower()
-                    if any(excl in cat_lower for excl in FL_RU_CATEGORY_EXCLUSIONS):
-                        continue
-                    leads.append(item)
+            leads.append({
+                "title": title,
+                "company": company,
+                "url": job_url,
+                "url_hash": compute_url_hash(job_url),
+                "stack": ", ".join(matched_stack) if matched_stack else "python, automation",
+                "budget": budget,
+                "source": "kwork",
+                "raw_content": description[:1000],
+                "is_vibecode_gig": 1,
+                "posted": 1,
+            })
     except Exception as e:
-        print(f"[scraper] Info: FL.ru skipped ({e})")
+        print(f"[scraper] Info: Kwork skipped ({e})")
     return leads
 
 
@@ -1099,13 +1075,13 @@ async def export_latest_csv(limit: int = 500) -> Path:
 
 
 async def scrape_and_update(fl_only: bool = False) -> Dict[str, Any]:
-    """Run full scraping (or FL.ru-only fast radar), deduplication, DB insertion, and CSV generation."""
+    """Run full scraping (or Kwork + Telegram fast radar), deduplication, DB insertion, and CSV generation."""
     await init_db()
 
     async with httpx.AsyncClient(follow_redirects=True) as client:
         if fl_only:
             results = await asyncio.gather(
-                fetch_fl_ru(client),
+                fetch_kwork(client),
                 fetch_telegram_public_channels(client),
                 return_exceptions=True,
             )
@@ -1118,7 +1094,7 @@ async def scrape_and_update(fl_only: bool = False) -> Dict[str, Any]:
                 fetch_hn_algolia(client),
                 fetch_github_bounty(client),
                 fetch_weworkremotely(client),
-                fetch_fl_ru(client),
+                fetch_kwork(client),
                 fetch_telegram_public_channels(client),
                 return_exceptions=True,
             )
@@ -1156,7 +1132,7 @@ async def scrape_and_update(fl_only: bool = False) -> Dict[str, Any]:
 
 def main():
     parser = argparse.ArgumentParser(description="Scrape leads into SQLite database")
-    parser.add_argument("--fl-only", action="store_true", help="Fast radar: scrape only FL.ru without CSV/seed fallback")
+    parser.add_argument("--fl-only", action="store_true", help="Fast radar: scrape only Kwork + Telegram without CSV/seed fallback")
     args = parser.parse_args()
 
     stats = asyncio.run(scrape_and_update(fl_only=args.fl_only))

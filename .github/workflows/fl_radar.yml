@@ -1,4 +1,4 @@
-name: FL.ru Fast Radar
+name: Kwork & Telegram Fast Radar
 
 on:
   schedule:
@@ -32,7 +32,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run FL.ru & Telegram Radar Scraper (--fl-only)
+      - name: Run Kwork & Telegram Radar Scraper (--fl-only)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           BOT_USERNAME: ${{ secrets.BOT_USERNAME }}
@@ -44,7 +44,7 @@ jobs:
         run: |
           python3 -m src.scraper --fl-only
 
-      - name: Run FL.ru & Telegram Radar Publisher (--fl-only)
+      - name: Run Kwork & Telegram Radar Publisher (--fl-only)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           BOT_USERNAME: ${{ secrets.BOT_USERNAME }}
@@ -64,7 +64,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "chore(auto): update sent_hashes from FL.ru radar [skip ci]"
+            git commit -m "chore(auto): update sent_hashes from Kwork/TG radar [skip ci]"
             git pull --rebase origin main
             git push
           fi

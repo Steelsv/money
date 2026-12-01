@@ -14,8 +14,9 @@ from src.scraper import (
     is_vibecode_gig,
     extract_bounty_amount,
     extract_ru_budget,
-    fetch_fl_ru,
-    enrich_fl_ru_lead,
+    fetch_kwork,
+    has_radar_stop_words,
+    RADAR_STOP_WORDS,
     save_leads_to_db,
     _CSV_CACHE,
 )
@@ -1008,20 +1009,21 @@ def test_ru_freelance_budget_and_filter():
     assert extract_ru_budget("Лендинг без бюджета") is None
 
     # RU vibecode filter
-    assert is_vibecode_gig("Разработать Telegram бота на Python", source="fl_ru")
-    assert is_vibecode_gig("Сделать парсинг маркетплейсов", text="Через API и FastAPI", source="fl_ru")
-    assert is_vibecode_gig("Автоматизация воронки с ИИ", text="Интеграция нейросети и вебхуков", source="habr_freelance")
+    assert is_vibecode_gig("Разработать Telegram бота на Python", source="kwork")
+    assert is_vibecode_gig("Сделать парсинг маркетплейсов", text="Через API и FastAPI", source="kwork")
+    assert is_vibecode_gig("Автоматизация воронки с ИИ", text="Интеграция нейросети и вебхуков", source="tg_freelance")
     assert is_vibecode_gig("Быстрый MVP лендинг", source="weblancer")
-    assert not is_vibecode_gig("Дизайн визитки в CorelDraw", text="Нужен макет для печати", source="fl_ru")
-    assert not is_vibecode_gig("Водитель на доставку", text="Развоз по городу", source="fl_ru")
-    assert not is_vibecode_gig("Работа с документами", text="Для компании и продвижении", source="fl_ru")
-    assert not is_vibecode_gig("Снять видео для рекламы бота", source="fl_ru")
+    assert not is_vibecode_gig("Дизайн визитки в CorelDraw", text="Нужен макет для печати", source="kwork")
+    assert not is_vibecode_gig("Водитель на доставку", text="Развоз по городу", source="kwork")
+    assert not is_vibecode_gig("Работа с документами", text="Для компании и продвижении", source="kwork")
+    assert not is_vibecode_gig("Снять видео для рекламы бота", source="kwork")
     assert not is_vibecode_gig("Настроить таргет для AI сервиса", source="kwork")
-    assert not is_vibecode_gig("Обзвон клиентов по базе", text="Нужен скрипт", source="fl_ru")
+    assert not is_vibecode_gig("Обзвон клиентов по базе", text="Нужен скрипт", source="kwork")
 
 
 def test_ru_pitch_template_and_routing_isolation(tmp_path, monkeypatch):
     import asyncio
+    import json
     import httpx
 
     test_sent_file = tmp_path / "sent_hashes_ru.json"
@@ -1036,50 +1038,70 @@ def test_ru_pitch_template_and_routing_isolation(tmp_path, monkeypatch):
         finally:
             await conn.close()
 
-        rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
-        <rss version="2.0"><channel><title>FL.ru</title>
-          <item>
-            <title>Нужен Telegram бот для заявок (Бюджет: 25 000 &#8381;, для всех)</title>
-            <link>https://www.fl.ru/projects/999001/bot.html</link>
-            <description>Требуется бот на Python и FastAPI с вебхуком.</description>
-          </item>
-          <item>
-            <title>Парсер товаров с сайта (для всех)</title>
-            <link>https://www.fl.ru/projects/999002/parser.html</link>
-            <description>Сбор каталога в CSV.</description>
-          </item>
-          <item>
-            <title>Нарисовать логотип кофейни (Бюджет: 3 000 &#8381;, для всех)</title>
-            <link>https://www.fl.ru/projects/999003/logo.html</link>
-            <description>Векторная графика.</description>
-          </item>
-        </channel></rss>"""
+        state_data = {
+            "wantsListData": {
+                "wants": [
+                    {
+                        "id": 999001,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Нужен Telegram бот для заявок",
+                        "description": "Требуется бот на Python и FastAPI с вебхуком.",
+                        "priceLimit": "25000.00",
+                        "user": {"username": "client_one"},
+                    },
+                    {
+                        "id": 999002,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Парсер товаров с сайта",
+                        "description": "Сбор каталога в CSV.",
+                        "priceLimit": None,
+                        "user": {"username": "client_two"},
+                    },
+                    {
+                        "id": 999003,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Нарисовать логотип кофейни",
+                        "description": "Векторная графика.",
+                        "priceLimit": "3000.00",
+                        "user": {"username": "client_three"},
+                    },
+                ]
+            }
+        }
+        kwork_html = f"<html><script>window.stateData = {json.dumps(state_data, ensure_ascii=False)};</script></html>"
 
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_resp.text = rss_xml
+        mock_resp.text = kwork_html
         mock_client = AsyncMock(spec=httpx.AsyncClient)
         mock_client.get = AsyncMock(return_value=mock_resp)
 
-        fl_leads = await fetch_fl_ru(mock_client)
-        assert len(fl_leads) == 2
-        assert fl_leads[0]["title"] == "Нужен Telegram бот для заявок"
-        assert fl_leads[0]["budget"] == "25 000 ₽"
-        assert fl_leads[0]["source"] == "fl_ru"
-        assert fl_leads[0]["is_vibecode_gig"] == 1
-        assert fl_leads[1]["budget"] == "Договорная"
-        assert "/ yr" not in fl_leads[1]["budget"]
+        kwork_leads = await fetch_kwork(mock_client)
+        assert len(kwork_leads) == 2
+        assert kwork_leads[0]["title"] == "Нужен Telegram бот для заявок"
+        assert kwork_leads[0]["budget"] == "25000 ₽"
+        assert kwork_leads[0]["source"] == "kwork"
+        assert kwork_leads[0]["url"] == "https://kwork.ru/projects/999001/view"
+        assert kwork_leads[0]["is_vibecode_gig"] == 1
+        assert kwork_leads[1]["budget"] == "Договорная"
+        assert "/ yr" not in kwork_leads[1]["budget"]
 
         # Verify compact RU alert text (no pitch template)
-        pitch = build_vibecode_pitch_text(fl_leads[0])
+        pitch = build_vibecode_pitch_text(kwork_leads[0])
         assert "<b>Нужен Telegram бот для заявок</b>" in pitch
-        assert "25 000 ₽" in pitch
-        assert "fl_ru" in pitch
+        assert "25000 ₽" in pitch
+        assert "kwork" in pitch
         assert "Шаблон отклика" not in pitch
         assert "Здравствуйте! Увидел вашу задачу" not in pitch
 
         # Save to DB and verify strict isolation from public/VIP and SEO site
-        await save_leads_to_db(fl_leads)
+        await save_leads_to_db(kwork_leads)
         assert await fetch_unposted_leads(limit=10) == []
         assert await seo_fetch_all_leads() == []
 
@@ -1140,12 +1162,12 @@ def test_fl_only_radar_mode(tmp_path, monkeypatch):
                 """,
                 (
                     "Нужен парсер на Python",
-                    "FL.ru Заказчик",
-                    "https://www.fl.ru/projects/999111/parser.html",
-                    "hash_fl_parser",
+                    "Kwork Заказчик",
+                    "https://kwork.ru/projects/999111/view",
+                    "hash_kwork_parser",
                     "python",
                     "15 000 ₽",
-                    "fl_ru",
+                    "kwork",
                     "Парсер каталога",
                 ),
             )
@@ -1153,7 +1175,7 @@ def test_fl_only_radar_mode(tmp_path, monkeypatch):
         finally:
             await conn.close()
 
-        with patch("src.scraper.fetch_fl_ru", new_callable=AsyncMock, return_value=[]), \
+        with patch("src.scraper.fetch_kwork", new_callable=AsyncMock, return_value=[]), \
              patch("src.scraper.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]):
             stats = await scrape_and_update(fl_only=True)
             assert stats["fetched_total"] == 0
@@ -1279,7 +1301,7 @@ def test_non_it_role_and_ru_exclusions():
         "Менеджер по продажам",
         "Ищешь работу на удаленке?",
     ]:
-        assert not is_vibecode_gig(bad_title, source="fl_ru"), f"Should exclude: {bad_title}"
+        assert not is_vibecode_gig(bad_title, source="kwork"), f"Should exclude: {bad_title}"
 
 
 def test_publisher_rate_limit_429_and_no_duplicates(tmp_path, monkeypatch):
@@ -1430,96 +1452,86 @@ def test_bot_cold_start_empty_db_deeplink_and_payment():
     asyncio.run(_test())
 
 
-def test_enrich_fl_ru_lead_and_filtering():
+def test_fetch_kwork_and_stop_words_filter():
     import asyncio
+    import json
     import httpx
 
+    # 1. Stop-word filter: case-insensitive across title + description for all radar sources
+    for sw in RADAR_STOP_WORDS:
+        upper_sw = sw.upper()
+        assert has_radar_stop_words(f"Нужен бот под {upper_sw}")
+        assert has_radar_stop_words("Python скрипт", f"Интеграция с {sw} и API")
+        assert not is_vibecode_gig(
+            f"Разработка бота ({upper_sw})",
+            text="Python FastAPI",
+            source="kwork",
+        )
+        assert not is_vibecode_gig(
+            "Автоматизация на Python",
+            text=f"Работаем с {upper_sw} сайтом",
+            source="tg_freelance",
+        )
+
+    assert not has_radar_stop_words("Telegram бот на Python", "Интеграция с FastAPI и PostgreSQL")
+
     async def _test():
-        long_desc = "Нужен Python разработчик для создания Telegram-бота с интеграцией Stripe и FastAPI. " * 10
-        sample_html = f"""
-        <html><body>
-          <div itemtype="https://schema.org/BreadcrumbList">
-            <span itemprop="name">Все проекты</span>
-            <span itemprop="name">Программирование</span>
-            <span itemprop="name">Веб-программирование</span>
-          </div>
-          <div>Откликнулись: 4</div>
-          <span>Для всех</span>
-          <div id="projectp5530995" class="text-5 fl-project-content__description-text">{long_desc}</div>
-        </body></html>
-        """
-
-        base_lead = {
-            "title": "Telegram бот на Python",
-            "url": "https://www.fl.ru/projects/5530995/bot.html",
-            "raw_content": "Короткое RSS описание",
-            "budget": "15 000 ₽",
-            "source": "fl_ru",
+        state_data = {
+            "wantsListData": {
+                "wants": [
+                    {
+                        "id": 3250001,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Telegram бот на Python",
+                        "description": "Сделать бота; вебхуки и API.",
+                        "priceLimit": "5000.00",
+                        "user": {"username": "py_client"},
+                    },
+                    {
+                        "id": 3250002,
+                        "status": "archive",
+                        "isWantActive": False,
+                        "isWantArchive": True,
+                        "name": "Архивный бот на Python",
+                        "description": "Уже закрыт.",
+                        "priceLimit": "3000.00",
+                    },
+                    {
+                        "id": 3250003,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Скрипт интеграции сайта",
+                        "description": "Нужен скрипт для Тильды и Битрикс.",
+                        "priceLimit": "2000.00",
+                    },
+                    {
+                        "id": 3250004,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Парсер криптобиржи на Python",
+                        "description": "Сбор данных с биржи.",
+                        "priceLimit": "4000.00",
+                    },
+                ]
+            }
         }
-
-        mock_ok = MagicMock(status_code=200, text=sample_html)
+        kwork_html = f"<html><script>window.stateData = {json.dumps(state_data, ensure_ascii=False)};</script></html>"
         mock_client = AsyncMock(spec=httpx.AsyncClient)
-        mock_client.get = AsyncMock(return_value=mock_ok)
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text=kwork_html))
 
-        enriched = await enrich_fl_ru_lead(mock_client, base_lead)
-        assert enriched["replies_count"] == 4
-        assert enriched["is_closed"] is False
-        assert enriched["is_for_all"] is True
-        assert enriched["category"] == "Программирование / Веб-программирование"
-        assert len(enriched["raw_content"]) == 450
+        leads = await fetch_kwork(mock_client)
+        assert len(leads) == 1
+        assert leads[0]["url"] == "https://kwork.ru/projects/3250001/view"
+        assert leads[0]["budget"] == "5000 ₽"
+        assert leads[0]["company"] == "Kwork (py_client)"
+        assert leads[0]["source"] == "kwork"
 
-        # Soft fallback on 403
-        mock_403 = MagicMock(status_code=403, text="Forbidden")
-        mock_client.get = AsyncMock(return_value=mock_403)
-        fallback = await enrich_fl_ru_lead(mock_client, base_lead)
-        assert fallback["raw_content"] == "Короткое RSS описание"
-        assert fallback.get("replies_count") is None
-
-        # Admin card formatting: status line + 400-char preview
-        pitch = build_vibecode_pitch_text(enriched)
-        assert "Откликов: 4 · Для всех" in pitch
-        assert len(enriched["raw_content"]) == 450
-        assert "..." in pitch
-
-        enriched_paid = dict(enriched, is_for_all=False, replies_count=7)
-        assert "Откликов: 7 · Платный" in build_vibecode_pitch_text(enriched_paid)
-
-        # Filtering in fetch_fl_ru: closed, >= 15 replies, excluded category
-        rss_xml = """<?xml version="1.0" encoding="utf-8"?>
-        <rss version="2.0"><channel>
-          <item><title>Telegram бот 1</title><link>https://www.fl.ru/projects/1/a.html</link><description>Python бот</description></item>
-          <item><title>Telegram бот 2 (закрыт)</title><link>https://www.fl.ru/projects/2/b.html</link><description>Python бот</description></item>
-          <item><title>Telegram бот 3 (много откликов)</title><link>https://www.fl.ru/projects/3/c.html</link><description>Python бот</description></item>
-          <item><title>Сайт на WordPress и бот</title><link>https://www.fl.ru/projects/4/d.html</link><description>Python бот</description></item>
-        </channel></rss>"""
-
-        pages = {
-            "https://www.fl.ru/rss/all.xml": MagicMock(status_code=200, text=rss_xml),
-            "https://www.fl.ru/projects/1/a.html": MagicMock(
-                status_code=200,
-                text='<div itemtype="https://schema.org/BreadcrumbList"><span itemprop="name">Программирование</span></div><div>Откликнулся: 1</div>',
-            ),
-            "https://www.fl.ru/projects/2/b.html": MagicMock(
-                status_code=200,
-                text="<div>Заказ находится в архиве</div><div>Откликнулись: 2</div>",
-            ),
-            "https://www.fl.ru/projects/3/c.html": MagicMock(
-                status_code=200,
-                text="<div>Откликнулись: 15</div>",
-            ),
-            "https://www.fl.ru/projects/4/d.html": MagicMock(
-                status_code=200,
-                text='<div itemtype="https://schema.org/BreadcrumbList"><span itemprop="name">WordPress</span></div><div>Откликнулись: 3</div>',
-            ),
-        }
-
-        async def _route_get(url, **kwargs):
-            return pages[url]
-
-        mock_client.get = AsyncMock(side_effect=_route_get)
-        filtered = await fetch_fl_ru(mock_client)
-        assert len(filtered) == 1
-        assert filtered[0]["url"] == "https://www.fl.ru/projects/1/a.html"
-        assert filtered[0]["replies_count"] == 1
+        # Soft fallback on non-200
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=403, text="Forbidden"))
+        assert await fetch_kwork(mock_client) == []
 
     asyncio.run(_test())
