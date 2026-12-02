@@ -30,6 +30,9 @@ async def init_db():
                 admin_notified INTEGER DEFAULT 0,
                 replies_count INTEGER,
                 is_for_all INTEGER,
+                hire_rate INTEGER,
+                projects_count INTEGER,
+                offers_count INTEGER,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -39,6 +42,9 @@ async def init_db():
             ("admin_notified", "INTEGER DEFAULT 0"),
             ("replies_count", "INTEGER"),
             ("is_for_all", "INTEGER"),
+            ("hire_rate", "INTEGER"),
+            ("projects_count", "INTEGER"),
+            ("offers_count", "INTEGER"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE leads ADD COLUMN {col} {col_type}")

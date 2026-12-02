@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     STARS_PRICE_CSV: int = 100
     ENABLE_TEST_INVOICE: bool = False
     TG_ORDER_CHANNELS: str = "job_python,FreeVacanciesIT"
+    ENABLE_BACKGROUND_RADAR: bool = True
+    FL_RADAR_INTERVAL_SECONDS: int = 180
 
     @field_validator("ADMIN_USER_ID", mode="before")
     @classmethod

@@ -153,6 +153,10 @@ RADAR_STOP_WORDS = (
     "озвучк",
     "домофон",
     "бирж",
+    "магистратура",
+    "аспирантура",
+    "стипендия",
+    "университет",
 )
 
 
@@ -754,6 +758,59 @@ def _format_kwork_budget(want: Dict[str, Any]) -> str:
         return "Договорная"
 
 
+def _parse_optional_int(val: Any) -> Optional[int]:
+    """Safely parse integer from Kwork JSON field (int, float, numeric/percent string); return None on failure."""
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip().rstrip("%").strip()
+    if not s:
+        return None
+    try:
+        return int(float(s))
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_kwork_metrics(want: Dict[str, Any]) -> Dict[str, Optional[int]]:
+    """Extract hire_rate, projects_count, and offers_count from a Kwork want item."""
+    user_info = want.get("user") if isinstance(want.get("user"), dict) else {}
+    user_data = user_info.get("data") if isinstance(user_info.get("data"), dict) else {}
+
+    raw_hire_rate = user_data.get("wants_hired_percent")
+    if raw_hire_rate is None:
+        raw_hire_rate = user_info.get("wants_hired_percent", want.get("wants_hired_percent"))
+
+    raw_projects_count = user_data.get("wants_count")
+    if raw_projects_count is None:
+        raw_projects_count = user_info.get("wants_count", want.get("wants_count"))
+
+    raw_offers_count = want.get("kwork_count")
+    if raw_offers_count is None:
+        raw_offers_count = want.get("offers_count")
+
+    return {
+        "hire_rate": _parse_optional_int(raw_hire_rate),
+        "projects_count": _parse_optional_int(raw_projects_count),
+        "offers_count": _parse_optional_int(raw_offers_count),
+    }
+
+
+def should_skip_kwork_order(
+    hire_rate: Optional[int],
+    projects_count: Optional[int],
+    offers_count: Optional[int],
+) -> bool:
+    """Return True if Kwork order should be filtered out by quality/freshness metrics.
+
+    Never drops an order if a relevant metric could not be parsed (is None).
+    """
+    if projects_count is not None and hire_rate is not None and projects_count >= 3 and hire_rate == 0:
+        return True
+    if offers_count is not None and offers_count > 15:
+        return True
+    return False
+
+
 async def fetch_kwork(client: httpx.AsyncClient, url: str = KWORK_PROJECTS_URL) -> List[Dict[str, Any]]:
     """Fetch live Russian freelance orders from Kwork (scripts, bots, development)."""
     leads: List[Dict[str, Any]] = []
@@ -779,6 +836,14 @@ async def fetch_kwork(client: httpx.AsyncClient, url: str = KWORK_PROJECTS_URL) 
             if not want_id or not title:
                 continue
 
+            metrics = _extract_kwork_metrics(want)
+            if should_skip_kwork_order(
+                hire_rate=metrics["hire_rate"],
+                projects_count=metrics["projects_count"],
+                offers_count=metrics["offers_count"],
+            ):
+                continue
+
             job_url = f"https://kwork.ru/projects/{want_id}/view"
             budget = _format_kwork_budget(want)
 
@@ -801,6 +866,9 @@ async def fetch_kwork(client: httpx.AsyncClient, url: str = KWORK_PROJECTS_URL) 
                 "raw_content": description[:1000],
                 "is_vibecode_gig": 1,
                 "posted": 1,
+                "hire_rate": metrics["hire_rate"],
+                "projects_count": metrics["projects_count"],
+                "offers_count": metrics["offers_count"],
             })
     except Exception as e:
         print(f"[scraper] Info: Kwork skipped ({e})")
@@ -965,13 +1033,17 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
             replies_count = lead.get("replies_count")
             raw_is_for_all = lead.get("is_for_all")
             is_for_all = (1 if raw_is_for_all else 0) if raw_is_for_all is not None else None
+            hire_rate = lead.get("hire_rate")
+            projects_count = lead.get("projects_count")
+            offers_count = lead.get("offers_count")
 
             cursor = await conn.execute(
                 """
                 INSERT OR IGNORE INTO leads (
                     title, company, url, url_hash, stack, budget, source, raw_content,
-                    is_vibecode_gig, posted, replies_count, is_for_all
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    is_vibecode_gig, posted, replies_count, is_for_all,
+                    hire_rate, projects_count, offers_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_title,
@@ -986,6 +1058,9 @@ async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
                     posted_flag,
                     replies_count,
                     is_for_all,
+                    hire_rate,
+                    projects_count,
+                    offers_count,
                 ),
             )
             if cursor.rowcount > 0:

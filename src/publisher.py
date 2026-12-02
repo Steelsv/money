@@ -88,10 +88,25 @@ def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
         access_label = "Для всех" if lead.get("is_for_all") else "Платный"
         status_line = f"\nОткликов: {replies_count} · {access_label}"
 
+    hire_rate = lead.get("hire_rate")
+    projects_count = lead.get("projects_count")
+    offers_count = lead.get("offers_count")
+    metrics_parts: List[str] = []
+    if hire_rate is not None and projects_count is not None:
+        metrics_parts.append(f"Нанято: {hire_rate}% (проектов: {projects_count})")
+    elif hire_rate is not None:
+        metrics_parts.append(f"Нанято: {hire_rate}%")
+    elif projects_count is not None:
+        metrics_parts.append(f"Проектов: {projects_count}")
+    if offers_count is not None:
+        metrics_parts.append(f"Откликов: {offers_count}")
+    metrics_line = f"\n📊 {' · '.join(metrics_parts)}" if metrics_parts else ""
+
     return (
         f"{ICON_TARGET} <b>{title}</b>\n"
         f"{ICON_MONEY} {budget}  ·  {ICON_RADAR} {source}"
-        f"{status_line}\n"
+        f"{status_line}"
+        f"{metrics_line}\n"
         f"{ICON_DOC} {desc}"
     )
 
@@ -217,7 +232,8 @@ async def fetch_unnotified_vibecode_leads(
         source_filter = "AND source IN ('kwork', 'tg_freelance')" if fl_only else ""
         async with conn.execute(
             f"""
-            SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig
+            SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig,
+                   hire_rate, projects_count, offers_count
             FROM leads
             WHERE is_vibecode_gig = 1 AND admin_notified = 0 {source_filter}
             ORDER BY id ASC

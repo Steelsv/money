@@ -1535,3 +1535,212 @@ def test_fetch_kwork_and_stop_words_filter():
         assert await fetch_kwork(mock_client) == []
 
     asyncio.run(_test())
+
+
+def test_kwork_metrics_parsing_filter_and_card_format():
+    """Verify parsing of hire_rate, projects_count, offers_count, smart auto-filter, and card formatting."""
+    import asyncio
+    import json
+    import httpx
+    from src.scraper import _extract_kwork_metrics, should_skip_kwork_order
+
+    # 1. Direct unit checks for should_skip_kwork_order
+    assert should_skip_kwork_order(hire_rate=0, projects_count=3, offers_count=5) is True
+    assert should_skip_kwork_order(hire_rate=0, projects_count=10, offers_count=0) is True
+    assert should_skip_kwork_order(hire_rate=50, projects_count=5, offers_count=16) is True
+    assert should_skip_kwork_order(hire_rate=None, projects_count=None, offers_count=20) is True
+
+    # Boundary & missing-field cases must NOT be dropped
+    assert should_skip_kwork_order(hire_rate=0, projects_count=2, offers_count=15) is False
+    assert should_skip_kwork_order(hire_rate=10, projects_count=3, offers_count=15) is False
+    assert should_skip_kwork_order(hire_rate=None, projects_count=5, offers_count=5) is False
+    assert should_skip_kwork_order(hire_rate=0, projects_count=None, offers_count=None) is False
+    assert should_skip_kwork_order(hire_rate=None, projects_count=None, offers_count=None) is False
+
+    # 2. Direct metric extraction check
+    sample_want = {
+        "kwork_count": 7,
+        "user": {"username": "buyer1", "data": {"wants_count": "4", "wants_hired_percent": "75"}},
+    }
+    assert _extract_kwork_metrics(sample_want) == {
+        "hire_rate": 75,
+        "projects_count": 4,
+        "offers_count": 7,
+    }
+    assert _extract_kwork_metrics({"kwork_count": "bad", "user": {"data": {"wants_count": "", "wants_hired_percent": None}}}) == {
+        "hire_rate": None,
+        "projects_count": None,
+        "offers_count": None,
+    }
+
+    async def _test():
+        state_data = {
+            "wantsListData": {
+                "wants": [
+                    {
+                        # Good order: 75% hire rate, 4 projects, 7 offers -> KEEP
+                        "id": 4001001,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Telegram бот на Python",
+                        "description": "Нужен бот для CRM и API.",
+                        "priceLimit": "15000.00",
+                        "kwork_count": 7,
+                        "user": {
+                            "username": "good_buyer",
+                            "data": {"wants_count": "4", "wants_hired_percent": "75"},
+                        },
+                    },
+                    {
+                        # Free-idea collector: projects >= 3 and hire_rate == 0 -> SKIP
+                        "id": 4001002,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Скрипт парсинга на Python",
+                        "description": "Парсер каталога товаров.",
+                        "priceLimit": "20000.00",
+                        "kwork_count": 2,
+                        "user": {
+                            "username": "idea_collector",
+                            "data": {"wants_count": "3", "wants_hired_percent": "0"},
+                        },
+                    },
+                    {
+                        # Too crowded: offers_count > 15 -> SKIP
+                        "id": 4001003,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Автоматизация Telegram бота",
+                        "description": "Интеграция вебхуков на FastAPI.",
+                        "priceLimit": "30000.00",
+                        "kwork_count": 16,
+                        "user": {
+                            "username": "crowded_buyer",
+                            "data": {"wants_count": "10", "wants_hired_percent": "90"},
+                        },
+                    },
+                    {
+                        # Missing metrics -> MUST NOT be dropped
+                        "id": 4001004,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "FastAPI микросервис и бот",
+                        "description": "Бэкенд на Python.",
+                        "priceLimit": "12000.00",
+                        "user": {"username": "no_metrics_buyer"},
+                    },
+                ]
+            }
+        }
+        kwork_html = f"<html><script>window.stateData = {json.dumps(state_data, ensure_ascii=False)};</script></html>"
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text=kwork_html))
+
+        leads = await fetch_kwork(mock_client)
+        assert len(leads) == 2
+        assert [l["url"] for l in leads] == [
+            "https://kwork.ru/projects/4001001/view",
+            "https://kwork.ru/projects/4001004/view",
+        ]
+
+        good = leads[0]
+        assert good["hire_rate"] == 75
+        assert good["projects_count"] == 4
+        assert good["offers_count"] == 7
+
+        card = build_vibecode_pitch_text(good)
+        assert "📊 Нанято: 75% (проектов: 4) · Откликов: 7" in card
+
+        no_metrics = leads[1]
+        assert no_metrics["hire_rate"] is None
+        assert no_metrics["projects_count"] is None
+        assert no_metrics["offers_count"] is None
+        assert "📊" not in build_vibecode_pitch_text(no_metrics)
+
+    asyncio.run(_test())
+
+
+def test_new_academic_radar_stop_words():
+    """Verify new stop words: магистратура, аспирантура, стипендия, университет."""
+    for word in ("магистратура", "аспирантура", "стипендия", "университет"):
+        assert word in RADAR_STOP_WORDS
+        assert has_radar_stop_words(f"Python бот для {word}")
+        assert has_radar_stop_words("Telegram бот", f"Нужна помощь: {word.upper()}")
+        assert not is_vibecode_gig("Разработать Telegram бота", text=f"Проект для {word}", source="kwork")
+        assert not is_vibecode_gig(f"Скрипт на Python ({word})", source="tg_freelance")
+
+
+def test_bot_background_fl_radar_silent_first_pass_and_alert_on_second(tmp_path, monkeypatch):
+    """Verify silent warmup pass populates seen_ids without DM spam, and 2nd pass sends only new leads."""
+    import asyncio
+    from src.bot import run_fl_radar_cycle
+
+    test_sent_file = tmp_path / "sent_hashes_bg.json"
+    monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+
+    lead_1 = {
+        "title": "Telegram бот на Python",
+        "company": "Kwork (buyer1)",
+        "url": "https://kwork.ru/projects/500001/view",
+        "url_hash": compute_url_hash("https://kwork.ru/projects/500001/view"),
+        "stack": "python",
+        "budget": "10000 ₽",
+        "source": "kwork",
+        "raw_content": "Сделать бота",
+        "is_vibecode_gig": 1,
+        "posted": 1,
+        "hire_rate": 80,
+        "projects_count": 5,
+        "offers_count": 3,
+    }
+    lead_2 = {
+        "title": "Новый парсер на Python",
+        "company": "Kwork (buyer2)",
+        "url": "https://kwork.ru/projects/500002/view",
+        "url_hash": compute_url_hash("https://kwork.ru/projects/500002/view"),
+        "stack": "python",
+        "budget": "20000 ₽",
+        "source": "kwork",
+        "raw_content": "Сделать парсер",
+        "is_vibecode_gig": 1,
+        "posted": 1,
+        "hire_rate": 100,
+        "projects_count": 2,
+        "offers_count": 1,
+    }
+
+    async def _test():
+        seen_ids = set()
+        mock_bot = AsyncMock()
+        mock_bot.send_message = AsyncMock()
+
+        # Pass 1 (silent): loads lead_1 into seen_ids, sends 0 messages
+        with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[lead_1]), \
+             patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+             patch("src.bot.asyncio.sleep", new=AsyncMock()):
+            sent_1 = await run_fl_radar_cycle(seen_ids=seen_ids, silent=True, bot_instance=mock_bot)
+
+        assert sent_1 == 0
+        assert mock_bot.send_message.call_count == 0
+        assert lead_1["url_hash"] in seen_ids
+
+        # Pass 2 (live): lead_1 is skipped, only lead_2 is sent with metrics line
+        with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[lead_1, lead_2]), \
+             patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+             patch("src.bot.asyncio.sleep", new=AsyncMock()):
+            sent_2 = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=mock_bot)
+
+        assert sent_2 == 1
+        assert mock_bot.send_message.call_count == 1
+        sent_text = mock_bot.send_message.call_args.kwargs["text"]
+        assert "Новый парсер на Python" in sent_text
+        assert "📊 Нанято: 100% (проектов: 2) · Откликов: 1" in sent_text
+        assert lead_2["url_hash"] in seen_ids
+
+    asyncio.run(_test())

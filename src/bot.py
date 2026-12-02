@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import html
 import logging
@@ -5,7 +6,9 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Set
+
+import httpx
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ParseMode
@@ -36,7 +39,21 @@ from src.icons import (
     ICON_MONEY,
     ICON_SUB,
 )
-from src.scraper import get_or_build_leads_csv, SEED_LEADS
+from src.publisher import (
+    _send_message_with_retry,
+    build_admin_alert_keyboard,
+    build_vibecode_pitch_text,
+    load_sent_hashes,
+    save_sent_hashes,
+)
+from src.scraper import (
+    SEED_LEADS,
+    compute_url_hash,
+    fetch_kwork,
+    fetch_telegram_public_channels,
+    get_or_build_leads_csv,
+    save_leads_to_db,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -510,14 +527,148 @@ async def process_successful_payment(message: Message):
     await message.answer(success_msg, parse_mode=ParseMode.HTML)
 
 
+# ---------------- Background FL Radar Loop ----------------
+async def run_fl_radar_cycle(
+    seen_ids: Set[str],
+    silent: bool = False,
+    bot_instance: Optional[Bot] = None,
+) -> int:
+    """Run one Kwork + Telegram channels radar pass.
+
+    When silent=True (first pass after Render restart), loads current order hashes
+    into seen_ids without sending DM alerts. Returns count of alerts sent.
+    """
+    await init_db()
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        results = await asyncio.gather(
+            fetch_kwork(client),
+            fetch_telegram_public_channels(client),
+            return_exceptions=True,
+        )
+
+    all_leads = []
+    for res in results:
+        if isinstance(res, list):
+            all_leads.extend(res)
+        elif isinstance(res, Exception):
+            logger.warning(f"[fl_radar] Source fetch failed: {res}")
+
+    unique_leads = {}
+    for lead in all_leads:
+        url = (lead.get("url") or "").strip()
+        if not url:
+            continue
+        url_hash = lead.get("url_hash") or compute_url_hash(url)
+        lead["url_hash"] = url_hash
+        unique_leads[url_hash] = lead
+
+    deduped_leads = list(unique_leads.values())
+    if deduped_leads:
+        await save_leads_to_db(deduped_leads)
+
+    if silent:
+        for lead in deduped_leads:
+            seen_ids.add(lead["url_hash"])
+        if deduped_leads:
+            save_sent_hashes(seen_ids)
+        logger.info(
+            f"[fl_radar] Silent warmup pass complete: indexed {len(deduped_leads)} orders "
+            f"(seen_ids={len(seen_ids)})."
+        )
+        return 0
+
+    new_leads = [lead for lead in deduped_leads if lead["url_hash"] not in seen_ids]
+    if not new_leads:
+        return 0
+
+    if not settings.ADMIN_USER_ID:
+        for lead in new_leads:
+            seen_ids.add(lead["url_hash"])
+        logger.warning("[fl_radar] ADMIN_USER_ID is not set; skipping DM alerts.")
+        return 0
+
+    target_bot = bot_instance or bot
+    sent_count = 0
+    for lead in new_leads:
+        url_hash = lead["url_hash"]
+        pitch_msg = build_vibecode_pitch_text(lead)
+        admin_kb = build_admin_alert_keyboard(lead.get("url", ""))
+        send_kwargs = dict(
+            chat_id=settings.ADMIN_USER_ID,
+            text=pitch_msg,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+        if admin_kb is not None:
+            send_kwargs["reply_markup"] = admin_kb
+
+        sent_ok = await _send_message_with_retry(
+            target_bot,
+            label=f"fl_radar lead {url_hash[:8]} to ADMIN",
+            **send_kwargs,
+        )
+        if sent_ok:
+            seen_ids.add(url_hash)
+            sent_count += 1
+            await asyncio.sleep(1)
+
+    if sent_count > 0:
+        save_sent_hashes(seen_ids)
+        logger.info(f"[fl_radar] Sent {sent_count} new radar alerts to ADMIN ({settings.ADMIN_USER_ID}).")
+    return sent_count
+
+
+async def fl_radar_loop(
+    interval_seconds: Optional[int] = None,
+    bot_instance: Optional[Bot] = None,
+):
+    """Background asyncio task polling Kwork & TG channels every 180s without crashing the bot."""
+    interval = interval_seconds if interval_seconds is not None else settings.FL_RADAR_INTERVAL_SECONDS
+    seen_ids: Set[str] = load_sent_hashes()
+    first_pass = True
+    target_bot = bot_instance or bot
+    logger.info(f"[fl_radar] Background radar loop started (interval={interval}s, preloaded={len(seen_ids)}).")
+
+    while True:
+        try:
+            await run_fl_radar_cycle(seen_ids=seen_ids, silent=first_pass, bot_instance=target_bot)
+            first_pass = False
+        except asyncio.CancelledError:
+            logger.info("[fl_radar] Background radar loop stopped.")
+            raise
+        except Exception as e:
+            logger.exception(f"[fl_radar] Error in background radar cycle: {e}")
+
+        try:
+            await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            logger.info("[fl_radar] Background radar loop stopped during sleep.")
+            raise
+
+
 # ---------------- FastAPI Webhook App ----------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: ensure DB tables exist
     await init_db()
     logger.info("Database initialized.")
+
+    radar_task: Optional[asyncio.Task] = None
+    if settings.ENABLE_BACKGROUND_RADAR and settings.BOT_TOKEN != "dummy_token_for_tests":
+        radar_task = asyncio.create_task(fl_radar_loop())
+    else:
+        logger.info("[fl_radar] Background radar loop disabled (test mode or ENABLE_BACKGROUND_RADAR=False).")
+
     yield
+
     # Shutdown
+    if radar_task is not None:
+        radar_task.cancel()
+        try:
+            await radar_task
+        except asyncio.CancelledError:
+            pass
     await bot.session.close()
     logger.info("Bot session closed.")
 
