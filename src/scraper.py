@@ -267,16 +267,9 @@ def extract_bounty_amount(text: str) -> Optional[str]:
         return re.sub(r"\s+", "", m.group(1))
     return None
 
-DEFAULT_BUDGETS = {
-    "rust": "$130,000 - $190,000 / yr ($80 - $130 / hr)",
-    "ai": "$140,000 - $210,000 / yr ($85 - $140 / hr)",
-    "devops": "$115,000 - $170,000 / yr ($70 - $110 / hr)",
-    "python": "$105,000 - $160,000 / yr ($65 - $105 / hr)",
-    "backend": "$100,000 - $155,000 / yr ($65 - $100 / hr)",
-    "typescript": "$95,000 - $145,000 / yr ($60 - $95 / hr)",
-}
+DEFAULT_BUDGETS: Dict[str, str] = {}
 
-DEFAULT_BUDGET_VALUES = set(DEFAULT_BUDGETS.values()) | {"$95,000 - $150,000 / yr ($60 - $100 / hr)"}
+DEFAULT_BUDGET_VALUES = {"По договорённости", "Договорная", "Negotiable ($)"}
 
 
 def is_vibecode_gig(
@@ -434,16 +427,12 @@ def compute_url_hash(url: str) -> str:
 
 
 def normalize_budget(salary_str: Optional[str], stack_list: List[str]) -> str:
-    """Extract or assign realistic normalized budget."""
+    """Return real budget from source or 'По договорённости' when unspecified."""
     if salary_str and any(char.isdigit() for char in str(salary_str)):
         cleaned = clean_html(str(salary_str)).strip()
-        if len(cleaned) > 3:
+        if len(cleaned) > 1:
             return cleaned
-
-    for st in stack_list:
-        if st in DEFAULT_BUDGETS:
-            return DEFAULT_BUDGETS[st]
-    return "$95,000 - $150,000 / yr ($60 - $100 / hr)"
+    return "По договорённости"
 
 
 async def fetch_hacker_news(client: httpx.AsyncClient) -> List[Dict[str, Any]]:

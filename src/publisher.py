@@ -89,6 +89,119 @@ def _format_radar_source(lead: Dict[str, Any]) -> str:
     return html.escape(source_raw)
 
 
+def _get_radar_source_badge(lead: Dict[str, Any]) -> str:
+    """Return human-readable channel badge for freelance radar source."""
+    source_raw = str(lead.get("source") or "").strip().lower()
+    if source_raw == "kwork":
+        return "⚡ Новый заказ · Kwork"
+    if "reddit" in source_raw:
+        return "⚡ Новый заказ · Reddit"
+    if source_raw == "tg_freelance" or "telegram" in source_raw or source_raw.startswith("tg_"):
+        return "⚡ Новый заказ · Telegram"
+    label = html.escape(source_raw.title()) if source_raw else "Фриланс"
+    return f"⚡ Новый заказ · {label}"
+
+
+def _format_channel_budget(lead: Dict[str, Any]) -> str:
+    """Return real budget or 'По договорённости' when unspecified."""
+    raw = _clean_short_text(str(lead.get("budget") or ""), max_len=80)
+    if not raw or raw.lower() in {
+        "договорная",
+        "по договорённости",
+        "по договоренности",
+        "negotiable ($)",
+        "negotiable / market",
+        "negotiable",
+    }:
+        return "По договорённости"
+    return html.escape(raw)
+
+
+def _format_kwork_metrics_line(lead: Dict[str, Any]) -> str:
+    """Format Kwork buyer statistics line when lead comes from Kwork."""
+    if str(lead.get("source") or "").strip().lower() != "kwork":
+        return ""
+    hire_rate = lead.get("hire_rate")
+    projects_count = lead.get("projects_count")
+    offers_count = lead.get("offers_count")
+    hr_str = "?" if hire_rate is None else html.escape(str(hire_rate))
+    pc_str = "?" if projects_count is None else html.escape(str(projects_count))
+    oc_str = "?" if offers_count is None else html.escape(str(offers_count))
+    return f"\n📊 Нанято: {hr_str}% (проектов: {pc_str}) · Откликов: {oc_str}"
+
+
+def _strip_contacts_and_links(text: str) -> str:
+    """Remove direct URLs, Telegram handles, emails, and phone numbers from teaser fields."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"https?://\S+", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(?:www\.|t\.me/|telegram\.me/)\S+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "", cleaned)
+    cleaned = re.sub(r"(?<!\w)@[A-Za-z0-9_]{3,32}\b", "", cleaned)
+    cleaned = re.sub(r"\+?\d[\d\s\-()]{8,}\d", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—,:;|")
+    return cleaned
+
+
+def build_radar_vip_text(lead: Dict[str, Any]) -> str:
+    """Format instant VIP channel card for a freelance radar lead (HTML-escaped)."""
+    badge = _get_radar_source_badge(lead)
+    title_clean = _clean_short_text(str(lead.get("title") or "Новый заказ"), max_len=140)
+    title = html.escape(title_clean or "Новый заказ")
+    budget = _format_channel_budget(lead)
+    metrics_line = _format_kwork_metrics_line(lead)
+    desc_clean = _clean_short_text(str(lead.get("raw_content") or ""), max_len=200)
+    desc_block = f"\n\n{html.escape(desc_clean)}" if desc_clean else ""
+
+    return (
+        f"{badge}\n\n"
+        f"<b>{title}</b>\n"
+        f"💰 <b>Бюджет:</b> {budget}"
+        f"{metrics_line}"
+        f"{desc_block}"
+    )
+
+
+def build_radar_vip_keyboard(url: str) -> Optional[InlineKeyboardMarkup]:
+    """Build inline keyboard with direct order link for VIP channel."""
+    clean_url = (url or "").strip()
+    if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+        return None
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="🔗 Открыть заказ", url=clean_url))
+    return builder.as_markup()
+
+
+def build_radar_public_teaser_text(lead: Dict[str, Any]) -> str:
+    """Format delayed public channel teaser without any links, handles, or client contacts."""
+    badge = _get_radar_source_badge(lead)
+    raw_title = _clean_short_text(str(lead.get("title") or "Новый заказ"), max_len=140)
+    safe_title = _strip_contacts_and_links(raw_title) or "Новый фриланс-заказ"
+    title = html.escape(safe_title)
+
+    raw_budget = _format_channel_budget(lead)
+    safe_budget = _strip_contacts_and_links(html.unescape(raw_budget)) or "По договорённости"
+    budget = html.escape(safe_budget)
+    metrics_line = _format_kwork_metrics_line(lead)
+
+    return (
+        f"{badge}\n\n"
+        f"<b>{title}</b>\n"
+        f"💰 <b>Бюджет:</b> {budget}"
+        f"{metrics_line}\n\n"
+        f"⏱ В VIP-канале заказ вышел 20 минут назад с прямой ссылкой."
+    )
+
+
+def build_radar_public_teaser_keyboard() -> InlineKeyboardMarkup:
+    """Build inline CTA button pointing to VIP bot deep-link."""
+    bot_username = (settings.BOT_USERNAME or "EarnWithAlfaBot").lstrip("@")
+    vip_url = f"https://t.me/{bot_username}?start=vip_channel"
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="🔓 Забрать ссылку и доступ к VIP", url=vip_url))
+    return builder.as_markup()
+
+
 def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
     """Format ultra-compact alert card for ADMIN_USER_ID."""
     title = html.escape(_clean_short_text(str(lead.get("title") or "Freelance Task"), max_len=140))

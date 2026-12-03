@@ -74,8 +74,8 @@ def test_scraper_detect_stack():
 
 def test_scraper_normalize_budget():
     assert normalize_budget("$120,000 / year", ["python"]) == "$120,000 / year"
-    default_rust = normalize_budget(None, ["rust"])
-    assert "$130,000" in default_rust
+    assert normalize_budget(None, ["rust"]) == "По договорённости"
+    assert normalize_budget("", ["python"]) == "По договорённости"
 
 
 def test_scraper_url_hash_deduplication():
@@ -106,11 +106,10 @@ def test_scraper_is_vibecode_gig():
     assert not is_vibecode_gig("Telegram bot developer", budget="Annual Salary $90k")
     assert not is_vibecode_gig("[Hiring] Senior Automation Engineer", source="reddit_forhire")
 
-    # Default synthetic budgets must NOT trigger corporate exclusion
-    default_python_budget = DEFAULT_BUDGETS["python"]
-    assert is_vibecode_gig("Need a Telegram bot developer for crypto project", budget=default_python_budget)
-    assert is_vibecode_gig("Python script for web scraping and data extraction", budget=DEFAULT_BUDGETS["ai"])
-    assert is_vibecode_gig("Real estate scraper tool", budget="$95,000 - $150,000 / yr ($60 - $100 / hr)")
+    # Default unspecified budgets must NOT trigger corporate exclusion
+    assert is_vibecode_gig("Need a Telegram bot developer for crypto project", budget="По договорённости")
+    assert is_vibecode_gig("Python script for web scraping and data extraction", budget="Договорная")
+    assert is_vibecode_gig("Real estate scraper tool", budget="Negotiable ($)")
 
     # GitHub Bounty source
     assert is_vibecode_gig("[radar] SN open bounty", source="github_bounty")
@@ -1770,6 +1769,8 @@ def test_bot_background_fl_radar_silent_first_pass_and_alert_on_second(tmp_path,
              patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+             patch("src.bot.settings.VIP_CHANNEL_ID", ""), \
+             patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
              patch("src.bot.asyncio.sleep", new=AsyncMock()):
             sent_1 = await run_fl_radar_cycle(seen_ids=seen_ids, silent=True, bot_instance=mock_bot)
 
@@ -1782,6 +1783,8 @@ def test_bot_background_fl_radar_silent_first_pass_and_alert_on_second(tmp_path,
              patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+             patch("src.bot.settings.VIP_CHANNEL_ID", ""), \
+             patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
              patch("src.bot.asyncio.sleep", new=AsyncMock()):
             sent_2 = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=mock_bot)
 
@@ -2053,9 +2056,224 @@ def test_reddit_freelance_rss_parsing_card_and_resilience(tmp_path, monkeypatch)
              patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, side_effect=RuntimeError("Reddit 429")), \
              patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+             patch("src.bot.settings.VIP_CHANNEL_ID", ""), \
+             patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
              patch("src.bot.asyncio.sleep", new=AsyncMock()):
             sent = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=mock_bot)
         assert sent == 1
         assert kwork_lead["url_hash"] in seen_ids
 
     asyncio.run(_test_fetch_and_cycle())
+
+
+def test_radar_vip_post_formatting_and_html_escaping():
+    """Verify VIP channel radar post formats badge, escapes HTML, shows Kwork stats, and links directly."""
+    from src.publisher import build_radar_vip_keyboard, build_radar_vip_text
+
+    kwork_lead = {
+        "title": "Бот Telegram < 100 & парсер A>B",
+        "budget": "15000 ₽",
+        "source": "kwork",
+        "url": "https://kwork.ru/projects/777001/view",
+        "raw_content": "Нужно сделать <script>alert(1)</script> парсер & бота. " + ("x" * 250),
+        "hire_rate": 85,
+        "projects_count": 12,
+        "offers_count": 2,
+    }
+    vip_text = build_radar_vip_text(kwork_lead)
+    vip_kb = build_radar_vip_keyboard(kwork_lead["url"])
+
+    assert "⚡ Новый заказ · Kwork" in vip_text
+    assert "<b>Бот Telegram &lt; 100 &amp; парсер A&gt;B</b>" in vip_text
+    assert "15000 ₽" in vip_text
+    assert "📊 Нанято: 85% (проектов: 12) · Откликов: 2" in vip_text
+    assert "<script>" not in vip_text
+    assert "..." in vip_text
+    assert vip_kb is not None
+    btn = vip_kb.inline_keyboard[0][0]
+    assert btn.text == "🔗 Открыть заказ"
+    assert btn.url == "https://kwork.ru/projects/777001/view"
+
+    # Non-Kwork lead with empty budget -> 'По договорённости' and no Kwork metrics line
+    reddit_lead = {
+        "title": "[Hiring] Build FastAPI scraper",
+        "budget": "Negotiable ($)",
+        "source": "reddit_freelance",
+        "url": "https://www.reddit.com/r/forhire/comments/abc123/hiring/",
+        "raw_content": "Short spec",
+    }
+    reddit_text = build_radar_vip_text(reddit_lead)
+    assert "⚡ Новый заказ · Reddit" in reddit_text
+    assert "По договорённости" in reddit_text
+    assert "📊 Нанято:" not in reddit_text
+
+    tg_lead = {
+        "title": "Нужен бот на aiogram",
+        "budget": "",
+        "source": "tg_freelance",
+        "url": "https://t.me/job_python/123",
+    }
+    tg_text = build_radar_vip_text(tg_lead)
+    assert "⚡ Новый заказ · Telegram" in tg_text
+    assert "По договорённости" in tg_text
+
+
+def test_radar_public_teaser_strips_links_and_has_vip_cta():
+    """Verify public teaser hides order URL/handles/contacts and points CTA button to VIP bot."""
+    from src.publisher import build_radar_public_teaser_keyboard, build_radar_public_teaser_text
+
+    lead = {
+        "title": "Сделать бота @client_boss https://kwork.ru/projects/888/view test@mail.ru",
+        "budget": "25000 ₽",
+        "source": "kwork",
+        "url": "https://kwork.ru/projects/888/view",
+        "raw_content": "Пишите в тг @secret_owner или +79991234567",
+        "hire_rate": 90,
+        "projects_count": 10,
+        "offers_count": 4,
+    }
+    with patch("src.publisher.settings.BOT_USERNAME", "EarnWithAlfaBot"):
+        teaser_text = build_radar_public_teaser_text(lead)
+        teaser_kb = build_radar_public_teaser_keyboard()
+
+    assert "⚡ Новый заказ · Kwork" in teaser_text
+    assert "25000 ₽" in teaser_text
+    assert "📊 Нанято: 90% (проектов: 10) · Откликов: 4" in teaser_text
+    assert "⏱ В VIP-канале заказ вышел 20 минут назад с прямой ссылкой." in teaser_text
+    assert "https://kwork.ru" not in teaser_text
+    assert "@client_boss" not in teaser_text
+    assert "@secret_owner" not in teaser_text
+    assert "test@mail.ru" not in teaser_text
+    assert "+79991234567" not in teaser_text
+
+    btn = teaser_kb.inline_keyboard[0][0]
+    assert btn.text == "🔓 Забрать ссылку и доступ к VIP"
+    assert btn.url == "https://t.me/EarnWithAlfaBot?start=vip_channel"
+
+
+def test_fl_radar_silent_pass_and_channel_routing_with_delayed_public(tmp_path, monkeypatch):
+    """Verify silent pass sends nothing to channels, and live pass posts VIP immediately + schedules delayed public teaser."""
+    import asyncio
+    from src.bot import PUBLIC_DELAY_SEC, run_fl_radar_cycle
+
+    assert PUBLIC_DELAY_SEC == 1200
+
+    test_sent_file = tmp_path / "sent_hashes_channels.json"
+    monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+
+    lead_1 = {
+        "title": "Старый заказ на парсер",
+        "company": "Kwork (old)",
+        "url": "https://kwork.ru/projects/600001/view",
+        "url_hash": compute_url_hash("https://kwork.ru/projects/600001/view"),
+        "stack": "python",
+        "budget": "8000 ₽",
+        "source": "kwork",
+        "raw_content": "Описание 1",
+        "is_vibecode_gig": 1,
+        "posted": 1,
+        "hire_rate": 70,
+        "projects_count": 4,
+        "offers_count": 2,
+    }
+    lead_2 = {
+        "title": "Новый заказ Telegram-бот",
+        "company": "Kwork (fresh)",
+        "url": "https://kwork.ru/projects/600002/view",
+        "url_hash": compute_url_hash("https://kwork.ru/projects/600002/view"),
+        "stack": "python",
+        "budget": "18000 ₽",
+        "source": "kwork",
+        "raw_content": "Сделать бота с оплатой",
+        "is_vibecode_gig": 1,
+        "posted": 1,
+        "hire_rate": 95,
+        "projects_count": 8,
+        "offers_count": 1,
+    }
+
+    async def _test():
+        seen_ids = set()
+        delayed_tasks = set()
+        mock_bot = AsyncMock()
+        mock_bot.send_message = AsyncMock()
+
+        # Pass 1 (silent): zero messages to VIP, public, or admin; zero scheduled tasks
+        with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[lead_1]), \
+             patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+             patch("src.bot.settings.VIP_CHANNEL_ID", "-100999888777"), \
+             patch("src.bot.settings.PUBLIC_CHANNEL_ID", "@dopetrovichmoney"), \
+             patch("src.publisher.settings.BOT_USERNAME", "EarnWithAlfaBot"):
+            sent_1 = await run_fl_radar_cycle(
+                seen_ids=seen_ids,
+                silent=True,
+                bot_instance=mock_bot,
+                public_delay_sec=0.01,
+                delayed_tasks=delayed_tasks,
+            )
+
+        assert sent_1 == 0
+        assert mock_bot.send_message.call_count == 0
+        assert len(delayed_tasks) == 0
+
+        # Pass 2 (live): VIP + Admin sent immediately, Public teaser scheduled in delayed_tasks
+        release_public = asyncio.Event()
+        sleep_calls = []
+        real_sleep = asyncio.sleep
+
+        async def _controlled_sleep(delay):
+            sleep_calls.append(delay)
+            if delay == PUBLIC_DELAY_SEC:
+                await release_public.wait()
+            else:
+                await real_sleep(0)
+
+        with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[lead_1, lead_2]), \
+             patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+             patch("src.bot.settings.VIP_CHANNEL_ID", "-100999888777"), \
+             patch("src.bot.settings.PUBLIC_CHANNEL_ID", "@dopetrovichmoney"), \
+             patch("src.publisher.settings.BOT_USERNAME", "EarnWithAlfaBot"), \
+             patch("src.bot.asyncio.sleep", side_effect=_controlled_sleep):
+            sent_2 = await run_fl_radar_cycle(
+                seen_ids=seen_ids,
+                silent=False,
+                bot_instance=mock_bot,
+                public_delay_sec=PUBLIC_DELAY_SEC,
+                delayed_tasks=delayed_tasks,
+            )
+
+            assert sent_2 == 1
+            # VIP + Admin sent immediately, Public teaser is still pending in delayed_tasks
+            assert mock_bot.send_message.call_count == 2
+            assert len(delayed_tasks) == 1
+            assert PUBLIC_DELAY_SEC in sleep_calls
+
+            # Release the 20-minute timer and wait for delayed public task to complete
+            release_public.set()
+            await asyncio.gather(*list(delayed_tasks))
+
+        # Task auto-discarded after completion
+        assert len(delayed_tasks) == 0
+        assert mock_bot.send_message.call_count == 3
+
+        calls_by_chat = {c.kwargs["chat_id"]: c.kwargs for c in mock_bot.send_message.call_args_list}
+        assert "-100999888777" in calls_by_chat
+        assert "@dopetrovichmoney" in calls_by_chat
+        assert 123456 in calls_by_chat
+
+        vip_call = calls_by_chat["-100999888777"]
+        assert vip_call["disable_web_page_preview"] is True
+        assert "⚡ Новый заказ · Kwork" in vip_call["text"]
+        assert vip_call["reply_markup"].inline_keyboard[0][0].url == lead_2["url"]
+
+        pub_call = calls_by_chat["@dopetrovichmoney"]
+        assert pub_call["disable_web_page_preview"] is True
+        assert lead_2["url"] not in pub_call["text"]
+        assert "⏱ В VIP-канале заказ вышел 20 минут назад с прямой ссылкой." in pub_call["text"]
+        assert pub_call["reply_markup"].inline_keyboard[0][0].url == "https://t.me/EarnWithAlfaBot?start=vip_channel"
+
+    asyncio.run(_test())

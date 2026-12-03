@@ -2,9 +2,10 @@ import asyncio
 import hmac
 import html
 import logging
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Set
+from typing import Any, Dict, Optional, Set
 
 import httpx
 
@@ -39,6 +40,10 @@ from src.icons import (
 from src.publisher import (
     _send_message_with_retry,
     build_admin_alert_keyboard,
+    build_radar_public_teaser_keyboard,
+    build_radar_public_teaser_text,
+    build_radar_vip_keyboard,
+    build_radar_vip_text,
     build_vibecode_pitch_text,
     load_sent_hashes,
     save_sent_hashes,
@@ -58,6 +63,9 @@ logger = logging.getLogger(__name__)
 
 MAX_SEEN_IDS = 5000
 RADAR_HTTP_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
+PUBLIC_DELAY_SEC = 1200
+_PLACEHOLDER_CHANNEL_IDS = {"", "@your_public_channel", "-1001234567890"}
+_PUBLIC_DELAYED_TASKS: Set[asyncio.Task] = set()
 
 # Aiogram setup
 bot = Bot(token=settings.BOT_TOKEN)
@@ -527,6 +535,70 @@ async def process_successful_payment(message: Message):
 
 
 # ---------------- Background FL Radar Loop ----------------
+def _resolve_channel_id(setting_val: Optional[str], env_name: str) -> Optional[str]:
+    """Return configured Telegram channel ID or None if unset/placeholder."""
+    raw = setting_val if setting_val is not None else os.getenv(env_name, "")
+    cleaned = str(raw or "").strip()
+    if cleaned in _PLACEHOLDER_CHANNEL_IDS:
+        return None
+    return cleaned
+
+
+async def _send_delayed_public_teaser(
+    target_bot: Bot,
+    channel_id: str,
+    lead: Dict[str, Any],
+    delay_sec: float = PUBLIC_DELAY_SEC,
+) -> bool:
+    """Wait delay_sec and publish sanitized teaser to the public channel."""
+    url_hash = str(lead.get("url_hash") or "")
+    try:
+        if delay_sec > 0:
+            await asyncio.sleep(delay_sec)
+        teaser_text = build_radar_public_teaser_text(lead)
+        teaser_kb = build_radar_public_teaser_keyboard()
+        sent_ok = await _send_message_with_retry(
+            target_bot,
+            label=f"fl_radar public teaser {url_hash[:8]} to {channel_id}",
+            chat_id=channel_id,
+            text=teaser_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=teaser_kb,
+            disable_web_page_preview=True,
+        )
+        if sent_ok:
+            logger.info(f"[fl_radar] Published delayed public teaser {url_hash[:8]} to {channel_id}.")
+        return sent_ok
+    except asyncio.CancelledError:
+        logger.info(f"[fl_radar] Cancelled delayed public teaser {url_hash[:8]} on shutdown.")
+        raise
+    except Exception as e:
+        logger.error(f"[fl_radar] Unexpected error in delayed public teaser {url_hash[:8]}: {e}")
+        return False
+
+
+def schedule_public_teaser(
+    target_bot: Bot,
+    channel_id: str,
+    lead: Dict[str, Any],
+    delay_sec: float = PUBLIC_DELAY_SEC,
+    tasks_registry: Optional[Set[asyncio.Task]] = None,
+) -> asyncio.Task:
+    """Schedule non-blocking delayed public channel teaser and keep strong task reference."""
+    registry = tasks_registry if tasks_registry is not None else _PUBLIC_DELAYED_TASKS
+    task = asyncio.create_task(
+        _send_delayed_public_teaser(
+            target_bot=target_bot,
+            channel_id=channel_id,
+            lead=dict(lead),
+            delay_sec=delay_sec,
+        )
+    )
+    registry.add(task)
+    task.add_done_callback(registry.discard)
+    return task
+
+
 def _trim_seen_ids(seen_ids: Set[str], active_hashes: Set[str], max_size: int = MAX_SEEN_IDS) -> None:
     """Keep seen_ids bounded in memory without evicting currently active order hashes."""
     if len(seen_ids) <= max_size:
@@ -540,11 +612,13 @@ async def run_fl_radar_cycle(
     seen_ids: Set[str],
     silent: bool = False,
     bot_instance: Optional[Bot] = None,
+    public_delay_sec: float = PUBLIC_DELAY_SEC,
+    delayed_tasks: Optional[Set[asyncio.Task]] = None,
 ) -> int:
-    """Run one Kwork + Telegram channels radar pass.
+    """Run one Kwork + Telegram + Reddit radar pass.
 
     When silent=True (first pass after Render restart), loads current order hashes
-    into seen_ids without sending DM alerts. Returns count of alerts sent.
+    into seen_ids without sending alerts to channels or admin. Returns count of processed leads.
     """
     await init_db()
 
@@ -594,34 +668,83 @@ async def run_fl_radar_cycle(
         _trim_seen_ids(seen_ids, active_hashes)
         return 0
 
-    if not settings.ADMIN_USER_ID:
+    admin_user_id = settings.ADMIN_USER_ID
+    vip_channel_id = _resolve_channel_id(settings.VIP_CHANNEL_ID, "VIP_CHANNEL_ID")
+    public_channel_id = _resolve_channel_id(settings.PUBLIC_CHANNEL_ID, "PUBLIC_CHANNEL_ID")
+
+    if not vip_channel_id:
+        logger.warning("[fl_radar] VIP_CHANNEL_ID is not configured; skipping VIP channel posts.")
+    if not public_channel_id:
+        logger.warning("[fl_radar] PUBLIC_CHANNEL_ID is not configured; skipping public channel teasers.")
+
+    if not admin_user_id and not vip_channel_id and not public_channel_id:
         for lead in new_leads:
             seen_ids.add(lead["url_hash"])
         _trim_seen_ids(seen_ids, active_hashes)
-        logger.warning("[fl_radar] ADMIN_USER_ID is not set; skipping DM alerts.")
+        logger.warning("[fl_radar] Neither ADMIN_USER_ID nor channel IDs are configured; skipping alerts.")
         return 0
 
     target_bot = bot_instance or bot
     sent_count = 0
     for lead in new_leads:
         url_hash = lead["url_hash"]
-        pitch_msg = build_vibecode_pitch_text(lead)
-        admin_kb = build_admin_alert_keyboard(lead.get("url", ""))
-        send_kwargs = dict(
-            chat_id=settings.ADMIN_USER_ID,
-            text=pitch_msg,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-        if admin_kb is not None:
-            send_kwargs["reply_markup"] = admin_kb
+        delivered = False
 
-        sent_ok = await _send_message_with_retry(
-            target_bot,
-            label=f"fl_radar lead {url_hash[:8]} to ADMIN",
-            **send_kwargs,
-        )
-        if sent_ok:
+        # 1. VIP channel — instant post with direct order button
+        if vip_channel_id:
+            vip_text = build_radar_vip_text(lead)
+            vip_kb = build_radar_vip_keyboard(lead.get("url", ""))
+            vip_kwargs: Dict[str, Any] = dict(
+                chat_id=vip_channel_id,
+                text=vip_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            if vip_kb is not None:
+                vip_kwargs["reply_markup"] = vip_kb
+
+            vip_ok = await _send_message_with_retry(
+                target_bot,
+                label=f"fl_radar VIP {url_hash[:8]} to {vip_channel_id}",
+                **vip_kwargs,
+            )
+            if vip_ok:
+                delivered = True
+                logger.info(f"[fl_radar] Published instant VIP lead {url_hash[:8]} to {vip_channel_id}.")
+
+        # 2. Public channel — delayed teaser without links/contacts
+        if public_channel_id:
+            schedule_public_teaser(
+                target_bot=target_bot,
+                channel_id=public_channel_id,
+                lead=lead,
+                delay_sec=public_delay_sec,
+                tasks_registry=delayed_tasks,
+            )
+            delivered = True
+
+        # 3. Admin DM — instant alert (unchanged behavior)
+        if admin_user_id:
+            pitch_msg = build_vibecode_pitch_text(lead)
+            admin_kb = build_admin_alert_keyboard(lead.get("url", ""))
+            send_kwargs: Dict[str, Any] = dict(
+                chat_id=admin_user_id,
+                text=pitch_msg,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            if admin_kb is not None:
+                send_kwargs["reply_markup"] = admin_kb
+
+            admin_ok = await _send_message_with_retry(
+                target_bot,
+                label=f"fl_radar lead {url_hash[:8]} to ADMIN",
+                **send_kwargs,
+            )
+            if admin_ok:
+                delivered = True
+
+        if delivered:
             seen_ids.add(url_hash)
             sent_count += 1
             await asyncio.sleep(1)
@@ -629,7 +752,7 @@ async def run_fl_radar_cycle(
     _trim_seen_ids(seen_ids, active_hashes)
     if sent_count > 0:
         save_sent_hashes(seen_ids)
-        logger.info(f"[fl_radar] Sent {sent_count} new radar alerts to ADMIN ({settings.ADMIN_USER_ID}).")
+        logger.info(f"[fl_radar] Processed {sent_count} new radar lead(s).")
     return sent_count
 
 
@@ -693,6 +816,11 @@ async def lifespan(app: FastAPI):
             await radar_task
         except asyncio.CancelledError:
             pass
+    pending_public = list(_PUBLIC_DELAYED_TASKS)
+    for task in pending_public:
+        task.cancel()
+    if pending_public:
+        await asyncio.gather(*pending_public, return_exceptions=True)
     await bot.session.close()
     logger.info("Bot session closed.")
 
