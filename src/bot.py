@@ -47,6 +47,7 @@ from src.scraper import (
     SEED_LEADS,
     compute_url_hash,
     fetch_kwork,
+    fetch_reddit_freelance,
     fetch_telegram_public_channels,
     get_or_build_leads_csv,
     save_leads_to_db,
@@ -551,6 +552,7 @@ async def run_fl_radar_cycle(
         results = await asyncio.gather(
             fetch_kwork(client),
             fetch_telegram_public_channels(client),
+            fetch_reddit_freelance(client),
             return_exceptions=True,
         )
 

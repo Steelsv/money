@@ -73,11 +73,28 @@ def _clean_short_text(raw: str, max_len: int = 180) -> str:
     return text
 
 
+def _format_radar_source(lead: Dict[str, Any]) -> str:
+    """Format source label for admin radar alerts (e.g. reddit (r/forhire))."""
+    source_raw = str(lead.get("source") or "radar").strip()
+    if source_raw.lower() == "reddit_freelance":
+        company = str(lead.get("company") or "").strip()
+        sub = ""
+        if company.lower().startswith("r/"):
+            sub = company
+        else:
+            m = re.search(r"reddit\.com/(r/[A-Za-z0-9_]+)", str(lead.get("url") or ""), re.IGNORECASE)
+            if m:
+                sub = m.group(1)
+        return f"reddit ({html.escape(sub)})" if sub else "reddit"
+    return html.escape(source_raw)
+
+
 def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
     """Format ultra-compact alert card for ADMIN_USER_ID."""
     title = html.escape(_clean_short_text(str(lead.get("title") or "Freelance Task"), max_len=140))
-    source = html.escape(str(lead.get("source") or "radar"))
-    is_ru = source.lower() in RU_FREELANCE_SOURCES
+    source_raw = str(lead.get("source") or "radar")
+    source_display = _format_radar_source(lead)
+    is_ru = source_raw.lower() in RU_FREELANCE_SOURCES
     budget = html.escape(str(lead.get("budget") or ("Договорная" if is_ru else "Negotiable / Market")))
     desc_clean = _clean_short_text(str(lead.get("raw_content") or ""), max_len=400)
     desc = html.escape(desc_clean) if desc_clean else title
@@ -85,7 +102,7 @@ def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
     hire_rate = lead.get("hire_rate")
     projects_count = lead.get("projects_count")
     offers_count = lead.get("offers_count")
-    if source.lower() == "kwork":
+    if source_raw.lower() == "kwork":
         hr_str = "?" if hire_rate is None else html.escape(str(hire_rate))
         pc_str = "?" if projects_count is None else html.escape(str(projects_count))
         oc_str = "?" if offers_count is None else html.escape(str(offers_count))
@@ -104,7 +121,7 @@ def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
 
     return (
         f"{ICON_TARGET} <b>{title}</b>\n"
-        f"{ICON_MONEY} {budget}  ·  {ICON_RADAR} {source}"
+        f"{ICON_MONEY} {budget}  ·  {ICON_RADAR} {source_display}"
         f"{metrics_line}\n"
         f"{ICON_DOC} {desc}"
     )
@@ -228,7 +245,7 @@ async def fetch_unnotified_vibecode_leads(
     hashes = load_sent_hashes() if sent_hashes is None else sent_hashes
     conn = await get_connection()
     try:
-        source_filter = "AND source IN ('kwork', 'tg_freelance')" if fl_only else ""
+        source_filter = "AND source IN ('kwork', 'tg_freelance', 'reddit_freelance')" if fl_only else ""
         async with conn.execute(
             f"""
             SELECT id, title, company, url, url_hash, stack, budget, source, raw_content, is_vibecode_gig,

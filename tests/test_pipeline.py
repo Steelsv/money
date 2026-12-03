@@ -1768,6 +1768,7 @@ def test_bot_background_fl_radar_silent_first_pass_and_alert_on_second(tmp_path,
         # Pass 1 (silent): loads lead_1 into seen_ids, sends 0 messages
         with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[lead_1]), \
              patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.settings.ADMIN_USER_ID", 123456), \
              patch("src.bot.asyncio.sleep", new=AsyncMock()):
             sent_1 = await run_fl_radar_cycle(seen_ids=seen_ids, silent=True, bot_instance=mock_bot)
@@ -1779,6 +1780,7 @@ def test_bot_background_fl_radar_silent_first_pass_and_alert_on_second(tmp_path,
         # Pass 2 (live): lead_1 is skipped, only lead_2 is sent with metrics line
         with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[lead_1, lead_2]), \
              patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.settings.ADMIN_USER_ID", 123456), \
              patch("src.bot.asyncio.sleep", new=AsyncMock()):
             sent_2 = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=mock_bot)
@@ -1926,3 +1928,134 @@ def test_html_escaping_and_reliability_fixes():
         assert mock_client.get.call_count == 1
 
     asyncio.run(_test_resilience())
+
+
+def test_reddit_freelance_filters():
+    """Verify [Hiring]/[Task] vs [For Hire]/[Offer] and IT stack whitelist filtering."""
+    from src.scraper import is_reddit_client_post, matches_reddit_stack_whitelist
+
+    # 1. Client vs competitor tag rules
+    assert is_reddit_client_post("[Hiring] Need Python scraper for e-commerce", "forhire")
+    assert is_reddit_client_post("[hiring] Telegram bot developer $200", "slavelabour")
+    assert is_reddit_client_post("[Task] Automate Google Sheets report ($50)", "DoneDirtCheap")
+    assert is_reddit_client_post("[TASK] Build Playwright script", "slavelabour")
+
+    assert not is_reddit_client_post("[For Hire] Senior Python Developer", "forhire")
+    assert not is_reddit_client_post("[Offer] I will build your Telegram bot", "slavelabour")
+    assert not is_reddit_client_post("[OFFER] FastAPI scripts for $20", "DoneDirtCheap")
+    assert not is_reddit_client_post("Looking for a developer without tag", "forhire")
+
+    # PythonJobs: allow all except [For Hire] / [Offer]
+    assert is_reddit_client_post("Remote Python / FastAPI contractor needed", "PythonJobs")
+    assert is_reddit_client_post("[Hiring] LLM RAG engineer", "PythonJobs")
+    assert not is_reddit_client_post("[For Hire] Python developer looking for work", "PythonJobs")
+
+    # 2. Stack whitelist: IT/automation passes, design/video/copywriting rejected
+    assert matches_reddit_stack_whitelist("[Hiring] Python Telegram bot", "")
+    assert matches_reddit_stack_whitelist("[Task] Need data scraping", "Use Playwright or Selenium")
+    assert matches_reddit_stack_whitelist("[Hiring] Automate Excel & Google Sheets", "")
+    assert matches_reddit_stack_whitelist("[Hiring] Build FastAPI webhook + LLM RAG", "")
+
+    assert not matches_reddit_stack_whitelist("[Hiring] Logo design and branding", "Need Figma and Illustrator expert")
+    assert not matches_reddit_stack_whitelist("[Task] Video editing for YouTube", "Paid daily, rapid delivery, both short and long form")
+    assert not matches_reddit_stack_whitelist("[Hiring] SEO copywriter", "Write 5 paragraphs about travel")
+
+
+def test_reddit_freelance_rss_parsing_card_and_resilience(tmp_path, monkeypatch):
+    """Verify Reddit Atom/RSS parsing, User-Agent header, card formatting, 429/timeout resilience, and radar isolation."""
+    import asyncio
+    import httpx
+    from src.icons import ICON_RADAR
+    from src.bot import run_fl_radar_cycle
+    from src.scraper import (
+        REDDIT_USER_AGENT,
+        fetch_reddit_freelance,
+        parse_reddit_rss,
+    )
+
+    sample_rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>newest submissions : forhire</title>
+      <entry>
+        <title>[Hiring] Build a Python Telegram bot with webhook ($300)</title>
+        <link href="https://www.reddit.com/r/forhire/comments/abc123/build_python_bot/" />
+        <content type="html">&lt;p&gt;Need aiogram + FastAPI bot to sync leads.&lt;/p&gt; submitted by /u/client1 [link] [comments]</content>
+      </entry>
+      <entry>
+        <title>[For Hire] Python &amp; AI Automation Specialist</title>
+        <link href="https://www.reddit.com/r/forhire/comments/abc124/for_hire_python/" />
+        <content type="html">&lt;p&gt;I build Python bots and scrapers.&lt;/p&gt;</content>
+      </entry>
+      <entry>
+        <title>[Hiring] Need minimalist logo designer ($150)</title>
+        <link href="https://www.reddit.com/r/forhire/comments/abc125/logo_designer/" />
+        <content type="html">&lt;p&gt;Paid quickly via PayPal, rapid turnaround.&lt;/p&gt;</content>
+      </entry>
+      <entry>
+        <title>[Hiring] Python script for TikTok reels ($100)</title>
+        <link href="https://www.reddit.com/r/forhire/comments/abc126/tiktok_stop/" />
+        <content type="html">&lt;p&gt;Automate reels upload.&lt;/p&gt;</content>
+      </entry>
+    </feed>
+    """
+
+    parsed = parse_reddit_rss(sample_rss, "forhire")
+    assert len(parsed) == 1
+    lead = parsed[0]
+    assert lead["source"] == "reddit_freelance"
+    assert lead["company"] == "r/forhire"
+    assert lead["budget"] == "$300"
+    assert lead["url"] == "https://www.reddit.com/r/forhire/comments/abc123/build_python_bot/"
+    assert "submitted by" not in lead["raw_content"]
+    assert "aiogram + FastAPI" in lead["raw_content"]
+
+    card = build_vibecode_pitch_text(lead)
+    assert f"{ICON_RADAR} reddit (r/forhire)" in card
+    assert "[Hiring] Build a Python Telegram bot with webhook ($300)" in card
+    assert "aiogram + FastAPI" in card
+
+    async def _test_fetch_and_cycle():
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, headers={}, text=sample_rss))
+        fetched = await fetch_reddit_freelance(mock_client, subreddits=["forhire"])
+        assert len(fetched) == 1
+        sent_headers = mock_client.get.call_args.kwargs["headers"]
+        assert sent_headers["User-Agent"] == REDDIT_USER_AGENT
+
+        # 429 stops polling remaining subreddits
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=429, headers={"Retry-After": "60"}, text=""))
+        assert await fetch_reddit_freelance(mock_client, subreddits=["forhire", "slavelabour"]) == []
+        assert mock_client.get.call_count == 1
+
+        # TimeoutException does not crash
+        mock_client.get = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
+        assert await fetch_reddit_freelance(mock_client, subreddits=["forhire"]) == []
+
+        # Isolation in run_fl_radar_cycle: Reddit error does not break Kwork
+        test_sent_file = tmp_path / "sent_hashes_reddit.json"
+        monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+        kwork_lead = {
+            "title": "Python скрипт парсинга",
+            "company": "Kwork (u1)",
+            "url": "https://kwork.ru/projects/999001/view",
+            "url_hash": compute_url_hash("https://kwork.ru/projects/999001/view"),
+            "stack": "python",
+            "budget": "5000 ₽",
+            "source": "kwork",
+            "raw_content": "Собрать данные",
+            "is_vibecode_gig": 1,
+            "posted": 1,
+        }
+        mock_bot = AsyncMock()
+        mock_bot.send_message = AsyncMock()
+        seen_ids = set()
+        with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[kwork_lead]), \
+             patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, side_effect=RuntimeError("Reddit 429")), \
+             patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+             patch("src.bot.asyncio.sleep", new=AsyncMock()):
+            sent = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=mock_bot)
+        assert sent == 1
+        assert kwork_lead["url_hash"] in seen_ids
+
+    asyncio.run(_test_fetch_and_cycle())

@@ -100,6 +100,36 @@ BOUNTY_STOP_WORDS = [
 
 RU_FREELANCE_SOURCES = {"fl_ru", "habr_freelance", "weblancer", "kwork", "tg_freelance"}
 
+REDDIT_FREELANCE_SUBREDDITS = (
+    "forhire",
+    "slavelabour",
+    "DoneDirtCheap",
+    "PythonJobs",
+)
+REDDIT_USER_AGENT = "python:it-lead-radar:v1.0 (by /u/steelsv)"
+REDDIT_STACK_WHITELIST_PATTERNS = (
+    r"\bpython\b",
+    r"\bbots?\b",
+    r"\btelegram\b",
+    r"\bscrap\w*",
+    r"\bpars\w*",
+    r"\bautomat\w*",
+    r"\bscripts?\b",
+    r"\bapis?\b",
+    r"\bai\b",
+    r"\bllms?\b",
+    r"\bgpt\b",
+    r"\bgemini\b",
+    r"\brag\b",
+    r"\bexcel\b",
+    r"\bgoogle\s+sheets\b",
+    r"\bwebhooks?\b",
+    r"\bfastapi\b",
+    r"\baiogram\b",
+    r"\bplaywright\b",
+    r"\bselenium\b",
+)
+
 RU_VIBECODE_KEYWORDS = [
     r"(?<!\w)(?:бот|боты|бота)(?!\w)",
     r"\btelegram\b",
@@ -1045,6 +1075,120 @@ async def fetch_telegram_public_channels(
     return leads
 
 
+def is_reddit_client_post(title: str, subreddit: str) -> bool:
+    """Allow only client/hiring posts; strictly reject competitor [For Hire] / [Offer] posts."""
+    if not title:
+        return False
+    title_lower = title.lower()
+    sub_lower = subreddit.lower().removeprefix("r/")
+
+    if "[for hire]" in title_lower or "[offer]" in title_lower:
+        return False
+
+    if sub_lower == "pythonjobs":
+        return True
+
+    return "[hiring]" in title_lower or "[task]" in title_lower
+
+
+def matches_reddit_stack_whitelist(title: str, text: str = "") -> bool:
+    """Return True if title or body contains at least one target IT/automation stack keyword."""
+    combined = f"{title} {text}".lower()
+    return any(re.search(pat, combined, re.IGNORECASE) for pat in REDDIT_STACK_WHITELIST_PATTERNS)
+
+
+def parse_reddit_rss(rss_xml: str, subreddit: str) -> List[Dict[str, Any]]:
+    """Parse Reddit subreddit RSS/Atom XML into filtered freelance lead dicts."""
+    if not rss_xml:
+        return []
+
+    feed = feedparser.parse(rss_xml)
+    leads: List[Dict[str, Any]] = []
+    sub_clean = subreddit.strip().removeprefix("r/")
+
+    for entry in feed.entries:
+        title = clean_html(str(entry.get("title") or ""))
+        post_url = str(entry.get("link") or "").strip()
+        if not title or not post_url:
+            continue
+
+        if not is_reddit_client_post(title, sub_clean):
+            continue
+
+        raw_body = ""
+        content_list = entry.get("content")
+        if isinstance(content_list, list) and content_list:
+            raw_body = str(content_list[0].get("value") or "")
+        if not raw_body:
+            raw_body = str(entry.get("summary") or entry.get("description") or "")
+
+        clean_body = clean_html(raw_body)
+        clean_body = re.sub(
+            r"\s*submitted by\s+/u/\S+\s*\[link\]\s*\[comments\]\s*$",
+            "",
+            clean_body,
+            flags=re.IGNORECASE,
+        ).strip()
+
+        if has_radar_stop_words(title, clean_body):
+            continue
+        if not matches_reddit_stack_whitelist(title, clean_body):
+            continue
+
+        budget = extract_bounty_amount(f"{title} {clean_body}") or "Negotiable ($)"
+        matched_stack = detect_stack(title, clean_body)
+        leads.append({
+            "title": title,
+            "company": f"r/{sub_clean}",
+            "url": post_url,
+            "url_hash": compute_url_hash(post_url),
+            "stack": ", ".join(matched_stack) if matched_stack else "python, automation",
+            "budget": budget,
+            "source": "reddit_freelance",
+            "raw_content": clean_body[:1000],
+            "is_vibecode_gig": 1,
+            "posted": 1,
+        })
+
+    return leads
+
+
+async def fetch_reddit_freelance(
+    client: httpx.AsyncClient,
+    subreddits: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch fresh client freelance posts from Reddit RSS feeds without API keys."""
+    subs = list(subreddits) if subreddits is not None else list(REDDIT_FREELANCE_SUBREDDITS)
+    headers = {"User-Agent": REDDIT_USER_AGENT}
+    leads: List[Dict[str, Any]] = []
+
+    for sub in subs:
+        sub_clean = sub.strip().removeprefix("r/")
+        url = f"https://www.reddit.com/r/{sub_clean}/new/.rss"
+        try:
+            resp = await client.get(url, headers=headers, timeout=15.0, follow_redirects=True)
+            if resp.status_code == 429:
+                retry_after = resp.headers.get("Retry-After", "unknown")
+                logger.warning(
+                    f"[scraper] Reddit rate-limited (429, Retry-After={retry_after}) on r/{sub_clean}. "
+                    "Stopping Reddit poll for this cycle."
+                )
+                break
+            if resp.status_code != 200:
+                logger.warning(f"[scraper] Reddit r/{sub_clean} returned HTTP {resp.status_code}. Skipping.")
+                continue
+
+            leads.extend(parse_reddit_rss(resp.text, sub_clean))
+        except httpx.TimeoutException:
+            logger.warning(f"[scraper] Reddit r/{sub_clean} request timed out. Skipping.")
+        except httpx.HTTPError as e:
+            logger.warning(f"[scraper] Reddit r/{sub_clean} HTTP error ({e}). Skipping.")
+        except Exception as e:
+            logger.warning(f"[scraper] Reddit r/{sub_clean} skipped ({e})")
+
+    return leads
+
+
 async def save_leads_to_db(leads: List[Dict[str, Any]]) -> int:
     """Save scraped leads with sha256 url deduplication to SQLite."""
     if not leads:
@@ -1196,6 +1340,7 @@ async def scrape_and_update(fl_only: bool = False) -> Dict[str, Any]:
             results = await asyncio.gather(
                 fetch_kwork(client),
                 fetch_telegram_public_channels(client),
+                fetch_reddit_freelance(client),
                 return_exceptions=True,
             )
         else:
@@ -1209,6 +1354,7 @@ async def scrape_and_update(fl_only: bool = False) -> Dict[str, Any]:
                 fetch_weworkremotely(client),
                 fetch_kwork(client),
                 fetch_telegram_public_channels(client),
+                fetch_reddit_freelance(client),
                 return_exceptions=True,
             )
 
