@@ -2,10 +2,8 @@ import asyncio
 import hmac
 import html
 import logging
-import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Optional, Set
 
 import httpx
@@ -19,7 +17,6 @@ from aiogram.types import (
     LabeledPrice,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    FSInputFile,
     BufferedInputFile,
     Update,
 )
@@ -58,7 +55,8 @@ from src.scraper import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-CSV_PATH = Path(__file__).resolve().parent.parent / "data" / "leads_latest.csv"
+MAX_SEEN_IDS = 5000
+RADAR_HTTP_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 
 # Aiogram setup
 bot = Bot(token=settings.BOT_TOKEN)
@@ -104,7 +102,7 @@ async def record_payment(
     await init_db()
     expires_at = None
     if days_valid:
-        expires_at = datetime.now(timezone.utc) + timedelta(days=days_valid)
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=days_valid)).isoformat()
 
     conn = await get_connection()
     try:
@@ -188,7 +186,7 @@ async def handle_start(message: Message, command: CommandObject):
                 title = html.escape(str(lead.get("title") or ""))
                 budget = html.escape(str(lead.get("budget") or ("По договоренности" if lang == "ru" else "Negotiable")))
                 stack = html.escape(str(lead.get("stack") or ""))
-                url = str(lead.get("url") or "")
+                url = html.escape(str(lead.get("url") or ""))
                 default_company = "Прямой работодатель" if lang == "ru" else "Direct Employer"
                 company = html.escape(str(lead.get("company") or default_company))
                 desc = html.escape(str(lead.get("raw_content") or "")[:300])
@@ -456,9 +454,9 @@ async def process_successful_payment(message: Message):
         log_text = (
             f"🧾 <b>Новая оплата Telegram Stars:</b>\n"
             f"• <b>User ID:</b> <code>{user_id}</code>\n"
-            f"• <b>Payload:</b> <code>{payload}</code>\n"
-            f"• <b>Сумма:</b> <code>{amount} {payment.currency}</code>\n"
-            f"• <b>Charge ID:</b> <code>{charge_id}</code>\n"
+            f"• <b>Payload:</b> <code>{html.escape(str(payload))}</code>\n"
+            f"• <b>Сумма:</b> <code>{amount} {html.escape(str(payment.currency))}</code>\n"
+            f"• <b>Charge ID:</b> <code>{html.escape(str(charge_id))}</code>\n"
             f"• <b>Время (UTC):</b> <code>{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}</code>"
         )
         try:
@@ -528,6 +526,15 @@ async def process_successful_payment(message: Message):
 
 
 # ---------------- Background FL Radar Loop ----------------
+def _trim_seen_ids(seen_ids: Set[str], active_hashes: Set[str], max_size: int = MAX_SEEN_IDS) -> None:
+    """Keep seen_ids bounded in memory without evicting currently active order hashes."""
+    if len(seen_ids) <= max_size:
+        return
+    overflow = len(seen_ids) - max_size
+    removable = [h for h in seen_ids if h not in active_hashes][:overflow]
+    seen_ids.difference_update(removable)
+
+
 async def run_fl_radar_cycle(
     seen_ids: Set[str],
     silent: bool = False,
@@ -540,7 +547,7 @@ async def run_fl_radar_cycle(
     """
     await init_db()
 
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=RADAR_HTTP_TIMEOUT) as client:
         results = await asyncio.gather(
             fetch_kwork(client),
             fetch_telegram_public_channels(client),
@@ -564,12 +571,14 @@ async def run_fl_radar_cycle(
         unique_leads[url_hash] = lead
 
     deduped_leads = list(unique_leads.values())
+    active_hashes = set(unique_leads.keys())
     if deduped_leads:
         await save_leads_to_db(deduped_leads)
 
     if silent:
         for lead in deduped_leads:
             seen_ids.add(lead["url_hash"])
+        _trim_seen_ids(seen_ids, active_hashes)
         if deduped_leads:
             save_sent_hashes(seen_ids)
         logger.info(
@@ -580,11 +589,13 @@ async def run_fl_radar_cycle(
 
     new_leads = [lead for lead in deduped_leads if lead["url_hash"] not in seen_ids]
     if not new_leads:
+        _trim_seen_ids(seen_ids, active_hashes)
         return 0
 
     if not settings.ADMIN_USER_ID:
         for lead in new_leads:
             seen_ids.add(lead["url_hash"])
+        _trim_seen_ids(seen_ids, active_hashes)
         logger.warning("[fl_radar] ADMIN_USER_ID is not set; skipping DM alerts.")
         return 0
 
@@ -613,6 +624,7 @@ async def run_fl_radar_cycle(
             sent_count += 1
             await asyncio.sleep(1)
 
+    _trim_seen_ids(seen_ids, active_hashes)
     if sent_count > 0:
         save_sent_hashes(seen_ids)
         logger.info(f"[fl_radar] Sent {sent_count} new radar alerts to ADMIN ({settings.ADMIN_USER_ID}).")
@@ -626,22 +638,32 @@ async def fl_radar_loop(
     """Background asyncio task polling Kwork & TG channels every 180s without crashing the bot."""
     interval = interval_seconds if interval_seconds is not None else settings.FL_RADAR_INTERVAL_SECONDS
     seen_ids: Set[str] = load_sent_hashes()
+    _trim_seen_ids(seen_ids, set())
     first_pass = True
+    consecutive_errors = 0
     target_bot = bot_instance or bot
     logger.info(f"[fl_radar] Background radar loop started (interval={interval}s, preloaded={len(seen_ids)}).")
 
     while True:
+        sleep_for = interval
         try:
             await run_fl_radar_cycle(seen_ids=seen_ids, silent=first_pass, bot_instance=target_bot)
             first_pass = False
+            consecutive_errors = 0
         except asyncio.CancelledError:
             logger.info("[fl_radar] Background radar loop stopped.")
             raise
+        except (httpx.HTTPError, TimeoutError) as e:
+            consecutive_errors += 1
+            sleep_for = min(interval * (2 ** min(consecutive_errors, 3)), 1800)
+            logger.warning(f"[fl_radar] Transient network error (streak={consecutive_errors}): {e}. Retry in {sleep_for}s.")
         except Exception as e:
-            logger.exception(f"[fl_radar] Error in background radar cycle: {e}")
+            consecutive_errors += 1
+            sleep_for = min(interval * (2 ** min(consecutive_errors, 3)), 1800)
+            logger.exception(f"[fl_radar] Error in background radar cycle (streak={consecutive_errors}): {e}")
 
         try:
-            await asyncio.sleep(interval)
+            await asyncio.sleep(sleep_for)
         except asyncio.CancelledError:
             logger.info("[fl_radar] Background radar loop stopped during sleep.")
             raise

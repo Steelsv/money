@@ -65,7 +65,7 @@ def _clean_short_text(raw: str, max_len: int = 180) -> str:
     """Strip HTML tags/entities, collapse whitespace, and truncate cleanly."""
     if not raw:
         return ""
-    text = re.sub(r"<[^>]+>", " ", str(raw))
+    text = re.sub(r"</?[a-zA-Z][^>]*>", " ", str(raw))
     text = html.unescape(text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > max_len:
@@ -82,30 +82,29 @@ def build_vibecode_pitch_text(lead: Dict[str, Any]) -> str:
     desc_clean = _clean_short_text(str(lead.get("raw_content") or ""), max_len=400)
     desc = html.escape(desc_clean) if desc_clean else title
 
-    replies_count = lead.get("replies_count")
-    status_line = ""
-    if replies_count is not None:
-        access_label = "Для всех" if lead.get("is_for_all") else "Платный"
-        status_line = f"\nОткликов: {replies_count} · {access_label}"
-
     hire_rate = lead.get("hire_rate")
     projects_count = lead.get("projects_count")
     offers_count = lead.get("offers_count")
-    metrics_parts: List[str] = []
-    if hire_rate is not None and projects_count is not None:
-        metrics_parts.append(f"Нанято: {hire_rate}% (проектов: {projects_count})")
-    elif hire_rate is not None:
-        metrics_parts.append(f"Нанято: {hire_rate}%")
-    elif projects_count is not None:
-        metrics_parts.append(f"Проектов: {projects_count}")
-    if offers_count is not None:
-        metrics_parts.append(f"Откликов: {offers_count}")
-    metrics_line = f"\n📊 {' · '.join(metrics_parts)}" if metrics_parts else ""
+    if source.lower() == "kwork":
+        hr_str = "?" if hire_rate is None else html.escape(str(hire_rate))
+        pc_str = "?" if projects_count is None else html.escape(str(projects_count))
+        oc_str = "?" if offers_count is None else html.escape(str(offers_count))
+        metrics_line = f"\n📊 Нанято: {hr_str}% (проектов: {pc_str}) · Откликов: {oc_str}"
+    else:
+        metrics_parts: List[str] = []
+        if hire_rate is not None and projects_count is not None:
+            metrics_parts.append(f"Нанято: {html.escape(str(hire_rate))}% (проектов: {html.escape(str(projects_count))})")
+        elif hire_rate is not None:
+            metrics_parts.append(f"Нанято: {html.escape(str(hire_rate))}%")
+        elif projects_count is not None:
+            metrics_parts.append(f"Проектов: {html.escape(str(projects_count))}")
+        if offers_count is not None:
+            metrics_parts.append(f"Откликов: {html.escape(str(offers_count))}")
+        metrics_line = f"\n📊 {' · '.join(metrics_parts)}" if metrics_parts else ""
 
     return (
         f"{ICON_TARGET} <b>{title}</b>\n"
         f"{ICON_MONEY} {budget}  ·  {ICON_RADAR} {source}"
-        f"{status_line}"
         f"{metrics_line}\n"
         f"{ICON_DOC} {desc}"
     )
@@ -310,10 +309,7 @@ async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = F
         if vibe_leads and settings.ADMIN_USER_ID:
             for vlead in vibe_leads:
                 vlead_id = vlead["id"]
-                url_hash = vlead.get("url_hash")
-                if not url_hash and vlead.get("url"):
-                    import hashlib
-                    url_hash = hashlib.sha256(vlead["url"].strip().encode("utf-8")).hexdigest()
+                url_hash = _resolve_url_hash(vlead)
 
                 if url_hash and url_hash in sent_hashes:
                     logger.info(f"Skipping vibecode lead #{vlead_id} ({url_hash[:8]}): already in sent_hashes")
@@ -358,10 +354,7 @@ async def publish_leads(dry_run: bool = False, limit: int = 5, fl_only: bool = F
                 logger.info(f"Skipping RU freelance lead #{lead_id} from public/VIP channels")
                 continue
 
-            url_hash = lead.get("url_hash")
-            if not url_hash and lead.get("url"):
-                import hashlib
-                url_hash = hashlib.sha256(lead["url"].strip().encode("utf-8")).hexdigest()
+            url_hash = _resolve_url_hash(lead)
 
             if url_hash and url_hash in sent_hashes:
                 logger.info(f"Skipping lead #{lead_id} ({url_hash[:8]}): already in sent_hashes")

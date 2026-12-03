@@ -4,7 +4,7 @@ from src.config import settings
 import src.db as db
 
 print("--- Testing Config ---")
-print("BOT_TOKEN:", settings.BOT_TOKEN)
+print("BOT_TOKEN:", "***set***" if settings.BOT_TOKEN else "empty")
 print("PUBLIC_CHANNEL_ID:", settings.PUBLIC_CHANNEL_ID)
 print("VIP_CHANNEL_ID:", settings.VIP_CHANNEL_ID)
 print("WEBHOOK_URL:", settings.WEBHOOK_URL)

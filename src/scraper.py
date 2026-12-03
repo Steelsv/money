@@ -7,6 +7,7 @@ import html
 from html.parser import HTMLParser
 import io
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -17,6 +18,9 @@ import httpx
 
 from src.config import settings
 from src.db import get_connection, init_db
+
+logger = logging.getLogger(__name__)
+HTTP_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 CSV_PATH = DATA_DIR / "leads_latest.csv"
@@ -153,10 +157,18 @@ RADAR_STOP_WORDS = (
     "озвучк",
     "домофон",
     "бирж",
-    "магистратура",
-    "аспирантура",
-    "стипендия",
+    "магистратур",
+    "аспирантур",
+    "стипенди",
     "университет",
+    "арбитраж",
+    "криптовалют",
+    "минфин",
+    "семизначн",
+    "видеокарт",
+    "скорость интернета",
+    "скорость дома",
+    "модель вашей видеокарты",
 )
 
 
@@ -219,8 +231,6 @@ def extract_bounty_amount(text: str) -> Optional[str]:
     if m:
         return re.sub(r"\s+", "", m.group(1))
     return None
-
-VIBECODE_KEYWORDS = PROJECT_TITLE_KEYWORDS
 
 DEFAULT_BUDGETS = {
     "rust": "$130,000 - $190,000 / yr ($80 - $130 / hr)",
@@ -821,7 +831,12 @@ async def fetch_kwork(client: httpx.AsyncClient, url: str = KWORK_PROJECTS_URL) 
             timeout=15.0,
             follow_redirects=True,
         )
+        if resp.status_code == 429:
+            retry_after = resp.headers.get("Retry-After", "unknown")
+            logger.warning(f"[scraper] Kwork rate-limited (429 Too Many Requests, Retry-After={retry_after}). Skipping cycle.")
+            return leads
         if resp.status_code != 200:
+            logger.warning(f"[scraper] Kwork returned HTTP {resp.status_code}. Skipping.")
             return leads
 
         for want in _extract_kwork_wants(resp.text):
@@ -870,8 +885,12 @@ async def fetch_kwork(client: httpx.AsyncClient, url: str = KWORK_PROJECTS_URL) 
                 "projects_count": metrics["projects_count"],
                 "offers_count": metrics["offers_count"],
             })
+    except httpx.TimeoutException:
+        logger.warning("[scraper] Kwork request timed out. Skipping cycle.")
+    except httpx.HTTPError as e:
+        logger.warning(f"[scraper] Kwork HTTP error ({e}). Skipping cycle.")
     except Exception as e:
-        print(f"[scraper] Info: Kwork skipped ({e})")
+        logger.warning(f"[scraper] Kwork skipped ({e})")
     return leads
 
 
@@ -953,7 +972,15 @@ async def fetch_telegram_public_channels(
         url = f"https://t.me/s/{channel}"
         try:
             resp = await client.get(url, headers=headers, timeout=15.0, follow_redirects=True)
+            if resp.status_code == 429:
+                retry_after = resp.headers.get("Retry-After", "unknown")
+                logger.warning(
+                    f"[scraper] Telegram web preview rate-limited (429, Retry-After={retry_after}) on @{channel}. "
+                    "Stopping channel poll for this cycle."
+                )
+                break
             if resp.status_code != 200:
+                logger.warning(f"[scraper] Telegram @{channel} returned HTTP {resp.status_code}. Skipping.")
                 continue
 
             parser = _TelegramChannelParser()
@@ -985,6 +1012,8 @@ async def fetch_telegram_public_channels(
                 title = (first_line[:117] + "...") if len(first_line) > 120 else first_line
                 budget = extract_ru_budget(raw_text) or "Договорная"
 
+                if has_radar_stop_words(title, raw_text):
+                    continue
                 if not is_vibecode_gig(title, text=raw_text, budget=budget, source="tg_freelance"):
                     continue
 
@@ -1001,8 +1030,12 @@ async def fetch_telegram_public_channels(
                     "is_vibecode_gig": 1,
                     "posted": 1,
                 })
+        except httpx.TimeoutException:
+            logger.warning(f"[scraper] Telegram channel @{channel} timed out. Skipping.")
+        except httpx.HTTPError as e:
+            logger.warning(f"[scraper] Telegram channel @{channel} HTTP error ({e}). Skipping.")
         except Exception as e:
-            print(f"[scraper] Info: Telegram channel @{channel} skipped ({e})")
+            logger.warning(f"[scraper] Telegram channel @{channel} skipped ({e})")
 
     return leads
 
@@ -1153,7 +1186,7 @@ async def scrape_and_update(fl_only: bool = False) -> Dict[str, Any]:
     """Run full scraping (or Kwork + Telegram fast radar), deduplication, DB insertion, and CSV generation."""
     await init_db()
 
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=HTTP_TIMEOUT) as client:
         if fl_only:
             results = await asyncio.gather(
                 fetch_kwork(client),

@@ -1659,19 +1659,66 @@ def test_kwork_metrics_parsing_filter_and_card_format():
         assert no_metrics["hire_rate"] is None
         assert no_metrics["projects_count"] is None
         assert no_metrics["offers_count"] is None
-        assert "📊" not in build_vibecode_pitch_text(no_metrics)
+        assert "📊 Нанято: ?% (проектов: ?) · Откликов: ?" in build_vibecode_pitch_text(no_metrics)
+
+        partial_metrics = dict(no_metrics, hire_rate=50, offers_count=4)
+        assert "📊 Нанято: 50% (проектов: ?) · Откликов: 4" in build_vibecode_pitch_text(partial_metrics)
 
     asyncio.run(_test())
 
 
 def test_new_academic_radar_stop_words():
-    """Verify new stop words: магистратура, аспирантура, стипендия, университет."""
-    for word in ("магистратура", "аспирантура", "стипендия", "университет"):
-        assert word in RADAR_STOP_WORDS
+    """Verify academic & crypto/finance stop words including inflected forms and tg_freelance filtering."""
+    import asyncio
+    from datetime import datetime, timezone
+    import httpx
+    from src.scraper import fetch_telegram_public_channels
+
+    for word in (
+        "магистратура",
+        "магистратуры",
+        "аспирантура",
+        "аспирантуре",
+        "стипендия",
+        "стипендии",
+        "университет",
+        "арбитраж",
+        "криптовалют",
+        "минфин",
+        "семизначные",
+    ):
         assert has_radar_stop_words(f"Python бот для {word}")
         assert has_radar_stop_words("Telegram бот", f"Нужна помощь: {word.upper()}")
         assert not is_vibecode_gig("Разработать Telegram бота", text=f"Проект для {word}", source="kwork")
         assert not is_vibecode_gig(f"Скрипт на Python ({word})", source="tg_freelance")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    tg_html = f"""
+    <html><body>
+      <div class="tgme_widget_message" data-post="chan/1">
+        <div class="tgme_widget_message_text">Магистратура и аспирантура: нужен бот на Python</div>
+        <a class="tgme_widget_message_date" href="https://t.me/chan/1"><time datetime="{now_iso}"></time></a>
+      </div>
+      <div class="tgme_widget_message" data-post="chan/2">
+        <div class="tgme_widget_message_text">Нужен скрипт для арбитража криптовалют, семизначный оборот, без Минфин</div>
+        <a class="tgme_widget_message_date" href="https://t.me/chan/2"><time datetime="{now_iso}"></time></a>
+      </div>
+      <div class="tgme_widget_message" data-post="chan/3">
+        <div class="tgme_widget_message_text">Нужен Telegram бот на Python для CRM, бюджет 15000 ₽</div>
+        <a class="tgme_widget_message_date" href="https://t.me/chan/3"><time datetime="{now_iso}"></time></a>
+      </div>
+    </body></html>
+    """
+
+    async def _test_tg():
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text=tg_html))
+        leads = await fetch_telegram_public_channels(mock_client, channels=["chan"])
+        assert len(leads) == 1
+        assert leads[0]["url"] == "https://t.me/chan/3"
+        assert leads[0]["source"] == "tg_freelance"
+
+    asyncio.run(_test_tg())
 
 
 def test_bot_background_fl_radar_silent_first_pass_and_alert_on_second(tmp_path, monkeypatch):
@@ -1744,3 +1791,133 @@ def test_bot_background_fl_radar_silent_first_pass_and_alert_on_second(tmp_path,
         assert lead_2["url_hash"] in seen_ids
 
     asyncio.run(_test())
+
+
+def test_anti_scam_radar_stop_words():
+    """Verify anti-scam stop words filter out scam orders in title/description for Kwork & TG."""
+    import asyncio
+    from datetime import datetime, timezone
+    import json
+    import httpx
+    from src.scraper import fetch_telegram_public_channels
+
+    scam_phrases = (
+        "видеокарта RTX 4090",
+        "модель вашей видеокарты",
+        "Скорость Интернета от 100 Мбит",
+        "проверить скорость дома",
+    )
+    for phrase in scam_phrases:
+        assert has_radar_stop_words(f"Python бот: {phrase}")
+        assert has_radar_stop_words("Telegram бот", f"Укажите {phrase.upper()}")
+        assert not is_vibecode_gig("Разработать Telegram бота", text=f"Напишите {phrase}", source="kwork")
+        assert not is_vibecode_gig(f"Скрипт Python ({phrase})", source="tg_freelance")
+
+    async def _test_sources():
+        state_data = {
+            "wantsListData": {
+                "wants": [
+                    {
+                        "id": 600001,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Нужен бот на Python",
+                        "description": "Пришлите модель вашей видеокарты и скорость дома.",
+                        "priceLimit": "10000.00",
+                    },
+                    {
+                        "id": 600002,
+                        "status": "active",
+                        "isWantActive": True,
+                        "isWantArchive": False,
+                        "name": "Парсер на Python и FastAPI",
+                        "description": "Сбор каталога товаров в PostgreSQL.",
+                        "priceLimit": "15000.00",
+                    },
+                ]
+            }
+        }
+        kwork_html = f"<html><script>window.stateData = {json.dumps(state_data, ensure_ascii=False)};</script></html>"
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text=kwork_html))
+        kwork_leads = await fetch_kwork(mock_client)
+        assert len(kwork_leads) == 1
+        assert kwork_leads[0]["url"] == "https://kwork.ru/projects/600002/view"
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        tg_html = f"""
+        <html><body>
+          <div class="tgme_widget_message" data-post="chan/10">
+            <div class="tgme_widget_message_text">Нужен Python скрипт, укажите скорость интернета и какая у вас видеокарта</div>
+            <a class="tgme_widget_message_date" href="https://t.me/chan/10"><time datetime="{now_iso}"></time></a>
+          </div>
+          <div class="tgme_widget_message" data-post="chan/11">
+            <div class="tgme_widget_message_text">Нужен Telegram бот на Python для записи клиентов, 20000 ₽</div>
+            <a class="tgme_widget_message_date" href="https://t.me/chan/11"><time datetime="{now_iso}"></time></a>
+          </div>
+        </body></html>
+        """
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, text=tg_html))
+        tg_leads = await fetch_telegram_public_channels(mock_client, channels=["chan"])
+        assert len(tg_leads) == 1
+        assert tg_leads[0]["url"] == "https://t.me/chan/11"
+
+    asyncio.run(_test_sources())
+
+
+def test_html_escaping_and_reliability_fixes():
+    """Verify HTML special char escaping (<, >, &), seen_ids cap, and 429/timeout handling."""
+    import asyncio
+    import httpx
+    from src.bot import _trim_seen_ids
+    from src.scraper import fetch_telegram_public_channels
+
+    # 1. Special characters <, >, & must be escaped (not eaten) in publisher cards
+    tricky_lead = {
+        "title": "Парсер C++ < 5000 & > 1000 <script>alert(1)</script>",
+        "company": "R&D <Lab>",
+        "stack": "python & ai",
+        "budget": "1000 < x < 5000 & RUB",
+        "source": "kwork",
+        "raw_content": "<p>Условие: x < 10 & y > 2</p>",
+        "url": "https://example.com/order?id=1&ref=bot",
+    }
+    pitch = build_vibecode_pitch_text(tricky_lead)
+    assert "&lt; 5000 &amp; &gt; 1000" in pitch
+    assert "<script>" not in pitch
+    assert "x &lt; 10 &amp; y &gt; 2" in pitch
+    assert "<p>" not in pitch
+
+    teaser = build_teaser_text(tricky_lead)
+    assert "&lt; 5000 &amp; &gt; 1000" in teaser
+    assert "1000 &lt; x &lt; 5000 &amp; RUB" in teaser
+
+    vip = build_vip_text(tricky_lead)
+    assert "&lt; 5000 &amp; &gt; 1000" in vip
+    assert "x &lt; 10 &amp; y &gt; 2" in vip
+
+    # 2. seen_ids memory cap preserves active hashes and bounds total size
+    seen = {f"old_{i}" for i in range(10)}
+    active = {"old_1", "old_2"}
+    _trim_seen_ids(seen, active, max_size=5)
+    assert len(seen) == 5
+    assert active.issubset(seen)
+
+    # 3. 429 Too Many Requests & TimeoutException must not crash and TG stops polling on 429
+    async def _test_resilience():
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=429, headers={"Retry-After": "60"}, text=""))
+        assert await fetch_kwork(mock_client) == []
+
+        mock_client.get = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
+        assert await fetch_kwork(mock_client) == []
+
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=429, headers={"Retry-After": "30"}, text=""))
+        tg_leads = await fetch_telegram_public_channels(mock_client, channels=["chan1", "chan2", "chan3"])
+        assert tg_leads == []
+        # Stopped immediately after first 429 instead of hammering remaining channels
+        assert mock_client.get.call_count == 1
+
+    asyncio.run(_test_resilience())

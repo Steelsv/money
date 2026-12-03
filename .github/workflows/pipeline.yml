@@ -71,7 +71,7 @@ jobs:
 
       - name: Ping IndexNow API
         run: |
-          curl -s -X POST "https://api.indexnow.org/indexnow" \
+          curl -s --max-time 15 -X POST "https://api.indexnow.org/indexnow" \
             -H "Content-Type: application/json; charset=utf-8" \
             -d '{
               "host": "steelsv.github.io",
@@ -103,4 +103,4 @@ jobs:
 
       - name: Keep-alive Render Free Web Service
         run: |
-          curl -fsS "${{ secrets.WEBHOOK_URL }}/health" || true
+          curl -fsS --max-time 15 "${{ secrets.WEBHOOK_URL }}/health" || true

@@ -1,6 +1,6 @@
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import Optional, Union, Any
+from typing import Optional, Any
 
 
 class Settings(BaseSettings):
