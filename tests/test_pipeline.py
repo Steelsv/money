@@ -2277,3 +2277,79 @@ def test_fl_radar_silent_pass_and_channel_routing_with_delayed_public(tmp_path, 
         assert pub_call["reply_markup"].inline_keyboard[0][0].url == "https://t.me/EarnWithAlfaBot?start=vip_channel"
 
     asyncio.run(_test())
+
+
+def test_start_vip_channel_deeplink():
+    """/start vip_channel returns VIP offer screen with Stars payment button and main menu back button."""
+    import asyncio
+
+    async def _test():
+        msg = AsyncMock()
+        msg.from_user = MagicMock()
+        msg.from_user.first_name = "Иван"
+        msg.from_user.language_code = "ru"
+        msg.answer = AsyncMock()
+
+        cmd_obj = MagicMock(args="vip_channel")
+        await handle_start(msg, cmd_obj)
+
+        msg.answer.assert_awaited_once()
+        text = msg.answer.call_args[0][0]
+        kwargs = msg.answer.call_args.kwargs
+        assert "Kwork" in text
+        assert "Reddit" in text
+        assert "на 20 минут раньше паблика" in text
+        assert str(settings.STARS_PRICE_SUB) in text
+
+        kb = kwargs["reply_markup"].inline_keyboard
+        callbacks = [btn.callback_data for row in kb for btn in row]
+        assert "buy_sub" in callbacks
+        assert "main_menu" in callbacks
+
+    asyncio.run(_test())
+
+
+def test_status_command_admin_only():
+    """/status returns radar summary for ADMIN_USER_ID and silently ignores non-admins."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from src.bot import handle_status, _RADAR_STATS
+
+    async def _test():
+        non_admin_msg = AsyncMock()
+        non_admin_msg.from_user = MagicMock(id=999999)
+        non_admin_msg.answer = AsyncMock()
+
+        admin_msg = AsyncMock()
+        admin_msg.from_user = MagicMock(id=123456)
+        admin_msg.answer = AsyncMock()
+
+        snapshot = dict(_RADAR_STATS)
+        try:
+            _RADAR_STATS["started_at"] = datetime.now(timezone.utc) - timedelta(hours=1, minutes=5)
+            _RADAR_STATS["last_run_at"] = datetime.now(timezone.utc)
+            _RADAR_STATS["cycles"] = 7
+            _RADAR_STATS["seen_count"] = 42
+            _RADAR_STATS["sources"] = {
+                "kwork": {"count": 4, "status": "OK"},
+                "tg": {"count": 2, "status": "OK"},
+                "reddit": {"count": 0, "status": "HTTP 429"},
+            }
+
+            with patch("src.bot.settings.ADMIN_USER_ID", 123456):
+                await handle_status(non_admin_msg)
+                non_admin_msg.answer.assert_not_called()
+
+                await handle_status(admin_msg)
+                admin_msg.answer.assert_awaited_once()
+                text = admin_msg.answer.call_args[0][0]
+                assert "7" in text
+                assert "42" in text
+                assert "Kwork" in text and "OK" in text
+                assert "TG" in text
+                assert "Reddit" in text and "HTTP 429" in text
+        finally:
+            _RADAR_STATS.clear()
+            _RADAR_STATS.update(snapshot)
+
+    asyncio.run(_test())

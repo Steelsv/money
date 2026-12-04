@@ -66,6 +66,17 @@ RADAR_HTTP_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 PUBLIC_DELAY_SEC = 1200
 _PLACEHOLDER_CHANNEL_IDS = {"", "@your_public_channel", "-1001234567890"}
 _PUBLIC_DELAYED_TASKS: Set[asyncio.Task] = set()
+_RADAR_STATS: Dict[str, Any] = {
+    "started_at": datetime.now(timezone.utc),
+    "last_run_at": None,
+    "cycles": 0,
+    "seen_count": 0,
+    "sources": {
+        "kwork": {"count": 0, "status": "pending"},
+        "tg": {"count": 0, "status": "pending"},
+        "reddit": {"count": 0, "status": "pending"},
+    },
+}
 
 # Aiogram setup
 bot = Bot(token=settings.BOT_TOKEN)
@@ -172,16 +183,71 @@ async def get_fallback_demo_lead():
     return dict(SEED_LEADS[0]) if SEED_LEADS else None
 
 
+def _build_welcome_text(user_name: str, lang: str = "ru") -> str:
+    """Build standard /start welcome message in RU or EN."""
+    if lang == "ru":
+        return (
+            f"{ICON_BOT} Привет, {user_name}!\n\n"
+            f"Это <b>Lead Radar</b> — радар высокооплачиваемых удаленных B2B-контрактов, грантов и IT-заказов.\n\n"
+            f"Мы парсим и фильтруем вакансии и прямые лиды из закрытых источников, Hacker News, Remotive и агрегаторов.\n\n"
+            f"<b>Что доступно:</b>\n"
+            f"{ICON_SUB} <b>VIP-канал (30 дней)</b> — моментальные уведомления о новых заказах с прямыми контактами ({settings.STARS_PRICE_SUB} Stars).\n"
+            f"{ICON_FILE} <b>Полная база CSV</b> — выгрузка актуальных лидов за последние 30 дней ({settings.STARS_PRICE_CSV} Stars).\n\n"
+            f"Выберите действие ниже:"
+        )
+    return (
+        f"{ICON_BOT} Hello, {user_name}!\n\n"
+        f"This is <b>Lead Radar</b> — high-paying remote B2B contracts, freelance gigs, and tech projects.\n\n"
+        f"We aggregate and filter direct leads from Hacker News, Remotive, Reddit, and global tech boards.\n\n"
+        f"<b>Available options:</b>\n"
+        f"{ICON_SUB} <b>VIP Channel (30 days)</b> — instant alerts for new gigs with direct client contacts ({settings.STARS_PRICE_SUB} Stars).\n"
+        f"{ICON_FILE} <b>Full CSV Database</b> — export of verified leads for the last 30 days ({settings.STARS_PRICE_CSV} Stars).\n\n"
+        f"Select an option below:"
+    )
+
+
+def get_vip_offer_keyboard(lang: str = "ru") -> InlineKeyboardMarkup:
+    """Inline keyboard for /start vip_channel offer screen."""
+    builder = InlineKeyboardBuilder()
+    if lang == "ru":
+        pay_text = f"⭐ Оплатить VIP ({settings.STARS_PRICE_SUB} Stars)"
+        back_text = "⬅️ В главное меню"
+    else:
+        pay_text = f"⭐ Subscribe VIP ({settings.STARS_PRICE_SUB} Stars)"
+        back_text = "⬅️ Main Menu"
+    builder.row(InlineKeyboardButton(text=pay_text, callback_data="buy_sub"))
+    builder.row(InlineKeyboardButton(text=back_text, callback_data="main_menu"))
+    return builder.as_markup()
+
+
 # ---------------- Handlers ----------------
 @dp.message(CommandStart())
 async def handle_start(message: Message, command: CommandObject):
-    """Handle /start with optional deep-link payload (e.g. lead_12)."""
+    """Handle /start with optional deep-link payload (e.g. lead_12, vip_channel)."""
     args = command.args
     lang = get_user_lang(message.from_user)
     default_name = "друг" if lang == "ru" else "friend"
     user_name = html.escape(
         message.from_user.first_name if (message.from_user and message.from_user.first_name) else default_name
     )
+
+    if args and args.strip() == "vip_channel":
+        if lang == "ru":
+            vip_text = (
+                f"{ICON_SUB} <b>VIP-доступ Lead Radar (30 дней)</b>\n\n"
+                f"Заказы с <b>Kwork</b> (фильтр по % найма и откликам), <b>Reddit</b> и <b>ТГ-каналов</b> "
+                f"приходят в VIP <b>мгновенно и с прямыми ссылками</b> — на 20 минут раньше паблика.\n\n"
+                f"Оформите подписку за <b>{settings.STARS_PRICE_SUB} Stars</b> и забирайте заказы первыми:"
+            )
+        else:
+            vip_text = (
+                f"{ICON_SUB} <b>Lead Radar VIP Access (30 days)</b>\n\n"
+                f"Orders from <b>Kwork</b> (filtered by hire rate &amp; bids), <b>Reddit</b>, and <b>TG channels</b> "
+                f"arrive in VIP <b>instantly with direct links</b> — 20 minutes before the public channel.\n\n"
+                f"Subscribe for <b>{settings.STARS_PRICE_SUB} Stars</b> to catch leads first:"
+            )
+        await message.answer(vip_text, parse_mode=ParseMode.HTML, reply_markup=get_vip_offer_keyboard(lang))
+        return
 
     if args and args.startswith("lead_"):
         try:
@@ -235,26 +301,7 @@ async def handle_start(message: Message, command: CommandObject):
         except Exception as e:
             logger.warning(f"Error handling deep link {args}: {e}")
 
-    if lang == "ru":
-        welcome_text = (
-            f"{ICON_BOT} Привет, {user_name}!\n\n"
-            f"Это <b>Lead Radar</b> — радар высокооплачиваемых удаленных B2B-контрактов, грантов и IT-заказов.\n\n"
-            f"Мы парсим и фильтруем вакансии и прямые лиды из закрытых источников, Hacker News, Remotive и агрегаторов.\n\n"
-            f"<b>Что доступно:</b>\n"
-            f"{ICON_SUB} <b>VIP-канал (30 дней)</b> — моментальные уведомления о новых заказах с прямыми контактами ({settings.STARS_PRICE_SUB} Stars).\n"
-            f"{ICON_FILE} <b>Полная база CSV</b> — выгрузка актуальных лидов за последние 30 дней ({settings.STARS_PRICE_CSV} Stars).\n\n"
-            f"Выберите действие ниже:"
-        )
-    else:
-        welcome_text = (
-            f"{ICON_BOT} Hello, {user_name}!\n\n"
-            f"This is <b>Lead Radar</b> — high-paying remote B2B contracts, freelance gigs, and tech projects.\n\n"
-            f"We aggregate and filter direct leads from Hacker News, Remotive, Reddit, and global tech boards.\n\n"
-            f"<b>Available options:</b>\n"
-            f"{ICON_SUB} <b>VIP Channel (30 days)</b> — instant alerts for new gigs with direct client contacts ({settings.STARS_PRICE_SUB} Stars).\n"
-            f"{ICON_FILE} <b>Full CSV Database</b> — export of verified leads for the last 30 days ({settings.STARS_PRICE_CSV} Stars).\n\n"
-            f"Select an option below:"
-        )
+    welcome_text = _build_welcome_text(user_name, lang)
     await message.answer(welcome_text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard(lang))
 
 
@@ -340,6 +387,59 @@ async def handle_test_invoice(message: Message):
         prices=[LabeledPrice(label="Тестовый доступ", amount=1)],
         provider_token="",  # Required empty for Telegram Stars
     )
+
+
+@dp.callback_query(F.data == "main_menu")
+async def process_main_menu(callback):
+    """Return user to the main menu."""
+    lang = get_user_lang(callback.from_user)
+    default_name = "друг" if lang == "ru" else "friend"
+    user_name = html.escape(
+        callback.from_user.first_name if (callback.from_user and callback.from_user.first_name) else default_name
+    )
+    await callback.message.answer(
+        _build_welcome_text(user_name, lang),
+        parse_mode=ParseMode.HTML,
+        reply_markup=get_main_menu_keyboard(lang),
+    )
+    await callback.answer()
+
+
+@dp.message(Command("status"))
+async def handle_status(message: Message):
+    """Admin-only radar status summary."""
+    user_id = message.from_user.id if message.from_user else 0
+    if not settings.ADMIN_USER_ID or user_id != settings.ADMIN_USER_ID:
+        return
+
+    now = datetime.now(timezone.utc)
+    started_at = _RADAR_STATS.get("started_at") or now
+    uptime_sec = max(0, int((now - started_at).total_seconds()))
+    hours, rem = divmod(uptime_sec, 3600)
+    minutes, seconds = divmod(rem, 60)
+
+    last_run_at = _RADAR_STATS.get("last_run_at")
+    last_run_str = last_run_at.strftime("%H:%M:%S UTC") if last_run_at else "—"
+    sources = _RADAR_STATS.get("sources", {})
+
+    def _fmt_source(key: str, label: str) -> str:
+        info = sources.get(key, {})
+        st = html.escape(str(info.get("status", "pending")))
+        cnt = info.get("count", 0)
+        return f"• {label}: <b>{st}</b> ({cnt})"
+
+    text = (
+        f"📡 <b>Lead Radar Status</b>\n\n"
+        f"⏱ <b>Аптайм:</b> {hours}h {minutes:02d}m {seconds:02d}s\n"
+        f"🔄 <b>Циклов радара:</b> {_RADAR_STATS.get('cycles', 0)} (последний: {last_run_str})\n"
+        f"🧠 <b>seen_ids:</b> {_RADAR_STATS.get('seen_count', 0)}\n"
+        f"⏳ <b>Отложенных постов в паблик:</b> {len(_PUBLIC_DELAYED_TASKS)}\n\n"
+        f"<b>Источники:</b>\n"
+        f"{_fmt_source('kwork', 'Kwork')}\n"
+        f"{_fmt_source('tg', 'TG')}\n"
+        f"{_fmt_source('reddit', 'Reddit')}"
+    )
+    await message.answer(text, parse_mode=ParseMode.HTML)
 
 
 @dp.callback_query(F.data == "buy_sub")
@@ -621,6 +721,8 @@ async def run_fl_radar_cycle(
     into seen_ids without sending alerts to channels or admin. Returns count of processed leads.
     """
     await init_db()
+    _RADAR_STATS["cycles"] = _RADAR_STATS.get("cycles", 0) + 1
+    _RADAR_STATS["last_run_at"] = datetime.now(timezone.utc)
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=RADAR_HTTP_TIMEOUT) as client:
         results = await asyncio.gather(
@@ -631,11 +733,19 @@ async def run_fl_radar_cycle(
         )
 
     all_leads = []
-    for res in results:
+    sources_stats = _RADAR_STATS.setdefault("sources", {})
+    for source_key, res in zip(("kwork", "tg", "reddit"), results):
         if isinstance(res, list):
+            sources_stats[source_key] = {"count": len(res), "status": "OK"}
             all_leads.extend(res)
         elif isinstance(res, Exception):
-            logger.warning(f"[fl_radar] Source fetch failed: {res}")
+            err_msg = (
+                f"HTTP {res.response.status_code}"
+                if isinstance(res, httpx.HTTPStatusError)
+                else (str(res)[:80] or type(res).__name__)
+            )
+            sources_stats[source_key] = {"count": 0, "status": err_msg}
+            logger.warning(f"[fl_radar] Source {source_key} fetch failed: {res}")
 
     unique_leads = {}
     for lead in all_leads:
@@ -655,6 +765,7 @@ async def run_fl_radar_cycle(
         for lead in deduped_leads:
             seen_ids.add(lead["url_hash"])
         _trim_seen_ids(seen_ids, active_hashes)
+        _RADAR_STATS["seen_count"] = len(seen_ids)
         if deduped_leads:
             save_sent_hashes(seen_ids)
         logger.info(
@@ -666,6 +777,7 @@ async def run_fl_radar_cycle(
     new_leads = [lead for lead in deduped_leads if lead["url_hash"] not in seen_ids]
     if not new_leads:
         _trim_seen_ids(seen_ids, active_hashes)
+        _RADAR_STATS["seen_count"] = len(seen_ids)
         return 0
 
     admin_user_id = settings.ADMIN_USER_ID
@@ -681,6 +793,7 @@ async def run_fl_radar_cycle(
         for lead in new_leads:
             seen_ids.add(lead["url_hash"])
         _trim_seen_ids(seen_ids, active_hashes)
+        _RADAR_STATS["seen_count"] = len(seen_ids)
         logger.warning("[fl_radar] Neither ADMIN_USER_ID nor channel IDs are configured; skipping alerts.")
         return 0
 
@@ -750,6 +863,7 @@ async def run_fl_radar_cycle(
             await asyncio.sleep(1)
 
     _trim_seen_ids(seen_ids, active_hashes)
+    _RADAR_STATS["seen_count"] = len(seen_ids)
     if sent_count > 0:
         save_sent_hashes(seen_ids)
         logger.info(f"[fl_radar] Processed {sent_count} new radar lead(s).")
@@ -764,6 +878,8 @@ async def fl_radar_loop(
     interval = interval_seconds if interval_seconds is not None else settings.FL_RADAR_INTERVAL_SECONDS
     seen_ids: Set[str] = load_sent_hashes()
     _trim_seen_ids(seen_ids, set())
+    _RADAR_STATS["started_at"] = datetime.now(timezone.utc)
+    _RADAR_STATS["seen_count"] = len(seen_ids)
     first_pass = True
     consecutive_errors = 0
     target_bot = bot_instance or bot
