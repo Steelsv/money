@@ -2383,3 +2383,114 @@ def test_security_non_admin_blocked_and_exact_payloads():
         assert get_expected_price("") is None
 
     asyncio.run(_test())
+
+
+def test_lifespan_sets_webhook_with_normalized_url_and_secret():
+    """Verify lifespan calls bot.set_webhook with clean /webhook URL and WEBHOOK_SECRET."""
+    from src.bot import _build_webhook_url
+
+    assert _build_webhook_url("https://lead-radar.onrender.com") == "https://lead-radar.onrender.com/webhook"
+    assert _build_webhook_url("https://lead-radar.onrender.com/") == "https://lead-radar.onrender.com/webhook"
+    assert _build_webhook_url("https://lead-radar.onrender.com/webhook") == "https://lead-radar.onrender.com/webhook"
+    assert _build_webhook_url("https://lead-radar.onrender.com/webhook/") == "https://lead-radar.onrender.com/webhook"
+    assert _build_webhook_url("") == ""
+
+    set_webhook_mock = AsyncMock(return_value=True)
+    with patch("src.bot.settings.BOT_TOKEN", "123456:TEST_TOKEN"), \
+         patch("src.bot.settings.ENABLE_BACKGROUND_RADAR", False), \
+         patch("src.bot.settings.WEBHOOK_URL", "https://lead-radar.onrender.com/"), \
+         patch("src.bot.settings.WEBHOOK_SECRET", "fresh_render_secret"), \
+         patch("src.bot.bot.set_webhook", new=set_webhook_mock):
+        with TestClient(app) as tc:
+            resp = tc.get("/health")
+            assert resp.status_code == 200
+
+    set_webhook_mock.assert_awaited_once_with(
+        url="https://lead-radar.onrender.com/webhook",
+        secret_token="fresh_render_secret",
+    )
+
+
+def test_webhook_e2e_start_and_vip_channel(client):
+    """End-to-end test: POST /webhook with real Telegram JSON updates for /start vip_channel and /start."""
+    from aiogram.methods import SendMessage
+
+    captured_methods = []
+
+    async def fake_make_request(bot_inst, method, timeout=None):
+        captured_methods.append(method)
+        return MagicMock()
+
+    vip_update = {
+        "update_id": 900001,
+        "message": {
+            "message_id": 10,
+            "date": 1733400000,
+            "chat": {"id": 555111, "type": "private", "first_name": "Иван"},
+            "from": {
+                "id": 555111,
+                "is_bot": False,
+                "first_name": "Иван",
+                "username": "ivan_dev",
+                "language_code": "ru",
+            },
+            "text": "/start vip_channel",
+            "entities": [{"offset": 0, "length": 6, "type": "bot_command"}],
+        },
+    }
+
+    plain_start_update = {
+        "update_id": 900002,
+        "message": {
+            "message_id": 11,
+            "date": 1733400005,
+            "chat": {"id": 555111, "type": "private", "first_name": "Иван"},
+            "from": {
+                "id": 555111,
+                "is_bot": False,
+                "first_name": "Иван",
+                "username": "ivan_dev",
+                "language_code": "ru",
+            },
+            "text": "/start",
+            "entities": [{"offset": 0, "length": 6, "type": "bot_command"}],
+        },
+    }
+
+    with patch("src.bot.bot.session.make_request", new=AsyncMock(side_effect=fake_make_request)), \
+         patch("src.bot.logger.exception") as mock_log_exc:
+        resp_vip = client.post(
+            "/webhook",
+            headers={"X-Telegram-Bot-Api-Secret-Token": settings.WEBHOOK_SECRET},
+            json=vip_update,
+        )
+        assert resp_vip.status_code == 200
+        mock_log_exc.assert_not_called()
+
+        resp_plain = client.post(
+            "/webhook",
+            headers={"X-Telegram-Bot-Api-Secret-Token": settings.WEBHOOK_SECRET},
+            json=plain_start_update,
+        )
+        assert resp_plain.status_code == 200
+        mock_log_exc.assert_not_called()
+
+    assert len(captured_methods) == 2
+
+    vip_method = captured_methods[0]
+    assert isinstance(vip_method, SendMessage)
+    assert vip_method.chat_id == 555111
+    assert vip_method.parse_mode == "HTML"
+    assert "VIP-доступ Lead Radar" in vip_method.text
+    assert f"{settings.STARS_PRICE_SUB} Stars" in vip_method.text
+    vip_buttons = [btn for row in vip_method.reply_markup.inline_keyboard for btn in row]
+    assert any(btn.callback_data == "buy_sub" and "Stars" in btn.text for btn in vip_buttons)
+    assert any(btn.callback_data == "main_menu" for btn in vip_buttons)
+
+    plain_method = captured_methods[1]
+    assert isinstance(plain_method, SendMessage)
+    assert plain_method.chat_id == 555111
+    assert "Привет, Иван!" in plain_method.text
+    plain_callbacks = [btn.callback_data for row in plain_method.reply_markup.inline_keyboard for btn in row]
+    assert "buy_sub" in plain_callbacks
+    assert "buy_csv" in plain_callbacks

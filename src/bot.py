@@ -886,11 +886,50 @@ async def fl_radar_loop(
 
 
 # ---------------- FastAPI Webhook App ----------------
+def _build_webhook_url(raw_url: str) -> str:
+    """Normalize WEBHOOK_URL to end cleanly with /webhook without double slashes."""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.endswith("/webhook"):
+        return cleaned
+    return f"{cleaned}/webhook"
+
+
+@dp.error()
+async def handle_dispatcher_error(event):
+    """Ensure unhandled exceptions inside aiogram handlers are always logged with traceback."""
+    logger.exception(
+        "Unhandled exception in aiogram handler",
+        exc_info=event.exception,
+    )
+    return True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: ensure DB tables exist
     await init_db()
     logger.info("Database initialized.")
+
+    if settings.BOT_TOKEN != "dummy_token_for_tests":
+        webhook_url = _build_webhook_url(settings.WEBHOOK_URL)
+        if webhook_url:
+            try:
+                await bot.set_webhook(
+                    url=webhook_url,
+                    secret_token=settings.WEBHOOK_SECRET or None,
+                )
+                logger.info(
+                    f"Telegram webhook set: url={webhook_url} "
+                    f"(secret_token={'configured' if settings.WEBHOOK_SECRET else 'none'})"
+                )
+            except Exception:
+                logger.exception(f"Failed to set Telegram webhook to {webhook_url}")
+        else:
+            logger.warning("WEBHOOK_URL is empty; skipping Telegram set_webhook.")
+    else:
+        logger.info("Skipping Telegram set_webhook in test mode.")
 
     radar_task: Optional[asyncio.Task] = None
     if settings.ENABLE_BACKGROUND_RADAR and settings.BOT_TOKEN != "dummy_token_for_tests":
@@ -949,6 +988,6 @@ async def telegram_webhook(
         update = Update.model_validate(data, context={"bot": bot})
         await dp.feed_update(bot, update)
         return Response(status_code=status.HTTP_200_OK)
-    except Exception as e:
-        logger.error(f"Error processing webhook update: {e}")
+    except Exception:
+        logger.exception("Error processing webhook update")
         return Response(status_code=status.HTTP_200_OK)
