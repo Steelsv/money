@@ -801,17 +801,17 @@ def test_bot_test_invoice_command():
         msg_regular = AsyncMock()
         msg_regular.from_user.id = 11111
         await handle_test_invoice(msg_regular)
-        msg_regular.answer.assert_called_once_with("⛔ Тестовые инвойсы отключены в продакшене.")
+        msg_regular.answer.assert_not_called()
         assert not msg_regular.answer_invoice.called
 
         # Case 2: Enabled via setting (testing mode)
         settings.ENABLE_TEST_INVOICE = True
 
-        # Non-admin rejected
+        # Non-admin silently ignored
         msg_unauth = AsyncMock()
         msg_unauth.from_user.id = 11111
         await handle_test_invoice(msg_unauth)
-        msg_unauth.answer.assert_called_once_with("⛔ Команда доступна только администратору.")
+        msg_unauth.answer.assert_not_called()
         assert not msg_unauth.answer_invoice.called
 
         # Admin accepted
@@ -1778,18 +1778,19 @@ def test_bot_background_fl_radar_silent_first_pass_and_alert_on_second(tmp_path,
         assert mock_bot.send_message.call_count == 0
         assert lead_1["url_hash"] in seen_ids
 
-        # Pass 2 (live): lead_1 is skipped, only lead_2 is sent with metrics line
+        # Pass 2 (live): lead_1 is skipped, only lead_2 is sent to VIP with metrics line (no admin DM)
         with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[lead_1, lead_2]), \
              patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.settings.ADMIN_USER_ID", 123456), \
-             patch("src.bot.settings.VIP_CHANNEL_ID", ""), \
+             patch("src.bot.settings.VIP_CHANNEL_ID", "-100999888777"), \
              patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
              patch("src.bot.asyncio.sleep", new=AsyncMock()):
             sent_2 = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=mock_bot)
 
         assert sent_2 == 1
         assert mock_bot.send_message.call_count == 1
+        assert mock_bot.send_message.call_args.kwargs["chat_id"] == "-100999888777"
         sent_text = mock_bot.send_message.call_args.kwargs["text"]
         assert "Новый парсер на Python" in sent_text
         assert "📊 Нанято: 100% (проектов: 2) · Откликов: 1" in sent_text
@@ -2056,7 +2057,7 @@ def test_reddit_freelance_rss_parsing_card_and_resilience(tmp_path, monkeypatch)
              patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
              patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, side_effect=RuntimeError("Reddit 429")), \
              patch("src.bot.settings.ADMIN_USER_ID", 123456), \
-             patch("src.bot.settings.VIP_CHANNEL_ID", ""), \
+             patch("src.bot.settings.VIP_CHANNEL_ID", "-100999888777"), \
              patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
              patch("src.bot.asyncio.sleep", new=AsyncMock()):
             sent = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=mock_bot)
@@ -2247,8 +2248,8 @@ def test_fl_radar_silent_pass_and_channel_routing_with_delayed_public(tmp_path, 
             )
 
             assert sent_2 == 1
-            # VIP + Admin sent immediately, Public teaser is still pending in delayed_tasks
-            assert mock_bot.send_message.call_count == 2
+            # VIP sent immediately, Public teaser is still pending in delayed_tasks, NO Admin DM
+            assert mock_bot.send_message.call_count == 1
             assert len(delayed_tasks) == 1
             assert PUBLIC_DELAY_SEC in sleep_calls
 
@@ -2258,12 +2259,12 @@ def test_fl_radar_silent_pass_and_channel_routing_with_delayed_public(tmp_path, 
 
         # Task auto-discarded after completion
         assert len(delayed_tasks) == 0
-        assert mock_bot.send_message.call_count == 3
+        assert mock_bot.send_message.call_count == 2
 
         calls_by_chat = {c.kwargs["chat_id"]: c.kwargs for c in mock_bot.send_message.call_args_list}
         assert "-100999888777" in calls_by_chat
         assert "@dopetrovichmoney" in calls_by_chat
-        assert 123456 in calls_by_chat
+        assert 123456 not in calls_by_chat
 
         vip_call = calls_by_chat["-100999888777"]
         assert vip_call["disable_web_page_preview"] is True
@@ -2351,5 +2352,34 @@ def test_status_command_admin_only():
         finally:
             _RADAR_STATS.clear()
             _RADAR_STATS.update(snapshot)
+
+    asyncio.run(_test())
+
+
+def test_security_non_admin_blocked_and_exact_payloads():
+    """Verify non-admins are silently ignored on all admin/test commands and tampered payloads are rejected."""
+    import asyncio
+    from src.bot import handle_status, get_expected_price
+
+    async def _test():
+        non_admin = AsyncMock()
+        non_admin.from_user = MagicMock(id=777777)
+        non_admin.answer = AsyncMock()
+        non_admin.answer_invoice = AsyncMock()
+
+        with patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+             patch("src.bot.settings.ENABLE_TEST_INVOICE", True):
+            await handle_status(non_admin)
+            await handle_test_invoice(non_admin)
+
+        non_admin.answer.assert_not_called()
+        non_admin.answer_invoice.assert_not_called()
+
+        # Tampered substring payloads must be rejected
+        assert get_expected_price("sub_vip_30d") == settings.STARS_PRICE_SUB
+        assert get_expected_price("export_csv_leads") == settings.STARS_PRICE_CSV
+        assert get_expected_price("sub_hacked") is None
+        assert get_expected_price("csv_hacked") is None
+        assert get_expected_price("") is None
 
     asyncio.run(_test())

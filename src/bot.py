@@ -354,14 +354,12 @@ async def handle_paysupport(message: Message):
 
 
 def get_expected_price(payload: str) -> Optional[int]:
-    """Return expected price in Stars based on invoice payload, or None if invalid/disallowed."""
-    if not payload:
-        return None
-    if "sub" in payload:
+    """Return expected price in Stars based on exact invoice payload, or None if invalid/disallowed."""
+    if payload == "sub_vip_30d":
         return settings.STARS_PRICE_SUB
-    if "csv" in payload:
+    if payload == "export_csv_leads":
         return settings.STARS_PRICE_CSV
-    if "test" in payload and settings.ENABLE_TEST_INVOICE:
+    if payload == "test_full_access_1star" and settings.ENABLE_TEST_INVOICE:
         return 1
     return None
 
@@ -370,13 +368,12 @@ def get_expected_price(payload: str) -> Optional[int]:
 @dp.message(Command("test_invoice"))
 async def handle_test_invoice(message: Message):
     """Admin command to test full Stars payment cycle (1 Star). Disabled by default."""
-    if not settings.ENABLE_TEST_INVOICE:
-        await message.answer("⛔ Тестовые инвойсы отключены в продакшене.")
-        return
-
     user_id = message.from_user.id if message.from_user else 0
     if not settings.ADMIN_USER_ID or user_id != settings.ADMIN_USER_ID:
-        await message.answer("⛔ Команда доступна только администратору.")
+        return
+
+    if not settings.ENABLE_TEST_INVOICE:
+        await message.answer("⛔ Тестовые инвойсы отключены в продакшене.")
         return
 
     await message.answer_invoice(
@@ -780,7 +777,6 @@ async def run_fl_radar_cycle(
         _RADAR_STATS["seen_count"] = len(seen_ids)
         return 0
 
-    admin_user_id = settings.ADMIN_USER_ID
     vip_channel_id = _resolve_channel_id(settings.VIP_CHANNEL_ID, "VIP_CHANNEL_ID")
     public_channel_id = _resolve_channel_id(settings.PUBLIC_CHANNEL_ID, "PUBLIC_CHANNEL_ID")
 
@@ -789,12 +785,12 @@ async def run_fl_radar_cycle(
     if not public_channel_id:
         logger.warning("[fl_radar] PUBLIC_CHANNEL_ID is not configured; skipping public channel teasers.")
 
-    if not admin_user_id and not vip_channel_id and not public_channel_id:
+    if not vip_channel_id and not public_channel_id:
         for lead in new_leads:
             seen_ids.add(lead["url_hash"])
         _trim_seen_ids(seen_ids, active_hashes)
         _RADAR_STATS["seen_count"] = len(seen_ids)
-        logger.warning("[fl_radar] Neither ADMIN_USER_ID nor channel IDs are configured; skipping alerts.")
+        logger.warning("[fl_radar] Neither VIP_CHANNEL_ID nor PUBLIC_CHANNEL_ID is configured; skipping alerts.")
         return 0
 
     target_bot = bot_instance or bot
@@ -835,27 +831,6 @@ async def run_fl_radar_cycle(
                 tasks_registry=delayed_tasks,
             )
             delivered = True
-
-        # 3. Admin DM — instant alert (unchanged behavior)
-        if admin_user_id:
-            pitch_msg = build_vibecode_pitch_text(lead)
-            admin_kb = build_admin_alert_keyboard(lead.get("url", ""))
-            send_kwargs: Dict[str, Any] = dict(
-                chat_id=admin_user_id,
-                text=pitch_msg,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-            if admin_kb is not None:
-                send_kwargs["reply_markup"] = admin_kb
-
-            admin_ok = await _send_message_with_retry(
-                target_bot,
-                label=f"fl_radar lead {url_hash[:8]} to ADMIN",
-                **send_kwargs,
-            )
-            if admin_ok:
-                delivered = True
 
         if delivered:
             seen_ids.add(url_hash)
