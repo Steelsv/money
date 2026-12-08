@@ -1,0 +1,1307 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
+
+from src.vacancies.models import NormalizedVacancy
+
+SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+
+
+def normalize_username(username: Optional[str]) -> Optional[str]:
+    """Normalize Telegram username to lowercase without leading '@'."""
+    if not username:
+        return None
+    cleaned = username.strip().lstrip("@").lower()
+    return cleaned or None
+
+
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """Ensure datetime is timezone-aware UTC for PostgreSQL TIMESTAMPTZ columns."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+@dataclass
+class VacUser:
+    telegram_id: int
+    username: Optional[str] = None
+    full_name: Optional[str] = None
+    role: str = "user"
+    access_status: str = "pending"
+    is_active: bool = True
+    tz_offset_hours: int = 3
+    quiet_start_hour: Optional[int] = 23
+    quiet_end_hour: Optional[int] = 8
+    plan: str = "free"
+    plan_expires_at: Optional[datetime] = None
+    admin_notified: bool = False
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+@dataclass
+class VacUserFilter:
+    user_id: int
+    id: Optional[int] = None
+    categories: List[str] = field(default_factory=list)
+    include_keywords: List[str] = field(default_factory=list)
+    exclude_keywords: List[str] = field(default_factory=list)
+    min_salary_rub: int = 0
+    include_no_salary: bool = True
+    strict_remote_only: bool = True
+    no_calls: bool = True
+    no_sales: bool = True
+    region_note: str = "РФ"
+    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+@dataclass
+class AccessDecision:
+    user: VacUser
+    access_status: str
+    should_notify_admin: bool
+    user_filter: Optional[VacUserFilter] = None
+
+
+@dataclass
+class BlocklistRule:
+    rule_type: str  # "employer_id" | "employer_regex" | "text_regex" | "tg_channel"
+    pattern: str
+    reason: str = ""
+    added_by: Optional[int] = None
+
+
+_UNSET: Any = object()
+
+_ALLOWED_FILTER_FIELDS: Set[str] = {
+    "categories",
+    "include_keywords",
+    "exclude_keywords",
+    "min_salary_rub",
+    "include_no_salary",
+    "strict_remote_only",
+    "no_calls",
+    "no_sales",
+    "region_note",
+}
+
+
+@dataclass
+class PendingDelivery:
+    delivery_id: int
+    user_id: int
+    vacancy_id: int
+    tz_offset_hours: int
+    quiet_start_hour: Optional[int]
+    quiet_end_hour: Optional[int]
+    vacancy: NormalizedVacancy
+
+
+class VacancyStorage(Protocol):
+    async def init(self) -> None: ...
+    async def close(self) -> None: ...
+    async def get_setting(self, key: str, default: str = "") -> str: ...
+    async def set_setting(self, key: str, value: str) -> None: ...
+    async def get_user(self, telegram_id: int) -> Optional[VacUser]: ...
+    async def get_user_by_username(self, username: str) -> Optional[VacUser]: ...
+    async def upsert_user(
+        self,
+        telegram_id: int,
+        username: Optional[str] = None,
+        full_name: Optional[str] = None,
+        role: str = "user",
+        access_status: str = "pending",
+    ) -> VacUser: ...
+    async def set_user_access(
+        self,
+        telegram_id: int,
+        access_status: str,
+        role: Optional[str] = None,
+    ) -> Optional[VacUser]: ...
+    async def mark_admin_notified(self, telegram_id: int) -> None: ...
+    async def list_users(self, limit: int = 20) -> List[VacUser]: ...
+    async def count_users_by_status(self) -> Dict[str, int]: ...
+    async def add_invite(self, username: str, granted_by: int) -> str: ...
+    async def consume_invite(self, username: str) -> bool: ...
+    async def delete_invite(self, username: str) -> bool: ...
+    async def list_invites(self) -> List[Dict[str, Any]]: ...
+    async def ensure_default_filter(self, user_id: int) -> VacUserFilter: ...
+    async def get_user_filter(self, user_id: int) -> Optional[VacUserFilter]: ...
+    async def get_known_external_ids(self, source: str, external_ids: List[str]) -> Set[str]: ...
+    async def get_blocked_employer_ids(self) -> Set[str]: ...
+    async def add_blocklist_rule(
+        self,
+        rule_type: str,
+        pattern: str,
+        reason: str = "",
+        added_by: Optional[int] = None,
+    ) -> None: ...
+    async def list_blocklist_rules(
+        self,
+        rule_type: Optional[str] = None,
+    ) -> List[BlocklistRule]: ...
+    async def remove_blocklist_rule(self, rule_type: str, pattern: str) -> bool: ...
+    async def save_vacancies(self, vacancies: List[NormalizedVacancy]) -> int: ...
+    async def exists_content_hash(self, content_hash: str, hours: int = 72) -> bool: ...
+    async def count_recent_by_employer(self, employer_id: str, hours: int = 48) -> int: ...
+    async def list_recent_vacancies(
+        self,
+        limit: int = 10,
+        source: Optional[str] = None,
+    ) -> List[NormalizedVacancy]: ...
+    async def update_user_filter(self, user_id: int, **fields: Any) -> VacUserFilter: ...
+    async def update_user_settings(
+        self,
+        telegram_id: int,
+        *,
+        is_active: Optional[bool] = None,
+        tz_offset_hours: Optional[int] = None,
+        quiet_start_hour: Any = _UNSET,
+        quiet_end_hour: Any = _UNSET,
+    ) -> Optional[VacUser]: ...
+    async def list_active_approved_users_with_filters(self) -> List[Tuple[VacUser, VacUserFilter]]: ...
+    async def save_vacancies_returning(
+        self,
+        vacancies: List[NormalizedVacancy],
+    ) -> List[Tuple[int, NormalizedVacancy]]: ...
+    async def get_vacancy_by_id(self, vacancy_id: int) -> Optional[NormalizedVacancy]: ...
+    async def enqueue_deliveries(self, pairs: List[Tuple[int, int]]) -> int: ...
+    async def fetch_pending_deliveries(self, limit: int = 50) -> List[PendingDelivery]: ...
+    async def mark_delivery_sent(self, delivery_id: int) -> None: ...
+    async def mark_delivery_failed(self, delivery_id: int, error_text: str) -> None: ...
+    async def set_delivery_feedback(
+        self,
+        delivery_id: int,
+        user_id: int,
+        feedback: str,
+    ) -> Optional[PendingDelivery]: ...
+    async def cleanup_old_vacancies(self, retention_days: int = 30) -> int: ...
+
+
+class PostgresVacancyStorage:
+    """PostgreSQL storage backed by asyncpg (compatible with Supabase Transaction Pooler)."""
+
+    def __init__(self, dsn: str):
+        self.dsn = dsn
+        self._pool: Any = None
+
+    def _require_pool(self) -> Any:
+        if self._pool is None:
+            raise RuntimeError("PostgresVacancyStorage is not initialized. Call init() first.")
+        return self._pool
+
+    @staticmethod
+    def _row_to_user(row: Any) -> VacUser:
+        return VacUser(
+            telegram_id=int(row["telegram_id"]),
+            username=row["username"],
+            full_name=row["full_name"],
+            role=row["role"],
+            access_status=row["access_status"],
+            is_active=bool(row["is_active"]),
+            tz_offset_hours=int(row["tz_offset_hours"]),
+            quiet_start_hour=row["quiet_start_hour"],
+            quiet_end_hour=row["quiet_end_hour"],
+            plan=row["plan"],
+            plan_expires_at=row["plan_expires_at"],
+            admin_notified=bool(row["admin_notified"]),
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_filter(row: Any) -> VacUserFilter:
+        return VacUserFilter(
+            id=int(row["id"]),
+            user_id=int(row["user_id"]),
+            categories=list(row["categories"] or []),
+            include_keywords=list(row["include_keywords"] or []),
+            exclude_keywords=list(row["exclude_keywords"] or []),
+            min_salary_rub=int(row["min_salary_rub"]),
+            include_no_salary=bool(row["include_no_salary"]),
+            strict_remote_only=bool(row["strict_remote_only"]),
+            no_calls=bool(row["no_calls"]),
+            no_sales=bool(row["no_sales"]),
+            region_note=str(row["region_note"]),
+            updated_at=row["updated_at"],
+        )
+
+    async def init(self) -> None:
+        import asyncpg
+
+        pool_kwargs: Dict[str, Any] = {
+            "dsn": self.dsn,
+            "min_size": 1,
+            "max_size": 5,
+            "statement_cache_size": 0,
+        }
+        dsn_lower = (self.dsn or "").lower()
+        if "supabase.com" in dsn_lower and "sslmode=" not in dsn_lower:
+            pool_kwargs["ssl"] = "require"
+
+        self._pool = await asyncpg.create_pool(**pool_kwargs)
+        schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+        async with self._pool.acquire() as conn:
+            await conn.execute(schema_sql)
+
+    async def close(self) -> None:
+        if self._pool is not None:
+            await self._pool.close()
+            self._pool = None
+
+    async def get_setting(self, key: str, default: str = "") -> str:
+        pool = self._require_pool()
+        row = await pool.fetchrow("SELECT value FROM vac_system_settings WHERE key = $1", key)
+        return str(row["value"]) if row else default
+
+    async def set_setting(self, key: str, value: str) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            INSERT INTO vac_system_settings (key, value, updated_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (key) DO UPDATE SET
+                value = EXCLUDED.value,
+                updated_at = NOW()
+            """,
+            key,
+            value,
+        )
+
+    async def get_user(self, telegram_id: int) -> Optional[VacUser]:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            "SELECT * FROM vac_users WHERE telegram_id = $1",
+            telegram_id,
+        )
+        return self._row_to_user(row) if row else None
+
+    async def get_user_by_username(self, username: str) -> Optional[VacUser]:
+        norm = normalize_username(username)
+        if not norm:
+            return None
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            "SELECT * FROM vac_users WHERE LOWER(username) = $1 LIMIT 1",
+            norm,
+        )
+        return self._row_to_user(row) if row else None
+
+    async def upsert_user(
+        self,
+        telegram_id: int,
+        username: Optional[str] = None,
+        full_name: Optional[str] = None,
+        role: str = "user",
+        access_status: str = "pending",
+    ) -> VacUser:
+        pool = self._require_pool()
+        norm_username = normalize_username(username)
+        row = await pool.fetchrow(
+            """
+            INSERT INTO vac_users (telegram_id, username, full_name, role, access_status)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (telegram_id) DO UPDATE SET
+                username = COALESCE(EXCLUDED.username, vac_users.username),
+                full_name = COALESCE(EXCLUDED.full_name, vac_users.full_name),
+                role = EXCLUDED.role,
+                access_status = EXCLUDED.access_status
+            RETURNING *
+            """,
+            telegram_id,
+            norm_username,
+            full_name,
+            role,
+            access_status,
+        )
+        return self._row_to_user(row)
+
+    async def set_user_access(
+        self,
+        telegram_id: int,
+        access_status: str,
+        role: Optional[str] = None,
+    ) -> Optional[VacUser]:
+        pool = self._require_pool()
+        if role is not None:
+            row = await pool.fetchrow(
+                """
+                UPDATE vac_users
+                SET access_status = $2, role = $3
+                WHERE telegram_id = $1
+                RETURNING *
+                """,
+                telegram_id,
+                access_status,
+                role,
+            )
+        else:
+            row = await pool.fetchrow(
+                """
+                UPDATE vac_users
+                SET access_status = $2
+                WHERE telegram_id = $1
+                RETURNING *
+                """,
+                telegram_id,
+                access_status,
+            )
+        return self._row_to_user(row) if row else None
+
+    async def mark_admin_notified(self, telegram_id: int) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            "UPDATE vac_users SET admin_notified = TRUE WHERE telegram_id = $1",
+            telegram_id,
+        )
+
+    async def list_users(self, limit: int = 20) -> List[VacUser]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            "SELECT * FROM vac_users ORDER BY created_at DESC LIMIT $1",
+            limit,
+        )
+        return [self._row_to_user(r) for r in rows]
+
+    async def count_users_by_status(self) -> Dict[str, int]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            "SELECT access_status, COUNT(*) AS cnt FROM vac_users GROUP BY access_status"
+        )
+        counts = {"approved": 0, "pending": 0, "banned": 0}
+        for row in rows:
+            counts[str(row["access_status"])] = int(row["cnt"])
+        return counts
+
+    async def add_invite(self, username: str, granted_by: int) -> str:
+        norm = normalize_username(username)
+        if not norm:
+            raise ValueError("Username cannot be empty")
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            INSERT INTO vac_access_invites (username, granted_by)
+            VALUES ($1, $2)
+            ON CONFLICT (username) DO UPDATE SET
+                granted_by = EXCLUDED.granted_by,
+                created_at = NOW()
+            """,
+            norm,
+            granted_by,
+        )
+        return norm
+
+    async def consume_invite(self, username: str) -> bool:
+        norm = normalize_username(username)
+        if not norm:
+            return False
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            "DELETE FROM vac_access_invites WHERE username = $1 RETURNING username",
+            norm,
+        )
+        return row is not None
+
+    async def delete_invite(self, username: str) -> bool:
+        return await self.consume_invite(username)
+
+    async def list_invites(self) -> List[Dict[str, Any]]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            "SELECT username, granted_by, created_at FROM vac_access_invites ORDER BY created_at DESC"
+        )
+        return [dict(r) for r in rows]
+
+    async def ensure_default_filter(self, user_id: int) -> VacUserFilter:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            INSERT INTO vac_user_filters (user_id)
+            VALUES ($1)
+            ON CONFLICT (user_id) DO NOTHING
+            """,
+            user_id,
+        )
+        row = await pool.fetchrow(
+            "SELECT * FROM vac_user_filters WHERE user_id = $1",
+            user_id,
+        )
+        return self._row_to_filter(row)
+
+    async def get_user_filter(self, user_id: int) -> Optional[VacUserFilter]:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            "SELECT * FROM vac_user_filters WHERE user_id = $1",
+            user_id,
+        )
+        return self._row_to_filter(row) if row else None
+
+    @staticmethod
+    def _row_to_vacancy(row: Any) -> NormalizedVacancy:
+        raw_reasons = row["bait_reasons"]
+        if isinstance(raw_reasons, str):
+            try:
+                parsed = json.loads(raw_reasons)
+                reasons = parsed if isinstance(parsed, list) else []
+            except Exception:
+                reasons = []
+        elif isinstance(raw_reasons, list):
+            reasons = raw_reasons
+        else:
+            reasons = []
+
+        return NormalizedVacancy(
+            source=str(row["source"]),
+            external_id=str(row["external_id"]),
+            content_hash=str(row["content_hash"]),
+            title=str(row["title"]),
+            employer_id=row["employer_id"],
+            employer_name=row["employer_name"],
+            salary_from=row["salary_from"],
+            salary_to=row["salary_to"],
+            currency=str(row["currency"] or "RUR"),
+            city_or_region=row["city_or_region"],
+            url=str(row["url"]),
+            description_clean=str(row["description_clean"]),
+            categories=list(row["categories"] or []),
+            published_at=row["published_at"],
+            has_calls=bool(row["has_calls"]),
+            has_sales=bool(row["has_sales"]),
+            is_courier_or_field=bool(row["is_courier_or_field"]),
+            bait_score=int(row["bait_score"]),
+            bait_verdict=str(row["bait_verdict"]),
+            bait_reasons=[str(r) for r in reasons],
+            llm_checked=bool(row["llm_checked"]),
+        )
+
+    async def get_known_external_ids(self, source: str, external_ids: List[str]) -> Set[str]:
+        if not external_ids:
+            return set()
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT external_id FROM vac_vacancies
+            WHERE source = $1 AND external_id = ANY($2::text[])
+            """,
+            source,
+            list(external_ids),
+        )
+        return {str(r["external_id"]) for r in rows}
+
+    async def get_blocked_employer_ids(self) -> Set[str]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            "SELECT pattern FROM vac_global_blocklist WHERE rule_type = 'employer_id'"
+        )
+        return {str(r["pattern"]) for r in rows if r["pattern"]}
+
+    async def add_blocklist_rule(
+        self,
+        rule_type: str,
+        pattern: str,
+        reason: str = "",
+        added_by: Optional[int] = None,
+    ) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            INSERT INTO vac_global_blocklist (rule_type, pattern, reason, added_by)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (rule_type, pattern) DO UPDATE SET
+                reason = EXCLUDED.reason,
+                added_by = EXCLUDED.added_by
+            """,
+            rule_type.strip(),
+            pattern.strip(),
+            reason,
+            added_by,
+        )
+
+    async def list_blocklist_rules(
+        self,
+        rule_type: Optional[str] = None,
+    ) -> List[BlocklistRule]:
+        pool = self._require_pool()
+        if rule_type:
+            rows = await pool.fetch(
+                """
+                SELECT rule_type, pattern, reason, added_by
+                FROM vac_global_blocklist
+                WHERE rule_type = $1
+                ORDER BY created_at DESC, id DESC
+                """,
+                rule_type.strip(),
+            )
+        else:
+            rows = await pool.fetch(
+                """
+                SELECT rule_type, pattern, reason, added_by
+                FROM vac_global_blocklist
+                ORDER BY created_at DESC, id DESC
+                """
+            )
+        return [
+            BlocklistRule(
+                rule_type=str(r["rule_type"]),
+                pattern=str(r["pattern"]),
+                reason=str(r["reason"] or ""),
+                added_by=int(r["added_by"]) if r["added_by"] is not None else None,
+            )
+            for r in rows
+        ]
+
+    async def remove_blocklist_rule(self, rule_type: str, pattern: str) -> bool:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            DELETE FROM vac_global_blocklist
+            WHERE rule_type = $1 AND pattern = $2
+            RETURNING id
+            """,
+            rule_type.strip(),
+            pattern.strip(),
+        )
+        return row is not None
+
+    async def save_vacancies(self, vacancies: List[NormalizedVacancy]) -> int:
+        saved = await self.save_vacancies_returning(vacancies)
+        return len(saved)
+
+    async def save_vacancies_returning(
+        self,
+        vacancies: List[NormalizedVacancy],
+    ) -> List[Tuple[int, NormalizedVacancy]]:
+        if not vacancies:
+            return []
+        pool = self._require_pool()
+        saved: List[Tuple[int, NormalizedVacancy]] = []
+        async with pool.acquire() as conn:
+            for v in vacancies:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO vac_vacancies (
+                        source, external_id, content_hash, title,
+                        employer_id, employer_name, salary_from, salary_to, currency,
+                        city_or_region, url, description_clean, categories,
+                        has_calls, has_sales, is_courier_or_field,
+                        bait_score, bait_verdict, bait_reasons, llm_checked, published_at
+                    ) VALUES (
+                        $1, $2, $3, $4,
+                        $5, $6, $7, $8, $9,
+                        $10, $11, $12, $13,
+                        $14, $15, $16,
+                        $17, $18, $19::jsonb, $20, $21
+                    )
+                    ON CONFLICT (source, external_id) DO NOTHING
+                    RETURNING id
+                    """,
+                    v.source,
+                    v.external_id,
+                    v.content_hash,
+                    v.title,
+                    v.employer_id,
+                    v.employer_name,
+                    v.salary_from,
+                    v.salary_to,
+                    v.currency,
+                    v.city_or_region,
+                    v.url,
+                    v.description_clean,
+                    list(v.categories or []),
+                    bool(v.has_calls),
+                    bool(v.has_sales),
+                    bool(v.is_courier_or_field),
+                    int(v.bait_score),
+                    v.bait_verdict,
+                    json.dumps(list(v.bait_reasons or []), ensure_ascii=False),
+                    bool(v.llm_checked),
+                    _ensure_utc(v.published_at),
+                )
+                if row is not None:
+                    saved.append((int(row["id"]), v))
+        return saved
+
+    async def exists_content_hash(self, content_hash: str, hours: int = 72) -> bool:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            SELECT 1 FROM vac_vacancies
+            WHERE content_hash = $1
+              AND created_at >= NOW() - make_interval(hours => $2::int)
+            LIMIT 1
+            """,
+            content_hash,
+            int(hours),
+        )
+        return row is not None
+
+    async def count_recent_by_employer(self, employer_id: str, hours: int = 48) -> int:
+        if not employer_id:
+            return 0
+        pool = self._require_pool()
+        val = await pool.fetchval(
+            """
+            SELECT COUNT(*) FROM vac_vacancies
+            WHERE employer_id = $1
+              AND created_at >= NOW() - make_interval(hours => $2::int)
+            """,
+            employer_id,
+            int(hours),
+        )
+        return int(val or 0)
+
+    async def list_recent_vacancies(
+        self,
+        limit: int = 10,
+        source: Optional[str] = None,
+    ) -> List[NormalizedVacancy]:
+        pool = self._require_pool()
+        if source:
+            rows = await pool.fetch(
+                """
+                SELECT * FROM vac_vacancies
+                WHERE source = $1
+                ORDER BY created_at DESC, id DESC
+                LIMIT $2
+                """,
+                source,
+                limit,
+            )
+        else:
+            rows = await pool.fetch(
+                """
+                SELECT * FROM vac_vacancies
+                ORDER BY created_at DESC, id DESC
+                LIMIT $1
+                """,
+                limit,
+            )
+        return [self._row_to_vacancy(r) for r in rows]
+
+    async def update_user_filter(self, user_id: int, **fields: Any) -> VacUserFilter:
+        await self.ensure_default_filter(user_id)
+        updates = {k: v for k, v in fields.items() if k in _ALLOWED_FILTER_FIELDS}
+        if not updates:
+            return await self.ensure_default_filter(user_id)
+        pool = self._require_pool()
+        set_clauses: List[str] = []
+        values: List[Any] = [user_id]
+        idx = 2
+        for key, val in updates.items():
+            if key in ("categories", "include_keywords", "exclude_keywords"):
+                val = list(val or [])
+            set_clauses.append(f"{key} = ${idx}")
+            values.append(val)
+            idx += 1
+        set_clauses.append("updated_at = NOW()")
+        query = (
+            f"UPDATE vac_user_filters SET {', '.join(set_clauses)} "
+            f"WHERE user_id = $1 RETURNING *"
+        )
+        row = await pool.fetchrow(query, *values)
+        return self._row_to_filter(row)
+
+    async def update_user_settings(
+        self,
+        telegram_id: int,
+        *,
+        is_active: Optional[bool] = None,
+        tz_offset_hours: Optional[int] = None,
+        quiet_start_hour: Any = _UNSET,
+        quiet_end_hour: Any = _UNSET,
+    ) -> Optional[VacUser]:
+        pool = self._require_pool()
+        set_clauses: List[str] = []
+        values: List[Any] = [telegram_id]
+        idx = 2
+        if is_active is not None:
+            set_clauses.append(f"is_active = ${idx}")
+            values.append(bool(is_active))
+            idx += 1
+        if tz_offset_hours is not None:
+            set_clauses.append(f"tz_offset_hours = ${idx}")
+            values.append(int(tz_offset_hours))
+            idx += 1
+        if quiet_start_hour is not _UNSET:
+            set_clauses.append(f"quiet_start_hour = ${idx}")
+            values.append(None if quiet_start_hour is None else int(quiet_start_hour))
+            idx += 1
+        if quiet_end_hour is not _UNSET:
+            set_clauses.append(f"quiet_end_hour = ${idx}")
+            values.append(None if quiet_end_hour is None else int(quiet_end_hour))
+            idx += 1
+        if not set_clauses:
+            return await self.get_user(telegram_id)
+        query = (
+            f"UPDATE vac_users SET {', '.join(set_clauses)} "
+            f"WHERE telegram_id = $1 RETURNING *"
+        )
+        row = await pool.fetchrow(query, *values)
+        return self._row_to_user(row) if row else None
+
+    async def list_active_approved_users_with_filters(self) -> List[Tuple[VacUser, VacUserFilter]]:
+        pool = self._require_pool()
+        user_rows = await pool.fetch(
+            """
+            SELECT * FROM vac_users
+            WHERE access_status = 'approved' AND is_active = TRUE
+            ORDER BY telegram_id ASC
+            """
+        )
+        if not user_rows:
+            return []
+        result: List[Tuple[VacUser, VacUserFilter]] = []
+        for u_row in user_rows:
+            user = self._row_to_user(u_row)
+            user_filter = await self.ensure_default_filter(user.telegram_id)
+            result.append((user, user_filter))
+        return result
+
+    async def get_vacancy_by_id(self, vacancy_id: int) -> Optional[NormalizedVacancy]:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            "SELECT * FROM vac_vacancies WHERE id = $1",
+            vacancy_id,
+        )
+        return self._row_to_vacancy(row) if row else None
+
+    async def enqueue_deliveries(self, pairs: List[Tuple[int, int]]) -> int:
+        if not pairs:
+            return 0
+        pool = self._require_pool()
+        enqueued = 0
+        async with pool.acquire() as conn:
+            for user_id, vacancy_id in pairs:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO vac_deliveries (user_id, vacancy_id, status)
+                    VALUES ($1, $2, 'pending')
+                    ON CONFLICT (user_id, vacancy_id) DO NOTHING
+                    RETURNING id
+                    """,
+                    int(user_id),
+                    int(vacancy_id),
+                )
+                if row is not None:
+                    enqueued += 1
+        return enqueued
+
+    @classmethod
+    def _row_to_pending_delivery(cls, row: Any) -> PendingDelivery:
+        return PendingDelivery(
+            delivery_id=int(row["delivery_id"]),
+            user_id=int(row["delivery_user_id"]),
+            vacancy_id=int(row["delivery_vacancy_id"]),
+            tz_offset_hours=int(row["tz_offset_hours"]),
+            quiet_start_hour=row["quiet_start_hour"],
+            quiet_end_hour=row["quiet_end_hour"],
+            vacancy=cls._row_to_vacancy(row),
+        )
+
+    async def fetch_pending_deliveries(self, limit: int = 50) -> List[PendingDelivery]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT
+                d.id AS delivery_id,
+                d.user_id AS delivery_user_id,
+                d.vacancy_id AS delivery_vacancy_id,
+                u.tz_offset_hours,
+                u.quiet_start_hour,
+                u.quiet_end_hour,
+                v.*
+            FROM vac_deliveries d
+            JOIN vac_users u ON u.telegram_id = d.user_id
+            JOIN vac_vacancies v ON v.id = d.vacancy_id
+            WHERE d.status = 'pending'
+              AND u.access_status = 'approved'
+              AND u.is_active = TRUE
+            ORDER BY d.created_at ASC, d.id ASC
+            LIMIT $1
+            """,
+            limit,
+        )
+        return [self._row_to_pending_delivery(r) for r in rows]
+
+    async def mark_delivery_sent(self, delivery_id: int) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE vac_deliveries
+            SET status = 'sent', sent_at = NOW(), error_text = NULL
+            WHERE id = $1
+            """,
+            delivery_id,
+        )
+
+    async def mark_delivery_failed(self, delivery_id: int, error_text: str) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE vac_deliveries
+            SET status = 'failed', error_text = $2
+            WHERE id = $1
+            """,
+            delivery_id,
+            (error_text or "")[:500],
+        )
+
+    async def set_delivery_feedback(
+        self,
+        delivery_id: int,
+        user_id: int,
+        feedback: str,
+    ) -> Optional[PendingDelivery]:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            UPDATE vac_deliveries
+            SET user_feedback = $3
+            WHERE id = $1 AND user_id = $2
+            RETURNING id
+            """,
+            delivery_id,
+            user_id,
+            feedback,
+        )
+        if row is None:
+            return None
+        full_row = await pool.fetchrow(
+            """
+            SELECT
+                d.id AS delivery_id,
+                d.user_id AS delivery_user_id,
+                d.vacancy_id AS delivery_vacancy_id,
+                u.tz_offset_hours,
+                u.quiet_start_hour,
+                u.quiet_end_hour,
+                v.*
+            FROM vac_deliveries d
+            JOIN vac_users u ON u.telegram_id = d.user_id
+            JOIN vac_vacancies v ON v.id = d.vacancy_id
+            WHERE d.id = $1 AND d.user_id = $2
+            """,
+            delivery_id,
+            user_id,
+        )
+        return self._row_to_pending_delivery(full_row) if full_row else None
+
+    async def cleanup_old_vacancies(self, retention_days: int = 30) -> int:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            DELETE FROM vac_vacancies
+            WHERE created_at < NOW() - make_interval(days => $1::int)
+            RETURNING id
+            """,
+            int(retention_days),
+        )
+        return len(rows)
+
+
+class InMemoryVacancyStorage:
+    """In-memory implementation of VacancyStorage for fast, isolated unit tests."""
+
+    def __init__(self) -> None:
+        self._settings: Dict[str, str] = {"registration_mode": "invite_only"}
+        self._users: Dict[int, VacUser] = {}
+        self._invites: Dict[str, Dict[str, Any]] = {}
+        self._filters: Dict[int, VacUserFilter] = {}
+        self._next_filter_id: int = 1
+        self._vacancies: Dict[Tuple[str, str], Tuple[NormalizedVacancy, datetime]] = {}
+        self._vacancies_by_id: Dict[int, Tuple[NormalizedVacancy, datetime]] = {}
+        self._vacancy_id_by_key: Dict[Tuple[str, str], int] = {}
+        self._next_vacancy_id: int = 1
+        self._deliveries: Dict[int, Dict[str, Any]] = {}
+        self._delivery_keys: Set[Tuple[int, int]] = set()
+        self._next_delivery_id: int = 1
+        self._blocklist: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    async def init(self) -> None:
+        self._settings.setdefault("registration_mode", "invite_only")
+
+    async def close(self) -> None:
+        return None
+
+    async def get_setting(self, key: str, default: str = "") -> str:
+        return self._settings.get(key, default)
+
+    async def set_setting(self, key: str, value: str) -> None:
+        self._settings[key] = value
+
+    async def get_user(self, telegram_id: int) -> Optional[VacUser]:
+        return self._users.get(telegram_id)
+
+    async def get_user_by_username(self, username: str) -> Optional[VacUser]:
+        norm = normalize_username(username)
+        if not norm:
+            return None
+        for user in self._users.values():
+            if user.username and user.username.lower() == norm:
+                return user
+        return None
+
+    async def upsert_user(
+        self,
+        telegram_id: int,
+        username: Optional[str] = None,
+        full_name: Optional[str] = None,
+        role: str = "user",
+        access_status: str = "pending",
+    ) -> VacUser:
+        norm_username = normalize_username(username)
+        existing = self._users.get(telegram_id)
+        if existing is not None:
+            if norm_username is not None:
+                existing.username = norm_username
+            if full_name is not None:
+                existing.full_name = full_name
+            existing.role = role
+            existing.access_status = access_status
+            return existing
+
+        user = VacUser(
+            telegram_id=telegram_id,
+            username=norm_username,
+            full_name=full_name,
+            role=role,
+            access_status=access_status,
+        )
+        self._users[telegram_id] = user
+        return user
+
+    async def set_user_access(
+        self,
+        telegram_id: int,
+        access_status: str,
+        role: Optional[str] = None,
+    ) -> Optional[VacUser]:
+        user = self._users.get(telegram_id)
+        if user is None:
+            return None
+        user.access_status = access_status
+        if role is not None:
+            user.role = role
+        return user
+
+    async def mark_admin_notified(self, telegram_id: int) -> None:
+        user = self._users.get(telegram_id)
+        if user is not None:
+            user.admin_notified = True
+
+    async def list_users(self, limit: int = 20) -> List[VacUser]:
+        users = sorted(self._users.values(), key=lambda u: u.created_at, reverse=True)
+        return users[:limit]
+
+    async def count_users_by_status(self) -> Dict[str, int]:
+        counts = {"approved": 0, "pending": 0, "banned": 0}
+        for user in self._users.values():
+            counts[user.access_status] = counts.get(user.access_status, 0) + 1
+        return counts
+
+    async def add_invite(self, username: str, granted_by: int) -> str:
+        norm = normalize_username(username)
+        if not norm:
+            raise ValueError("Username cannot be empty")
+        self._invites[norm] = {
+            "username": norm,
+            "granted_by": granted_by,
+            "created_at": datetime.now(timezone.utc),
+        }
+        return norm
+
+    async def consume_invite(self, username: str) -> bool:
+        norm = normalize_username(username)
+        if not norm:
+            return False
+        return self._invites.pop(norm, None) is not None
+
+    async def delete_invite(self, username: str) -> bool:
+        return await self.consume_invite(username)
+
+    async def list_invites(self) -> List[Dict[str, Any]]:
+        return sorted(self._invites.values(), key=lambda i: i["created_at"], reverse=True)
+
+    async def ensure_default_filter(self, user_id: int) -> VacUserFilter:
+        existing = self._filters.get(user_id)
+        if existing is not None:
+            return existing
+        user_filter = VacUserFilter(id=self._next_filter_id, user_id=user_id)
+        self._next_filter_id += 1
+        self._filters[user_id] = user_filter
+        return user_filter
+
+    async def get_user_filter(self, user_id: int) -> Optional[VacUserFilter]:
+        return self._filters.get(user_id)
+
+    async def get_known_external_ids(self, source: str, external_ids: List[str]) -> Set[str]:
+        if not external_ids:
+            return set()
+        wanted = set(external_ids)
+        return {
+            ext_id
+            for (src, ext_id) in self._vacancies.keys()
+            if src == source and ext_id in wanted
+        }
+
+    async def get_blocked_employer_ids(self) -> Set[str]:
+        return {
+            pattern
+            for (rule_type, pattern) in self._blocklist.keys()
+            if rule_type == "employer_id" and pattern
+        }
+
+    async def add_blocklist_rule(
+        self,
+        rule_type: str,
+        pattern: str,
+        reason: str = "",
+        added_by: Optional[int] = None,
+    ) -> None:
+        key = (rule_type.strip(), pattern.strip())
+        self._blocklist[key] = {
+            "rule_type": key[0],
+            "pattern": key[1],
+            "reason": reason,
+            "added_by": added_by,
+            "created_at": datetime.now(timezone.utc),
+        }
+
+    async def list_blocklist_rules(
+        self,
+        rule_type: Optional[str] = None,
+    ) -> List[BlocklistRule]:
+        wanted_type = rule_type.strip() if rule_type else None
+        items = [
+            entry
+            for entry in self._blocklist.values()
+            if wanted_type is None or entry["rule_type"] == wanted_type
+        ]
+        items.sort(key=lambda e: e["created_at"], reverse=True)
+        return [
+            BlocklistRule(
+                rule_type=str(e["rule_type"]),
+                pattern=str(e["pattern"]),
+                reason=str(e.get("reason") or ""),
+                added_by=e.get("added_by"),
+            )
+            for e in items
+        ]
+
+    async def remove_blocklist_rule(self, rule_type: str, pattern: str) -> bool:
+        key = (rule_type.strip(), pattern.strip())
+        return self._blocklist.pop(key, None) is not None
+
+    async def save_vacancies(self, vacancies: List[NormalizedVacancy]) -> int:
+        saved = await self.save_vacancies_returning(vacancies)
+        return len(saved)
+
+    async def save_vacancies_returning(
+        self,
+        vacancies: List[NormalizedVacancy],
+    ) -> List[Tuple[int, NormalizedVacancy]]:
+        saved: List[Tuple[int, NormalizedVacancy]] = []
+        now = datetime.now(timezone.utc)
+        for v in vacancies:
+            key = (v.source, v.external_id)
+            if key in self._vacancies:
+                continue
+            vac_id = self._next_vacancy_id
+            self._next_vacancy_id += 1
+            self._vacancies[key] = (v, now)
+            self._vacancies_by_id[vac_id] = (v, now)
+            self._vacancy_id_by_key[key] = vac_id
+            saved.append((vac_id, v))
+        return saved
+
+    async def exists_content_hash(self, content_hash: str, hours: int = 72) -> bool:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        for v, created_at in self._vacancies.values():
+            if v.content_hash == content_hash and created_at >= cutoff:
+                return True
+        return False
+
+    async def count_recent_by_employer(self, employer_id: str, hours: int = 48) -> int:
+        if not employer_id:
+            return 0
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        return sum(
+            1
+            for v, created_at in self._vacancies.values()
+            if v.employer_id == employer_id and created_at >= cutoff
+        )
+
+    async def list_recent_vacancies(
+        self,
+        limit: int = 10,
+        source: Optional[str] = None,
+    ) -> List[NormalizedVacancy]:
+        items = [
+            (v, created_at)
+            for v, created_at in self._vacancies.values()
+            if source is None or v.source == source
+        ]
+        items.sort(key=lambda pair: pair[1], reverse=True)
+        return [v for v, _ in items[:limit]]
+
+    async def update_user_filter(self, user_id: int, **fields: Any) -> VacUserFilter:
+        user_filter = await self.ensure_default_filter(user_id)
+        for key, val in fields.items():
+            if key not in _ALLOWED_FILTER_FIELDS:
+                continue
+            if key in ("categories", "include_keywords", "exclude_keywords"):
+                val = list(val or [])
+            setattr(user_filter, key, val)
+        user_filter.updated_at = datetime.now(timezone.utc)
+        return user_filter
+
+    async def update_user_settings(
+        self,
+        telegram_id: int,
+        *,
+        is_active: Optional[bool] = None,
+        tz_offset_hours: Optional[int] = None,
+        quiet_start_hour: Any = _UNSET,
+        quiet_end_hour: Any = _UNSET,
+    ) -> Optional[VacUser]:
+        user = self._users.get(telegram_id)
+        if user is None:
+            return None
+        if is_active is not None:
+            user.is_active = bool(is_active)
+        if tz_offset_hours is not None:
+            user.tz_offset_hours = int(tz_offset_hours)
+        if quiet_start_hour is not _UNSET:
+            user.quiet_start_hour = None if quiet_start_hour is None else int(quiet_start_hour)
+        if quiet_end_hour is not _UNSET:
+            user.quiet_end_hour = None if quiet_end_hour is None else int(quiet_end_hour)
+        return user
+
+    async def list_active_approved_users_with_filters(self) -> List[Tuple[VacUser, VacUserFilter]]:
+        result: List[Tuple[VacUser, VacUserFilter]] = []
+        for user in sorted(self._users.values(), key=lambda u: u.telegram_id):
+            if user.access_status == "approved" and user.is_active:
+                user_filter = await self.ensure_default_filter(user.telegram_id)
+                result.append((user, user_filter))
+        return result
+
+    async def get_vacancy_by_id(self, vacancy_id: int) -> Optional[NormalizedVacancy]:
+        entry = self._vacancies_by_id.get(vacancy_id)
+        return entry[0] if entry else None
+
+    async def enqueue_deliveries(self, pairs: List[Tuple[int, int]]) -> int:
+        enqueued = 0
+        now = datetime.now(timezone.utc)
+        for user_id, vacancy_id in pairs:
+            key = (int(user_id), int(vacancy_id))
+            if key in self._delivery_keys:
+                continue
+            delivery_id = self._next_delivery_id
+            self._next_delivery_id += 1
+            self._delivery_keys.add(key)
+            self._deliveries[delivery_id] = {
+                "id": delivery_id,
+                "user_id": key[0],
+                "vacancy_id": key[1],
+                "status": "pending",
+                "error_text": None,
+                "user_feedback": None,
+                "created_at": now,
+                "sent_at": None,
+            }
+            enqueued += 1
+        return enqueued
+
+    def _build_inmemory_pending_delivery(self, record: Dict[str, Any]) -> Optional[PendingDelivery]:
+        user = self._users.get(record["user_id"])
+        vac_entry = self._vacancies_by_id.get(record["vacancy_id"])
+        if user is None or vac_entry is None:
+            return None
+        return PendingDelivery(
+            delivery_id=int(record["id"]),
+            user_id=int(record["user_id"]),
+            vacancy_id=int(record["vacancy_id"]),
+            tz_offset_hours=int(user.tz_offset_hours),
+            quiet_start_hour=user.quiet_start_hour,
+            quiet_end_hour=user.quiet_end_hour,
+            vacancy=vac_entry[0],
+        )
+
+    async def fetch_pending_deliveries(self, limit: int = 50) -> List[PendingDelivery]:
+        pending_records = [
+            rec
+            for rec in self._deliveries.values()
+            if rec["status"] == "pending"
+        ]
+        pending_records.sort(key=lambda r: (r["created_at"], r["id"]))
+        result: List[PendingDelivery] = []
+        for rec in pending_records:
+            user = self._users.get(rec["user_id"])
+            if user is None or user.access_status != "approved" or not user.is_active:
+                continue
+            item = self._build_inmemory_pending_delivery(rec)
+            if item is not None:
+                result.append(item)
+                if len(result) >= limit:
+                    break
+        return result
+
+    async def mark_delivery_sent(self, delivery_id: int) -> None:
+        rec = self._deliveries.get(delivery_id)
+        if rec is not None:
+            rec["status"] = "sent"
+            rec["sent_at"] = datetime.now(timezone.utc)
+            rec["error_text"] = None
+
+    async def mark_delivery_failed(self, delivery_id: int, error_text: str) -> None:
+        rec = self._deliveries.get(delivery_id)
+        if rec is not None:
+            rec["status"] = "failed"
+            rec["error_text"] = (error_text or "")[:500]
+
+    async def set_delivery_feedback(
+        self,
+        delivery_id: int,
+        user_id: int,
+        feedback: str,
+    ) -> Optional[PendingDelivery]:
+        rec = self._deliveries.get(delivery_id)
+        if rec is None or rec["user_id"] != user_id:
+            return None
+        rec["user_feedback"] = feedback
+        return self._build_inmemory_pending_delivery(rec)
+
+    async def cleanup_old_vacancies(self, retention_days: int = 30) -> int:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=int(retention_days))
+        expired_ids: List[int] = []
+        for vac_id, (vac, created_at) in list(self._vacancies_by_id.items()):
+            if created_at < cutoff:
+                expired_ids.append(vac_id)
+                self._vacancies_by_id.pop(vac_id, None)
+                key = (vac.source, vac.external_id)
+                self._vacancies.pop(key, None)
+                self._vacancy_id_by_key.pop(key, None)
+        if expired_ids:
+            expired_set = set(expired_ids)
+            for did, rec in list(self._deliveries.items()):
+                if rec["vacancy_id"] in expired_set:
+                    self._deliveries.pop(did, None)
+                    self._delivery_keys.discard((rec["user_id"], rec["vacancy_id"]))
+        return len(expired_ids)
+
+
+_VACANCY_STORAGE: Optional[VacancyStorage] = None
+
+
+def get_vacancy_storage() -> Optional[VacancyStorage]:
+    return _VACANCY_STORAGE
+
+
+def set_vacancy_storage(storage: Optional[VacancyStorage]) -> None:
+    global _VACANCY_STORAGE
+    _VACANCY_STORAGE = storage

@@ -1,0 +1,487 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import logging
+import re
+from typing import Any, Dict, List, Optional, Sequence
+
+import httpx
+
+from src.vacancies.models import NormalizedVacancy
+from src.vacancies.storage import BlocklistRule, VacancyStorage
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class BaitAnalysis:
+    bait_score: int
+    bait_verdict: str  # "clean" | "suspect" | "rejected"
+    bait_reasons: List[str] = field(default_factory=list)
+    has_calls: bool = False
+    has_sales: bool = False
+    is_courier_or_field: bool = False
+    llm_checked: bool = False
+
+
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;:\n]+")
+_WORD_RE = re.compile(r"[a-zа-я0-9-]+")
+_NEGATION_RE = re.compile(
+    r"\b("
+    r"без|не|нет|отсутств\w*|никаких|исключен\w*|"
+    r"исключительно\s+в\s+чат\w*|"
+    r"не\s+нужно|не\s+требуется|не\s+предусмотрен\w*|не\s+входит"
+    r")\b"
+)
+
+_EXPLICIT_NO_CALLS_OR_SALES_RE = re.compile(
+    r"\b("
+    r"без\s+(?:исходящих\s+|входящих\s+|холодных\s+)?звонков|"
+    r"без\s+(?:активных\s+|холодных\s+)?продаж|"
+    r"только\s+(?:в\s+)?чат\w*|"
+    r"только\s+(?:в\s+)?переписк\w*|"
+    r"строго\s+в\s+(?:чат\w*|переписк\w*)|"
+    r"исключительно\s+в\s+(?:чат\w*|переписк\w*)"
+    r")\b"
+)
+
+_COURIER_PATTERNS: Sequence[str] = (
+    r"\bкурьер\w*",
+    r"\bпеш\w+\s+доставк\w*",
+    r"\bтермокороб\w*",
+    r"\bтермосумк\w*",
+    r"\bразъездн\w+",
+    r"\bдоставк\w+\s+заказ\w*",
+    r"\bна\s+личн\w+\s+авто",
+    r"\bразвоз\w*",
+    r"\bпункт\w*\s+выдач\w*",
+    r"\bпвз\b",
+    r"\bсклад\w*\s+(?:озон|ozon|вайлдберриз|wildberries)",
+)
+
+_SCAM_PATTERNS: Sequence[str] = (
+    r"\bonlyfans\b",
+    r"\bонлифанс\w*",
+    r"\bбрачн\w+\s+агентств\w*",
+    r"\bот\s+лица\s+модел\w*",
+    r"\bсекстинг\w*",
+    r"\bкрипто[-\s]?арбитраж\w*",
+    r"\bp2p[-\s]?арбитраж\w*",
+    r"\bвложени\w+\s+не\s+требу\w*",
+    r"\bоплата\s+за\s+отзыв\w*",
+    r"\bвыкуп\w*\s+товар\w*",
+    r"\bлайк\w*\s+на\s+маркетплейс\w*",
+    r"\bсетев\w+\s+маркетинг\w*",
+    r"\b(?:oriflame|faberlic|nl\s+international)\b",
+)
+
+_CALLS_PATTERNS: Sequence[str] = (
+    r"\bисходящ\w+\s+звонк\w*",
+    r"\bвходящ\w+\s+звонк\w*",
+    r"\bприем\w*\s+звонк\w*",
+    r"\bобзвон\w*",
+    r"\bколл[-\s]?центр\w*",
+    r"\bcall[-\s]?center\b",
+    r"\bip[-\s]?телефони\w*",
+    r"\bтелефони\w+",
+    r"\bгарнитур\w+\s+с\s+микрофон\w*",
+    r"\bтихое\s+(?:помещение|место)\s+для\s+(?:работы|звонков)",
+    r"\bконсультирование\s+по\s+телефону",
+    r"\bгоряч\w+\s+лини\w*",
+)
+
+_SALES_PATTERNS: Sequence[str] = (
+    r"\bдопродаж\w*",
+    r"\bкросс[-\s]?сейл\w*",
+    r"\bcross[-\s]?sell\b",
+    r"\bupsell\b",
+    r"\bхолодн\w+\s+(?:звонк\w*|баз\w*|продаж\w*)",
+    r"\bвыполнени\w+\s+план\w*\s+продаж",
+    r"\bтелемаркетинг\w*",
+    r"\bоформлени\w+\s+(?:кредитн\w+\s+)?карт",
+    r"\bпривлечени\w+\s+клиентов",
+    r"\bактивн\w+\s+продаж\w*",
+    r"\bтепл\w+\s+продаж\w*",
+)
+
+_TITLE_CHAT_RE = re.compile(r"(?:чат|переписк|текст|без\s+звонков|модератор)")
+_TITLE_VOICE_PATTERNS: Sequence[str] = (
+    r"звонк\w*",
+    r"телефон\w*",
+    r"колл[-\s]?центр\w*",
+    r"голос\w*",
+    r"call[-\s]?center",
+)
+
+_TITLE_SALES_RE = re.compile(
+    r"(?:продаж|сейлз|sales|телемаркет|аккаунт|коммерческ|менеджер\s+по\s+работе\s+с\s+клиент)"
+)
+_TITLE_NON_SALES_ROLE_RE = re.compile(
+    r"(?:поддержк|саппорт|support|чат|модератор|ассистент|оператор\s+пк|оператор\s+чат|оператор)"
+)
+
+_TITLE_ENTRY_ROLE_RE = re.compile(
+    r"(?:поддержк|чат|оператор|модератор|ассистент|без\s+опыта|начинающ)"
+)
+_TITLE_IT_ROLE_RE = re.compile(
+    r"(?:python|backend|frontend|devops|\bqa\b|разработчик|программист|архитектор|\blead\b|\bsenior\b)"
+)
+
+_VAGUE_MESSENGER_RE = re.compile(
+    r"(?:подробност\w+\s+в\s+(?:телеграм|тг|tg|ватсап|whatsapp)|"
+    r"писать\s+в\s+(?:ватсап|whatsapp|л\.?с\.?))"
+)
+
+_LLM_SYSTEM_PROMPT = (
+    "Ты эксперт по проверке русскоязычных удалённых вакансий на скрытый развод "
+    "(bait-and-switch: обещан чат/удалёнка, но по факту требуются звонки, активные продажи, "
+    "курьерская доставка, выезды, офис или скам). "
+    "Ответь СТРОГО валидным JSON без пояснений вне JSON со следующими полями:\n"
+    '{"is_real_remote": bool, "requires_voice_calls": bool, "requires_sales": bool, '
+    '"is_courier_or_field": bool, "is_bait_and_switch": bool, "short_reason": "кратко до 80 символов"}'
+)
+
+
+def _normalize_text(text: str) -> str:
+    return (text or "").lower().replace("ё", "е")
+
+
+def find_affirmative_matches(
+    text: str,
+    patterns: Sequence[str],
+    window_words: int = 5,
+) -> List[str]:
+    """Return regex matches that are NOT negated within the preceding clause window."""
+    norm = _normalize_text(text)
+    if not norm:
+        return []
+
+    matches: List[str] = []
+    for pattern in patterns:
+        for m in re.finditer(pattern, norm):
+            left_full = norm[: m.start()]
+            # Cut at the nearest clause boundary (., !, ?, ;, \n)
+            clause_parts = re.split(r"[.!?;:\n]+", left_full)
+            clause_left = clause_parts[-1] if clause_parts else ""
+            words = _WORD_RE.findall(clause_left)
+            window_text = " ".join(words[-window_words:]) if window_words > 0 else ""
+            if window_text and _NEGATION_RE.search(window_text):
+                continue
+            matches.append(m.group(0))
+    return matches
+
+
+def has_explicit_no_calls_or_sales(text: str) -> bool:
+    norm = _normalize_text(text)
+    if not norm:
+        return False
+    return bool(_EXPLICIT_NO_CALLS_OR_SALES_RE.search(norm))
+
+
+def _check_blocklist(
+    vacancy: NormalizedVacancy,
+    rules: Sequence[BlocklistRule],
+) -> Optional[str]:
+    if not rules:
+        return None
+
+    emp_id = str(vacancy.employer_id) if vacancy.employer_id is not None else ""
+    emp_name = vacancy.employer_name or ""
+    full_text = f"{vacancy.title or ''}\n{vacancy.description_clean or ''}"
+
+    for rule in rules:
+        if rule.rule_type == "employer_id" and emp_id and rule.pattern == emp_id:
+            return "blocklist_employer_id"
+        if rule.rule_type == "employer_regex" and emp_name and rule.pattern:
+            try:
+                if re.search(rule.pattern, emp_name, re.IGNORECASE):
+                    return "blocklist_employer_regex"
+            except re.error:
+                continue
+        if rule.rule_type == "text_regex" and rule.pattern:
+            try:
+                if re.search(rule.pattern, full_text, re.IGNORECASE):
+                    return "blocklist_text_regex"
+            except re.error:
+                continue
+    return None
+
+
+def analyze_vacancy_heuristics(
+    vacancy: NormalizedVacancy,
+    blocklist_rules: Sequence[BlocklistRule] = (),
+    recent_employer_count: int = 0,
+    is_duplicate_hash: bool = False,
+) -> BaitAnalysis:
+    """Synchronous Layer 1 + Layer 2 heuristic anti-bait analyzer."""
+    block_reason = _check_blocklist(vacancy, blocklist_rules)
+    if block_reason is not None:
+        return BaitAnalysis(
+            bait_score=100,
+            bait_verdict="rejected",
+            bait_reasons=[block_reason],
+            has_calls=False,
+            has_sales=False,
+            is_courier_or_field=False,
+            llm_checked=False,
+        )
+
+    score = 0
+    reasons: List[str] = []
+    has_calls = False
+    has_sales = False
+    is_courier_or_field = False
+
+    # Layer 1: work format
+    wf_set = {w.upper() for w in (vacancy.work_format_ids or []) if w}
+    if "FIELD_WORK" in wf_set:
+        is_courier_or_field = True
+        score += 70
+        reasons.append("work_format_field")
+    if wf_set and ("ON_SITE" in wf_set or "HYBRID" in wf_set) and "REMOTE" not in wf_set:
+        score += 60
+        reasons.append("not_remote_work_format")
+
+    # Layer 1: mass cloning & duplicate hash
+    if recent_employer_count >= 8:
+        score += 40
+        reasons.append("mass_hiring_clones")
+    if is_duplicate_hash:
+        score += 35
+        reasons.append("duplicate_content_hash")
+
+    # Layer 2: contextual heuristics
+    title_norm = _normalize_text(vacancy.title or "")
+    body_norm = _normalize_text(vacancy.description_clean or "")
+    combined_norm = f"{title_norm}\n{body_norm}"
+
+    # Courier / field work
+    if find_affirmative_matches(combined_norm, _COURIER_PATTERNS):
+        is_courier_or_field = True
+        score += 70
+        reasons.append("courier_or_field")
+
+    # Scam / MLM / webcam chatter
+    if find_affirmative_matches(combined_norm, _SCAM_PATTERNS):
+        score += 70
+        reasons.append("scam_or_mlm_or_webcam")
+
+    # Voice calls detection & title conflict
+    if find_affirmative_matches(combined_norm, _CALLS_PATTERNS):
+        has_calls = True
+        title_promises_chat = bool(_TITLE_CHAT_RE.search(title_norm))
+        title_mentions_voice = bool(find_affirmative_matches(title_norm, _TITLE_VOICE_PATTERNS))
+        if title_promises_chat and not title_mentions_voice:
+            score += 60
+            reasons.append("title_chat_body_calls")
+
+    # Sales detection & title conflict
+    if find_affirmative_matches(combined_norm, _SALES_PATTERNS):
+        has_sales = True
+        title_mentions_sales = bool(_TITLE_SALES_RE.search(title_norm))
+        title_is_non_sales = bool(_TITLE_NON_SALES_ROLE_RE.search(title_norm))
+        if not title_mentions_sales and title_is_non_sales:
+            score += 45
+            reasons.append("hidden_sales_in_non_sales_role")
+
+    # Salary anomaly bait (non-IT entry role with abnormally high RUB salary)
+    is_rub = (vacancy.currency or "RUR").upper() in ("RUR", "RUB")
+    if (
+        is_rub
+        and _TITLE_ENTRY_ROLE_RE.search(title_norm)
+        and not _TITLE_IT_ROLE_RE.search(title_norm)
+        and (
+            (vacancy.salary_to is not None and vacancy.salary_to >= 150_000)
+            or (vacancy.salary_from is not None and vacancy.salary_from >= 120_000)
+        )
+    ):
+        score += 30
+        reasons.append("salary_anomaly_bait")
+
+    # Vague messenger recruitment
+    if len(vacancy.description_clean or "") < 220 and _VAGUE_MESSENGER_RE.search(combined_norm):
+        score += 25
+        reasons.append("vague_messenger_recruit")
+
+    # Positive bonus for explicit no-calls/no-sales without contradictions
+    if (
+        has_explicit_no_calls_or_sales(body_norm)
+        and not has_calls
+        and not has_sales
+        and not is_courier_or_field
+    ):
+        score -= 15
+
+    score = max(0, min(100, score))
+    if score >= 60:
+        verdict = "rejected"
+    elif score >= 25:
+        verdict = "suspect"
+    else:
+        verdict = "clean"
+
+    return BaitAnalysis(
+        bait_score=score,
+        bait_verdict=verdict,
+        bait_reasons=reasons,
+        has_calls=has_calls,
+        has_sales=has_sales,
+        is_courier_or_field=is_courier_or_field,
+        llm_checked=False,
+    )
+
+
+def _strip_markdown_json_fence(raw: str) -> str:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+async def evaluate_gray_zone_with_llm(
+    vacancy: NormalizedVacancy,
+    client: httpx.AsyncClient,
+    api_key: str,
+    base_url: str,
+    model: str,
+    timeout: float = 12.0,
+) -> Optional[Dict[str, Any]]:
+    """Call OpenAI-compatible chat/completions endpoint for gray-zone arbitration."""
+    if not (api_key and base_url and model):
+        return None
+
+    endpoint = f"{base_url.rstrip('/')}/chat/completions"
+    salary_parts = []
+    if vacancy.salary_from is not None:
+        salary_parts.append(f"от {vacancy.salary_from}")
+    if vacancy.salary_to is not None:
+        salary_parts.append(f"до {vacancy.salary_to}")
+    salary_str = " ".join(salary_parts) + (f" {vacancy.currency}" if salary_parts else "не указана")
+
+    user_content = (
+        f"Заголовок: {vacancy.title or ''}\n"
+        f"Работодатель: {vacancy.employer_name or 'не указан'}\n"
+        f"Зарплата: {salary_str}\n"
+        f"Описание:\n{(vacancy.description_clean or '')[:1500]}"
+    )
+
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "messages": [
+            {"role": "system", "content": _LLM_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+    }
+
+    try:
+        resp = await client.post(
+            endpoint,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            logger.warning(f"[antifraud] LLM HTTP {resp.status_code} for {vacancy.external_id}")
+            return None
+        data = resp.json()
+        content = data["choices"][0]["message"]["content"]
+        cleaned = _strip_markdown_json_fence(str(content))
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict):
+            return None
+        return parsed
+    except Exception as e:
+        logger.warning(f"[antifraud] LLM arbitration failed for {vacancy.external_id}: {e}")
+        return None
+
+
+async def evaluate_vacancy_antifraud(
+    vacancy: NormalizedVacancy,
+    storage: Optional[VacancyStorage] = None,
+    client: Optional[httpx.AsyncClient] = None,
+    llm_api_key: str = "",
+    llm_base_url: str = "",
+    llm_model: str = "",
+    use_llm: bool = True,
+) -> BaitAnalysis:
+    """Full 3-layer anti-bait pipeline; mutates vacancy fields in place and returns BaitAnalysis."""
+    blocklist_rules: List[BlocklistRule] = []
+    recent_employer_count = 0
+    is_duplicate_hash = False
+
+    if storage is not None:
+        try:
+            blocklist_rules = await storage.list_blocklist_rules()
+        except Exception as e:
+            logger.warning(f"[antifraud] Failed to load blocklist rules: {e}")
+        if vacancy.employer_id:
+            try:
+                recent_employer_count = await storage.count_recent_by_employer(vacancy.employer_id)
+            except Exception as e:
+                logger.warning(f"[antifraud] Failed to count employer vacancies: {e}")
+        if vacancy.content_hash:
+            try:
+                is_duplicate_hash = await storage.exists_content_hash(vacancy.content_hash)
+            except Exception as e:
+                logger.warning(f"[antifraud] Failed to check content_hash: {e}")
+
+    analysis = analyze_vacancy_heuristics(
+        vacancy=vacancy,
+        blocklist_rules=blocklist_rules,
+        recent_employer_count=recent_employer_count,
+        is_duplicate_hash=is_duplicate_hash,
+    )
+
+    if (
+        analysis.bait_verdict == "suspect"
+        and use_llm
+        and client is not None
+        and llm_api_key
+        and llm_base_url
+        and llm_model
+    ):
+        llm_res = await evaluate_gray_zone_with_llm(
+            vacancy=vacancy,
+            client=client,
+            api_key=llm_api_key,
+            base_url=llm_base_url,
+            model=llm_model,
+        )
+        if llm_res is not None:
+            analysis.llm_checked = True
+            analysis.has_calls = analysis.has_calls or bool(llm_res.get("requires_voice_calls"))
+            analysis.has_sales = analysis.has_sales or bool(llm_res.get("requires_sales"))
+            analysis.is_courier_or_field = analysis.is_courier_or_field or bool(
+                llm_res.get("is_courier_or_field")
+            )
+            short_reason = str(llm_res.get("short_reason") or "").strip()
+            is_bait = bool(llm_res.get("is_bait_and_switch"))
+            is_real_remote = bool(llm_res.get("is_real_remote", True))
+
+            if is_bait or not is_real_remote or analysis.is_courier_or_field:
+                analysis.bait_verdict = "rejected"
+                analysis.bait_score = max(analysis.bait_score, 75)
+                analysis.bait_reasons.append(
+                    f"llm:{short_reason}" if short_reason else "llm:rejected"
+                )
+            else:
+                analysis.bait_verdict = "clean"
+                analysis.bait_reasons.append(
+                    f"llm_ok:{short_reason}" if short_reason else "llm_ok"
+                )
+
+    vacancy.bait_score = analysis.bait_score
+    vacancy.bait_verdict = analysis.bait_verdict
+    vacancy.bait_reasons = list(analysis.bait_reasons)
+    vacancy.has_calls = analysis.has_calls
+    vacancy.has_sales = analysis.has_sales
+    vacancy.is_courier_or_field = analysis.is_courier_or_field
+    vacancy.llm_checked = analysis.llm_checked
+
+    return analysis

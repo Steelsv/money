@@ -21,6 +21,15 @@ class Settings(BaseSettings):
     REDDIT_CLIENT_ID: str = ""
     REDDIT_CLIENT_SECRET: str = ""
     REDDIT_USER_AGENT: str = "python:it-lead-radar:v1.2 (by /u/Steelsv)"
+    VACANCY_MODULE_ENABLED: bool = False
+    DATABASE_URL: Optional[str] = None
+    VACANCY_POLL_INTERVAL_SECONDS: int = 900
+    HH_USER_AGENT: str = "LeadRadarBot/1.0 (contact@example.com)"
+    HH_ACCESS_TOKEN: str = ""
+    VACANCY_TG_CHANNELS: str = ""
+    LLM_API_KEY: str = ""
+    LLM_BASE_URL: str = ""
+    LLM_MODEL: str = ""
 
     @field_validator("ADMIN_USER_ID", mode="before")
     @classmethod
@@ -35,6 +44,14 @@ class Settings(BaseSettings):
         if not v:
             return None
         return str(v)
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def parse_database_url(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned if cleaned else None
 
     model_config = SettingsConfigDict(
         env_file=".env",

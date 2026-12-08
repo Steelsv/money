@@ -3,7 +3,7 @@ import hmac
 import html
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Set
 
@@ -57,6 +57,15 @@ from src.scraper import (
     get_or_build_leads_csv,
     save_leads_to_db,
 )
+from src.vacancies import (
+    PostgresVacancyStorage,
+    VACANCY_STATS,
+    get_vacancy_storage,
+    set_vacancy_storage,
+    vacancies_router,
+    vacancy_dispatch_loop,
+    vacancy_ingest_loop,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -84,6 +93,7 @@ _RADAR_STATS: Dict[str, Any] = {
 # Aiogram setup
 bot = Bot(token=settings.BOT_TOKEN)
 dp = Dispatcher()
+dp.include_router(vacancies_router)
 
 
 def get_user_lang(from_user) -> str:
@@ -446,6 +456,14 @@ async def handle_status(message: Message):
         f"{_fmt_source('tg', 'TG')}\n"
         f"{_fmt_source('reddit', 'Reddit')}"
     )
+    if settings.VACANCY_MODULE_ENABLED and get_vacancy_storage() is not None:
+        text += (
+            f"\n\n💼 <b>Vacancies:</b> clean {VACANCY_STATS.get('clean', 0)}, "
+            f"enqueued {VACANCY_STATS.get('enqueued', 0)}, "
+            f"sent {VACANCY_STATS.get('dm_sent_total', 0)}\n"
+            f"• циклов: {VACANCY_STATS.get('cycles_total', 0)}, "
+            f"тишина: {VACANCY_STATS.get('dm_quiet_deferred', 0)}"
+        )
     await message.answer(text, parse_mode=ParseMode.HTML)
 
 
@@ -1018,9 +1036,43 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("[fl_radar] Background radar loop disabled (test mode or ENABLE_BACKGROUND_RADAR=False).")
 
+    vacancy_storage: Optional[PostgresVacancyStorage] = None
+    vacancy_ingest_task: Optional[asyncio.Task] = None
+    vacancy_dispatch_task: Optional[asyncio.Task] = None
+    if (
+        settings.VACANCY_MODULE_ENABLED
+        and settings.DATABASE_URL
+        and settings.BOT_TOKEN != "dummy_token_for_tests"
+    ):
+        try:
+            vacancy_storage = PostgresVacancyStorage(settings.DATABASE_URL)
+            await vacancy_storage.init()
+            set_vacancy_storage(vacancy_storage)
+            vacancy_ingest_task = asyncio.create_task(vacancy_ingest_loop(bot))
+            vacancy_dispatch_task = asyncio.create_task(vacancy_dispatch_loop(bot))
+            logger.info("[vacancies] PostgreSQL storage initialized and background tasks started.")
+        except Exception:
+            logger.exception("[vacancies] Failed to initialize PostgreSQL storage; module degraded.")
+            vacancy_storage = None
+            set_vacancy_storage(None)
+
     yield
 
     # Shutdown
+    for v_task in (vacancy_ingest_task, vacancy_dispatch_task):
+        if v_task is not None:
+            v_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await v_task
+
+    if vacancy_storage is not None:
+        try:
+            await vacancy_storage.close()
+        except Exception:
+            logger.exception("[vacancies] Error closing PostgreSQL storage.")
+        finally:
+            set_vacancy_storage(None)
+
     if radar_task is not None:
         radar_task.cancel()
         try:

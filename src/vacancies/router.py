@@ -1,0 +1,1447 @@
+from __future__ import annotations
+
+import html
+import logging
+import re
+from typing import Any, Dict, List, Optional
+
+import httpx
+from aiogram import Router
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandObject
+from aiogram.filters.callback_data import CallbackData
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+from src.config import settings
+from src.vacancies.access import evaluate_user_access
+from src.vacancies.antifraud import BaitAnalysis, evaluate_vacancy_antifraud
+from src.vacancies.dispatcher import (
+    CATEGORY_LABELS_RU,
+    VacReportCB,
+    dispatch_pending_deliveries,
+)
+from src.vacancies.models import NormalizedVacancy, compute_vacancy_content_hash
+from src.vacancies.sources import fetch_hh_remote_vacancies, fetch_tg_job_channels
+from src.vacancies.storage import VacUser, VacUserFilter, get_vacancy_storage, normalize_username
+from src.vacancies.worker import (
+    VACANCY_STATS,
+    parse_tg_channels_csv,
+    run_vacancy_ingest_cycle,
+)
+
+logger = logging.getLogger(__name__)
+
+vacancies_router = Router(name="vacancies")
+
+
+class VacAccessCB(CallbackData, prefix="vac_acc"):
+    action: str  # "approve" | "reject"
+    user_id: int
+
+
+class VacSettingsCB(CallbackData, prefix="vac_cfg"):
+    action: str
+    value: str = ""
+
+
+class VacAdminModCB(CallbackData, prefix="vac_mod"):
+    action: str  # "ban_emp" | "false_pos"
+    vacancy_id: int
+
+
+_CATEGORY_ORDER: List[str] = [
+    "support_chat",
+    "moderator",
+    "assistant",
+    "it",
+    "design_marketing",
+    "sales",
+    "other",
+]
+
+_SALARY_PRESETS: List[tuple[str, int]] = [
+    ("Любая", 0),
+    ("30к", 30_000),
+    ("45к", 45_000),
+    ("60к", 60_000),
+    ("80к", 80_000),
+    ("100к", 100_000),
+    ("150к", 150_000),
+]
+
+_TZ_PRESETS: List[tuple[str, int]] = [
+    ("МСК-1 (UTC+2)", 2),
+    ("МСК (UTC+3)", 3),
+    ("МСК+1 (UTC+4)", 4),
+    ("МСК+2 Челябинск (UTC+5)", 5),
+    ("МСК+4 Новосибирск (UTC+7)", 7),
+    ("МСК+7 Владивосток (UTC+10)", 10),
+]
+
+_ANTI_TOGGLES: List[tuple[str, str]] = [
+    ("no_calls", "Без звонков (только чат)"),
+    ("no_sales", "Без продаж"),
+    ("strict_remote_only", "Строго удалёнка"),
+    ("include_no_salary", "Показывать без ЗП"),
+]
+
+_MAX_KEYWORDS = 20
+
+
+def _is_admin(from_user) -> bool:
+    return bool(from_user and settings.ADMIN_USER_ID and from_user.id == settings.ADMIN_USER_ID)
+
+
+def _format_tz_msk(tz_offset_hours: int) -> str:
+    diff = tz_offset_hours - 3
+    if diff == 0:
+        return "МСК+0"
+    return f"МСК{diff:+d}"
+
+
+def _build_admin_access_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(
+            text="✅ Одобрить",
+            callback_data=VacAccessCB(action="approve", user_id=user_id).pack(),
+        ),
+        InlineKeyboardButton(
+            text="❌ Отклонить",
+            callback_data=VacAccessCB(action="reject", user_id=user_id).pack(),
+        ),
+    )
+    return builder.as_markup()
+
+
+def _format_quiet_hours(start_hour: Optional[int], end_hour: Optional[int]) -> str:
+    if start_hour is None or end_hour is None:
+        return "выкл"
+    return f"{start_hour:02d}:00–{end_hour:02d}:00"
+
+
+def _format_approved_summary(user: VacUser, user_filter: Optional[VacUserFilter]) -> str:
+    status_line = (
+        "✅ <b>Доступ к радару удалённых вакансий РФ активен</b>"
+        if user.is_active
+        else "⏸ <b>Радар удалённых вакансий РФ на паузе</b>"
+    )
+    cats = (user_filter.categories if user_filter else []) or []
+    cats_label = (
+        ", ".join(html.escape(CATEGORY_LABELS_RU.get(c, c)) for c in cats)
+        if cats
+        else "Любые"
+    )
+    strict_remote = "строго удалёнка" if (not user_filter or user_filter.strict_remote_only) else "удалёнка/гибрид"
+    no_calls = "без звонков" if (not user_filter or user_filter.no_calls) else "со звонками"
+    no_sales = "без продаж" if (not user_filter or user_filter.no_sales) else "с продажами"
+    no_sal = "да" if (not user_filter or user_filter.include_no_salary) else "нет"
+    min_sal = user_filter.min_salary_rub if user_filter else 0
+    sal_label = f"от {min_sal:,} ₽".replace(",", " ") if min_sal > 0 else "Любая"
+    tz_label = f"{_format_tz_msk(user.tz_offset_hours)} (UTC{user.tz_offset_hours:+d})"
+    quiet_label = _format_quiet_hours(user.quiet_start_hour, user.quiet_end_hour)
+    inc_cnt = len(user_filter.include_keywords) if user_filter else 0
+    exc_cnt = len(user_filter.exclude_keywords) if user_filter else 0
+    return (
+        f"{status_line}\n\n"
+        f"<b>Персональные фильтры:</b>\n"
+        f"• Направления: {cats_label}\n"
+        f"• Анти-фильтр: {strict_remote}, {no_calls}, {no_sales}\n"
+        f"• Мин. зарплата: {sal_label} (без ЗП: {no_sal})\n"
+        f"• Часовой пояс: {tz_label} · Тихие часы: {quiet_label}\n"
+        f"• Ключевые / стоп-слова: {inc_cnt} / {exc_cnt}"
+    )
+
+
+def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    pause_text = "⏸ Поставить на паузу" if user.is_active else "▶️ Возобновить рассылку"
+    builder.row(
+        InlineKeyboardButton(
+            text=pause_text,
+            callback_data=VacSettingsCB(action="toggle_active").pack(),
+        )
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text="📂 Направления",
+            callback_data=VacSettingsCB(action="menu", value="cats").pack(),
+        ),
+        InlineKeyboardButton(
+            text="🛡 Анти-фильтр",
+            callback_data=VacSettingsCB(action="menu", value="anti").pack(),
+        ),
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text="💰 Мин. зарплата",
+            callback_data=VacSettingsCB(action="menu", value="salary").pack(),
+        ),
+        InlineKeyboardButton(
+            text="🕒 Часовой пояс и тишина",
+            callback_data=VacSettingsCB(action="menu", value="tz").pack(),
+        ),
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text="🔑 Ключевые и стоп-слова",
+            callback_data=VacSettingsCB(action="menu", value="kw").pack(),
+        )
+    )
+    return builder.as_markup()
+
+
+def _build_categories_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardMarkup]:
+    selected = set(user_filter.categories or [])
+    text = (
+        "📂 <b>Выбор направлений</b>\n\n"
+        "Отметьте интересующие категории. Если ничего не выбрано — приходят все чистые удалённые вакансии."
+    )
+    builder = InlineKeyboardBuilder()
+    for key in _CATEGORY_ORDER:
+        mark = "✅" if key in selected else "⬜"
+        label = CATEGORY_LABELS_RU.get(key, key)
+        builder.row(
+            InlineKeyboardButton(
+                text=f"{mark} {label}",
+                callback_data=VacSettingsCB(action="toggle_cat", value=key).pack(),
+            )
+        )
+    builder.row(
+        InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data=VacSettingsCB(action="menu", value="main").pack(),
+        )
+    )
+    return text, builder.as_markup()
+
+
+def _build_anti_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "🛡 <b>Анти-фильтр вакансий</b>\n\n"
+        "Настройте жёсткие ограничения для фильтрации звонков, продаж и офисных ролей."
+    )
+    builder = InlineKeyboardBuilder()
+    for field_name, label in _ANTI_TOGGLES:
+        enabled = bool(getattr(user_filter, field_name, False))
+        mark = "✅" if enabled else "⬜"
+        builder.row(
+            InlineKeyboardButton(
+                text=f"{mark} {label}",
+                callback_data=VacSettingsCB(action="toggle_anti", value=field_name).pack(),
+            )
+        )
+    builder.row(
+        InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data=VacSettingsCB(action="menu", value="main").pack(),
+        )
+    )
+    return text, builder.as_markup()
+
+
+def _build_salary_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardMarkup]:
+    cur = user_filter.min_salary_rub
+    cur_label = f"от {cur:,} ₽".replace(",", " ") if cur > 0 else "Любая"
+    text = (
+        "💰 <b>Минимальная зарплата</b>\n\n"
+        f"Текущий порог: <b>{cur_label}</b>"
+    )
+    builder = InlineKeyboardBuilder()
+    row_btns: List[InlineKeyboardButton] = []
+    for label, amount in _SALARY_PRESETS:
+        prefix = "✅ " if cur == amount else ""
+        row_btns.append(
+            InlineKeyboardButton(
+                text=f"{prefix}{label}",
+                callback_data=VacSettingsCB(action="set_salary", value=str(amount)).pack(),
+            )
+        )
+        if len(row_btns) == 3:
+            builder.row(*row_btns)
+            row_btns = []
+    if row_btns:
+        builder.row(*row_btns)
+    builder.row(
+        InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data=VacSettingsCB(action="menu", value="main").pack(),
+        )
+    )
+    return text, builder.as_markup()
+
+
+def _build_tz_menu(user: VacUser) -> tuple[str, InlineKeyboardMarkup]:
+    quiet_label = _format_quiet_hours(user.quiet_start_hour, user.quiet_end_hour)
+    text = (
+        "🕒 <b>Часовой пояс и тихие часы</b>\n\n"
+        f"• Текущий пояс: <b>{_format_tz_msk(user.tz_offset_hours)} (UTC{user.tz_offset_hours:+d})</b>\n"
+        f"• Тихие часы: <b>{quiet_label}</b>\n\n"
+        "В тихие часы уведомления откладываются и приходят утром."
+    )
+    builder = InlineKeyboardBuilder()
+    for label, offset in _TZ_PRESETS:
+        prefix = "✅ " if user.tz_offset_hours == offset else ""
+        builder.row(
+            InlineKeyboardButton(
+                text=f"{prefix}{label}",
+                callback_data=VacSettingsCB(action="set_tz", value=str(offset)).pack(),
+            )
+        )
+    builder.row(
+        InlineKeyboardButton(
+            text=f"🌙 Тихие часы: {quiet_label} (переключить)",
+            callback_data=VacSettingsCB(action="cycle_quiet").pack(),
+        )
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data=VacSettingsCB(action="menu", value="main").pack(),
+        )
+    )
+    return text, builder.as_markup()
+
+
+def _build_keywords_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardMarkup]:
+    inc = (
+        ", ".join(f"<code>{html.escape(w)}</code>" for w in user_filter.include_keywords)
+        if user_filter.include_keywords
+        else "<i>не заданы</i>"
+    )
+    exc = (
+        ", ".join(f"<code>{html.escape(w)}</code>" for w in user_filter.exclude_keywords)
+        if user_filter.exclude_keywords
+        else "<i>не заданы</i>"
+    )
+    text = (
+        "🔑 <b>Ключевые и стоп-слова</b>\n\n"
+        f"• <b>Включать (include):</b> {inc}\n"
+        f"• <b>Исключать (exclude):</b> {exc}\n\n"
+        "Для изменения отправьте команду:\n"
+        "• <code>/vac_include python, чат, поддержка</code> (или <code>/vac_include clear</code>)\n"
+        "• <code>/vac_exclude банк, обзвон, колл-центр</code> (или <code>/vac_exclude clear</code>)"
+    )
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data=VacSettingsCB(action="menu", value="main").pack(),
+        )
+    )
+    return text, builder.as_markup()
+
+
+def _parse_keyword_list(raw: str) -> Optional[List[str]]:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.lower() in ("clear", "очистить", "сброс", "-"):
+        return []
+    result: List[str] = []
+    seen = set()
+    for part in cleaned.split(","):
+        word = part.strip().lower().replace("ё", "е")
+        if word and word not in seen:
+            seen.add(word)
+            result.append(word[:64])
+            if len(result) >= _MAX_KEYWORDS:
+                break
+    return result
+
+
+def _build_full_name(from_user) -> str:
+    if not from_user:
+        return ""
+    full_name = getattr(from_user, "full_name", None)
+    if full_name:
+        return str(full_name)
+    parts = [getattr(from_user, "first_name", None), getattr(from_user, "last_name", None)]
+    return " ".join(p for p in parts if p).strip()
+
+
+@vacancies_router.message(Command("jobs", "vacancies", "vac_settings"))
+async def handle_jobs(message: Message) -> None:
+    storage = get_vacancy_storage()
+    if not settings.VACANCY_MODULE_ENABLED or storage is None:
+        await message.answer("⛔ Модуль удалённых вакансий временно выключен.")
+        return
+
+    if not message.from_user:
+        return
+
+    telegram_id = message.from_user.id
+    username = message.from_user.username
+    full_name = _build_full_name(message.from_user)
+
+    decision = await evaluate_user_access(
+        storage=storage,
+        telegram_id=telegram_id,
+        username=username,
+        full_name=full_name,
+        admin_user_id=settings.ADMIN_USER_ID,
+    )
+
+    if decision.access_status == "approved":
+        await message.answer(
+            _format_approved_summary(decision.user, decision.user_filter),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_build_settings_main_keyboard(decision.user),
+        )
+        return
+
+    if decision.access_status == "banned":
+        await message.answer("⛔ Доступ к модулю вакансий ограничен.")
+        return
+
+    # Pending
+    await message.answer(
+        "🔒 Доступ к модулю вакансий сейчас по приглашению. Заявка отправлена администратору."
+    )
+
+    if decision.should_notify_admin and settings.ADMIN_USER_ID and message.bot:
+        safe_name = html.escape(full_name or "Без имени")
+        safe_username = (
+            f"@{html.escape(decision.user.username)}"
+            if decision.user.username
+            else "нет"
+        )
+        admin_text = (
+            "🆕 <b>Заявка на доступ к модулю вакансий</b>\n\n"
+            f"• ID: <code>{telegram_id}</code>\n"
+            f"• Username: {safe_username}\n"
+            f"• Имя: {safe_name}"
+        )
+        try:
+            await message.bot.send_message(
+                chat_id=settings.ADMIN_USER_ID,
+                text=admin_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_admin_access_keyboard(telegram_id),
+            )
+            await storage.mark_admin_notified(telegram_id)
+        except Exception as e:
+            logger.warning(f"[vacancies] Failed to notify admin about user {telegram_id}: {e}")
+
+
+@vacancies_router.message(Command("grant"))
+async def handle_grant(message: Message, command: CommandObject) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    arg = (command.args or "").strip()
+    if not arg:
+        await message.answer("Использование: <code>/grant &lt;user_id | @username&gt;</code>", parse_mode=ParseMode.HTML)
+        return
+
+    token = arg.split()[0]
+    if token.isdigit():
+        target_id = int(token)
+        existing = await storage.get_user(target_id)
+        if existing is None:
+            await storage.upsert_user(
+                telegram_id=target_id,
+                role="user",
+                access_status="approved",
+            )
+        else:
+            await storage.set_user_access(target_id, "approved")
+        await storage.ensure_default_filter(target_id)
+
+        dm_note = ""
+        if message.bot:
+            try:
+                await message.bot.send_message(
+                    chat_id=target_id,
+                    text="✅ Вам открыт доступ к подбору удалённых вакансий! Нажмите /jobs",
+                )
+            except Exception as e:
+                logger.warning(f"[vacancies] Could not send grant DM to {target_id}: {e}")
+                dm_note = " (DM не доставлен — пользователь ещё не писал боту)"
+
+        await message.answer(
+            f"✅ Пользователю <code>{target_id}</code> выдан доступ к модулю вакансий.{dm_note}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    norm = normalize_username(token)
+    if not norm:
+        await message.answer("Некорректный аргумент. Укажите числовой ID или @username.")
+        return
+
+    existing = await storage.get_user_by_username(norm)
+    if existing is not None:
+        await storage.set_user_access(existing.telegram_id, "approved")
+        await storage.ensure_default_filter(existing.telegram_id)
+        await storage.delete_invite(norm)
+        if message.bot:
+            try:
+                await message.bot.send_message(
+                    chat_id=existing.telegram_id,
+                    text="✅ Вам открыт доступ к подбору удалённых вакансий! Нажмите /jobs",
+                )
+            except Exception as e:
+                logger.warning(f"[vacancies] Could not send grant DM to {existing.telegram_id}: {e}")
+        await message.answer(
+            f"✅ Пользователь @{html.escape(norm)} (<code>{existing.telegram_id}</code>) одобрен.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await storage.add_invite(norm, granted_by=message.from_user.id)
+    await message.answer(
+        f"✅ Инвайт для @{html.escape(norm)} добавлен. Доступ активируется автоматически при нажатии /jobs.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@vacancies_router.message(Command("revoke"))
+async def handle_revoke(message: Message, command: CommandObject) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    arg = (command.args or "").strip()
+    if not arg:
+        await message.answer("Использование: <code>/revoke &lt;user_id | @username&gt;</code>", parse_mode=ParseMode.HTML)
+        return
+
+    token = arg.split()[0]
+    if token.isdigit():
+        target_id = int(token)
+        existing = await storage.get_user(target_id)
+        if existing is not None:
+            await storage.set_user_access(target_id, "banned")
+            if existing.username:
+                await storage.delete_invite(existing.username)
+        else:
+            await storage.upsert_user(
+                telegram_id=target_id,
+                role="user",
+                access_status="banned",
+            )
+        await message.answer(
+            f"🚫 Доступ пользователя <code>{target_id}</code> отозван (banned).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    norm = normalize_username(token)
+    if not norm:
+        await message.answer("Некорректный аргумент. Укажите числовой ID или @username.")
+        return
+
+    invite_deleted = await storage.delete_invite(norm)
+    existing = await storage.get_user_by_username(norm)
+    if existing is not None:
+        await storage.set_user_access(existing.telegram_id, "banned")
+        await message.answer(
+            f"🚫 Доступ @{html.escape(norm)} (<code>{existing.telegram_id}</code>) отозван (banned).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if invite_deleted:
+        await message.answer(
+            f"🚫 Инвайт для @{html.escape(norm)} удалён.",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await message.answer(
+            f"ℹ️ Пользователь или инвайт @{html.escape(norm)} не найден.",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+@vacancies_router.message(Command("reg_mode"))
+async def handle_reg_mode(message: Message, command: CommandObject) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    arg = (command.args or "").strip().lower()
+    if not arg:
+        current = await storage.get_setting("registration_mode", "invite_only")
+        await message.answer(
+            f"⚙️ Текущий режим регистрации: <b>{html.escape(current)}</b>\n"
+            "Изменить: <code>/reg_mode invite</code> или <code>/reg_mode open</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if arg in ("invite", "invite_only"):
+        await storage.set_setting("registration_mode", "invite_only")
+        await message.answer("✅ Режим регистрации установлен: <b>invite_only</b>.", parse_mode=ParseMode.HTML)
+        return
+
+    if arg == "open":
+        await storage.set_setting("registration_mode", "open")
+        await message.answer("✅ Режим регистрации установлен: <b>open</b>.", parse_mode=ParseMode.HTML)
+        return
+
+    await message.answer(
+        "Неверный режим. Используйте <code>/reg_mode invite</code> или <code>/reg_mode open</code>.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@vacancies_router.message(Command("vac_users"))
+async def handle_vac_users(message: Message) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    counts = await storage.count_users_by_status()
+    invites = await storage.list_invites()
+    users = await storage.list_users(limit=20)
+    reg_mode = await storage.get_setting("registration_mode", "invite_only")
+
+    lines = [
+        "👥 <b>Пользователи модуля вакансий</b>",
+        f"• Режим: <b>{html.escape(reg_mode)}</b>",
+        f"• Approved: <b>{counts.get('approved', 0)}</b> | Pending: <b>{counts.get('pending', 0)}</b> | Banned: <b>{counts.get('banned', 0)}</b>",
+        f"• Активных инвайтов: <b>{len(invites)}</b>",
+    ]
+
+    if users:
+        lines.append("\n<b>Последние пользователи:</b>")
+        for u in users:
+            uname = f"@{html.escape(u.username)}" if u.username else "без username"
+            fname = html.escape(u.full_name or "")
+            name_part = f" ({fname})" if fname else ""
+            lines.append(
+                f"• <code>{u.telegram_id}</code> {uname}{name_part} — <b>{html.escape(u.access_status)}</b>"
+            )
+
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@vacancies_router.callback_query(VacAccessCB.filter())
+async def handle_vac_access_callback(callback: CallbackQuery, callback_data: VacAccessCB) -> None:
+    if not _is_admin(callback.from_user):
+        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await callback.answer("⛔ Модуль вакансий выключен", show_alert=True)
+        return
+
+    target_id = callback_data.user_id
+    existing = await storage.get_user(target_id)
+
+    if callback_data.action == "approve":
+        if existing is None:
+            await storage.upsert_user(telegram_id=target_id, role="user", access_status="approved")
+        else:
+            await storage.set_user_access(target_id, "approved")
+        await storage.ensure_default_filter(target_id)
+
+        if callback.message:
+            base_text = callback.message.html_text if hasattr(callback.message, "html_text") else (callback.message.text or "")
+            await callback.message.edit_text(
+                f"{base_text}\n\n✅ Одобрен",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+
+        if callback.bot:
+            try:
+                await callback.bot.send_message(
+                    chat_id=target_id,
+                    text="✅ Вам открыт доступ к подбору удалённых вакансий! Нажмите /jobs",
+                )
+            except Exception as e:
+                logger.warning(f"[vacancies] Could not send approve DM to {target_id}: {e}")
+
+        await callback.answer("Одобрен")
+        return
+
+    if callback_data.action == "reject":
+        if existing is None:
+            await storage.upsert_user(telegram_id=target_id, role="user", access_status="banned")
+        else:
+            await storage.set_user_access(target_id, "banned")
+
+        if callback.message:
+            base_text = callback.message.html_text if hasattr(callback.message, "html_text") else (callback.message.text or "")
+            await callback.message.edit_text(
+                f"{base_text}\n\n❌ Отклонён",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+
+        await callback.answer("Отклонён")
+        return
+
+    await callback.answer("Неизвестное действие", show_alert=True)
+
+
+def _format_salary_label(v: NormalizedVacancy) -> str:
+    if v.salary_from is None and v.salary_to is None:
+        return ""
+    cur = "₽" if v.currency in ("RUR", "RUB") else html.escape(v.currency)
+    if v.salary_from is not None and v.salary_to is not None:
+        if v.salary_from == v.salary_to:
+            return f"{v.salary_from:,} {cur}".replace(",", " ")
+        return f"{v.salary_from:,}–{v.salary_to:,} {cur}".replace(",", " ")
+    if v.salary_from is not None:
+        return f"от {v.salary_from:,} {cur}".replace(",", " ")
+    return f"до {v.salary_to:,} {cur}".replace(",", " ")
+
+
+_VERDICT_BADGES: Dict[str, str] = {
+    "clean": "✅ clean",
+    "suspect": "⚠️ suspect",
+    "rejected": "🚫 rejected",
+}
+
+
+def _format_antifraud_badge_line(v: NormalizedVacancy) -> str:
+    badge = _VERDICT_BADGES.get(v.bait_verdict, html.escape(v.bait_verdict or "raw"))
+    reasons_part = ""
+    if v.bait_reasons:
+        safe_reasons = ", ".join(html.escape(r) for r in v.bait_reasons[:3])
+        reasons_part = f": <code>{safe_reasons}</code>"
+    flags = []
+    if v.has_calls:
+        flags.append("📞")
+    if v.has_sales:
+        flags.append("💼")
+    if v.is_courier_or_field:
+        flags.append("🚚")
+    flags_part = f" {''.join(flags)}" if flags else ""
+    return f"🛡 {badge} ({v.bait_score}){reasons_part}{flags_part}"
+
+
+def _format_peek_card(v: NormalizedVacancy, idx: int) -> str:
+    src_label = "HH" if v.source == "hh" else "TG"
+    safe_title = html.escape(v.title or "Без названия")
+    safe_emp = html.escape(v.employer_name or "Не указан")
+    safe_url = html.escape(v.url or "", quote=True)
+    salary_str = _format_salary_label(v)
+    wf_str = ", ".join(html.escape(w) for w in v.work_format_ids) if v.work_format_ids else ""
+    tags_str = " ".join(f"#{html.escape(c)}" for c in (v.categories or ["other"]))
+
+    lines = [f"<b>{idx}. [{src_label}] {safe_title}</b>", f"🏢 {safe_emp}"]
+    if salary_str:
+        lines.append(f"💰 {salary_str}")
+    if wf_str:
+        lines.append(f"🧭 Формат: <code>{wf_str}</code>")
+    lines.append(_format_antifraud_badge_line(v))
+    lines.append(f"🏷 {tags_str}")
+    if safe_url:
+        lines.append(f'🔗 <a href="{safe_url}">Открыть вакансию</a>')
+    return "\n".join(lines)
+
+
+@vacancies_router.message(Command("ban_employer"))
+async def handle_ban_employer(message: Message, command: Optional[CommandObject] = None) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    raw = ((command.args if command else None) or "").strip()
+    if not raw:
+        await message.answer(
+            "Использование: <code>/ban_employer &lt;employer_id&gt; [причина]</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    parts = raw.split(maxsplit=1)
+    employer_id = parts[0].strip()
+    reason = parts[1].strip() if len(parts) > 1 else ""
+    await storage.add_blocklist_rule(
+        rule_type="employer_id",
+        pattern=employer_id,
+        reason=reason,
+        added_by=message.from_user.id if message.from_user else None,
+    )
+    reason_note = f" ({html.escape(reason)})" if reason else ""
+    await message.answer(
+        f"🚫 Работодатель <code>{html.escape(employer_id)}</code> добавлен в блок-лист{reason_note}.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@vacancies_router.message(Command("ban_pattern"))
+async def handle_ban_pattern(message: Message, command: Optional[CommandObject] = None) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    raw = ((command.args if command else None) or "").strip()
+    parts = raw.split(maxsplit=1) if raw else []
+    if len(parts) < 2:
+        await message.answer(
+            "Использование: <code>/ban_pattern &lt;employer_regex|text_regex|tg_channel&gt; &lt;pattern&gt;</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    rule_type = parts[0].strip().lower()
+    pattern = parts[1].strip()
+    if rule_type not in ("employer_regex", "text_regex", "tg_channel"):
+        await message.answer(
+            "Неверный тип правила. Допустимы: <code>employer_regex</code>, <code>text_regex</code>, <code>tg_channel</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if rule_type in ("employer_regex", "text_regex"):
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            await message.answer(
+                f"❌ Ошибка синтаксиса regex: <code>{html.escape(str(e))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+    else:
+        pattern = pattern.lstrip("@").lower()
+        if not pattern:
+            await message.answer("❌ Укажите корректное имя Telegram-канала.")
+            return
+
+    await storage.add_blocklist_rule(
+        rule_type=rule_type,
+        pattern=pattern,
+        added_by=message.from_user.id if message.from_user else None,
+    )
+    await message.answer(
+        f"🚫 Правило <code>{html.escape(rule_type)}</code> добавлено: <code>{html.escape(pattern)}</code>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@vacancies_router.message(Command("unban_rule"))
+async def handle_unban_rule(message: Message, command: Optional[CommandObject] = None) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    raw = ((command.args if command else None) or "").strip()
+    parts = raw.split(maxsplit=1) if raw else []
+    if len(parts) < 2:
+        await message.answer(
+            "Использование: <code>/unban_rule &lt;rule_type&gt; &lt;pattern&gt;</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    rule_type = parts[0].strip().lower()
+    pattern = parts[1].strip()
+    if rule_type == "tg_channel":
+        pattern = pattern.lstrip("@").lower()
+
+    removed = await storage.remove_blocklist_rule(rule_type, pattern)
+    if removed:
+        await message.answer(
+            f"✅ Правило <code>{html.escape(rule_type)}</code>: <code>{html.escape(pattern)}</code> удалено.",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await message.answer(
+            f"ℹ️ Правило <code>{html.escape(rule_type)}</code>: <code>{html.escape(pattern)}</code> не найдено.",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+@vacancies_router.message(Command("blocklist"))
+async def handle_blocklist(message: Message) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    rules = await storage.list_blocklist_rules()
+    if not rules:
+        await message.answer("📋 Глобальный блок-лист пуст.")
+        return
+
+    shown = rules[:30]
+    lines = [f"🚫 <b>Глобальный блок-лист ({len(rules)})</b>"]
+    for idx, r in enumerate(shown, start=1):
+        reason_part = f" — {html.escape(r.reason)}" if r.reason else ""
+        lines.append(
+            f"{idx}. <b>{html.escape(r.rule_type)}</b>: <code>{html.escape(r.pattern)}</code>{reason_part}"
+        )
+    if len(rules) > 30:
+        lines.append(f"\n<i>… и ещё {len(rules) - 30} правил</i>")
+
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@vacancies_router.message(Command("test_antifraud"))
+async def handle_test_antifraud(message: Message, command: Optional[CommandObject] = None) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    raw = ((command.args if command else None) or "").strip()
+    if not raw:
+        await message.answer(
+            "Использование: <code>/test_antifraud &lt;заголовок&gt; | &lt;описание&gt;</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if "|" in raw:
+        title_part, desc_part = raw.split("|", 1)
+        title = title_part.strip()
+        desc = desc_part.strip()
+    else:
+        title = ""
+        desc = raw
+
+    vac = NormalizedVacancy(
+        source="manual",
+        external_id="test_antifraud",
+        content_hash=compute_vacancy_content_hash(None, title, desc),
+        title=title,
+        description_clean=desc,
+    )
+
+    storage = get_vacancy_storage()
+    llm_configured = bool(settings.LLM_API_KEY and settings.LLM_BASE_URL and settings.LLM_MODEL)
+    analysis: BaitAnalysis
+    if llm_configured:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            analysis = await evaluate_vacancy_antifraud(
+                vacancy=vac,
+                storage=storage,
+                client=client,
+                llm_api_key=settings.LLM_API_KEY,
+                llm_base_url=settings.LLM_BASE_URL,
+                llm_model=settings.LLM_MODEL,
+                use_llm=True,
+            )
+    else:
+        analysis = await evaluate_vacancy_antifraud(
+            vacancy=vac,
+            storage=storage,
+            use_llm=False,
+        )
+
+    badge = _VERDICT_BADGES.get(analysis.bait_verdict, html.escape(analysis.bait_verdict))
+    flags_line = (
+        f"📞 звонки: {'да' if analysis.has_calls else 'нет'} | "
+        f"💼 продажи: {'да' if analysis.has_sales else 'нет'} | "
+        f"🚚 разъезды/курьер: {'да' if analysis.is_courier_or_field else 'нет'}"
+    )
+    reasons_text = (
+        ", ".join(f"<code>{html.escape(r)}</code>" for r in analysis.bait_reasons)
+        if analysis.bait_reasons
+        else "<i>нет</i>"
+    )
+
+    lines = [
+        "🛡 <b>Разбор «Анти-развод»</b>",
+        f"• Вердикт: <b>{badge}</b>",
+        f"• Bait score: <b>{analysis.bait_score}</b> / 100",
+        f"• Флаги: {flags_line}",
+        f"• LLM проверен: <b>{'да' if analysis.llm_checked else 'нет'}</b>",
+        f"• Причины: {reasons_text}",
+    ]
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@vacancies_router.message(Command("peek_vacancies"))
+async def handle_peek_vacancies(message: Message, command: Optional[CommandObject] = None) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    mode = ((command.args if command else None) or "all").strip().lower()
+    if mode not in ("hh", "tg", "all"):
+        await message.answer(
+            "Использование: <code>/peek_vacancies [hh|tg|all]</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    hh_stats: Dict[str, Any] = {}
+    tg_stats: Dict[str, Any] = {}
+    summary_lines: List[str] = ["🔍 <b>Предпросмотр вакансий (live)</b>"]
+    collected: List[NormalizedVacancy] = []
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        if mode in ("hh", "all"):
+            hh_items = await fetch_hh_remote_vacancies(
+                client=client,
+                user_agent=settings.HH_USER_AGENT,
+                access_token=settings.HH_ACCESS_TOKEN,
+                per_page=15,
+                max_details=5,
+                detail_delay_sec=0.2,
+                stats_out=hh_stats,
+            )
+            collected.extend(hh_items)
+            hh_line = (
+                f"• HH: raw {hh_stats.get('raw_count', 0)} → "
+                f"fetched {hh_stats.get('fetched_count', 0)} "
+                f"(fallbacks {hh_stats.get('detail_fallbacks', 0)})"
+            )
+            if hh_stats.get("errors"):
+                hh_line += f" | err: {html.escape('; '.join(str(e) for e in hh_stats['errors'][:2]))}"
+            summary_lines.append(hh_line)
+
+        if mode in ("tg", "all"):
+            tg_channels = [
+                c.strip().lstrip("@")
+                for c in (settings.VACANCY_TG_CHANNELS or "").split(",")
+                if c.strip().lstrip("@")
+            ]
+            if not tg_channels:
+                summary_lines.append("• TG: каналы не заданы")
+            else:
+                tg_items = await fetch_tg_job_channels(
+                    client=client,
+                    channels=tg_channels,
+                    stats_out=tg_stats,
+                )
+                collected.extend(tg_items)
+                tg_line = (
+                    f"• TG: raw {tg_stats.get('raw_count', 0)} → "
+                    f"fetched {tg_stats.get('fetched_count', 0)}"
+                )
+                if tg_stats.get("errors"):
+                    tg_line += f" | err: {html.escape('; '.join(str(e) for e in tg_stats['errors'][:2]))}"
+                summary_lines.append(tg_line)
+
+    storage = get_vacancy_storage()
+    verdict_counts = {"clean": 0, "suspect": 0, "rejected": 0}
+    for v in collected:
+        analysis = await evaluate_vacancy_antifraud(v, storage=storage, use_llm=False)
+        verdict_counts[analysis.bait_verdict] = verdict_counts.get(analysis.bait_verdict, 0) + 1
+
+    if collected:
+        summary_lines.append(
+            f"• Анти-развод: ✅ clean {verdict_counts['clean']} | "
+            f"⚠️ suspect {verdict_counts['suspect']} | "
+            f"🚫 rejected {verdict_counts['rejected']}"
+        )
+
+    cards = [_format_peek_card(v, i) for i, v in enumerate(collected[:5], start=1)]
+    body = "\n".join(summary_lines)
+    if cards:
+        body += "\n\n" + "\n\n".join(cards)
+    else:
+        body += "\n\n<i>Свежих вакансий не найдено.</i>"
+
+    await message.answer(body, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+@vacancies_router.callback_query(VacSettingsCB.filter())
+async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: VacSettingsCB) -> None:
+    if callback_data.action == "noop":
+        await callback.answer("Жалоба уже отправлена")
+        return
+
+    storage = get_vacancy_storage()
+    if not settings.VACANCY_MODULE_ENABLED or storage is None:
+        await callback.answer("⛔ Модуль вакансий выключен", show_alert=True)
+        return
+
+    if not callback.from_user:
+        return
+
+    user_id = callback.from_user.id
+    user = await storage.get_user(user_id)
+    if user is None or user.access_status != "approved":
+        await callback.answer("🔒 Нет доступа к настройкам вакансий", show_alert=True)
+        return
+
+    user_filter = await storage.ensure_default_filter(user_id)
+    action = callback_data.action
+    val = callback_data.value
+
+    text: str
+    kb: InlineKeyboardMarkup
+
+    if action == "toggle_active":
+        updated = await storage.update_user_settings(user_id, is_active=not user.is_active)
+        user = updated or user
+        text = _format_approved_summary(user, user_filter)
+        kb = _build_settings_main_keyboard(user)
+    elif action == "menu":
+        if val == "cats":
+            text, kb = _build_categories_menu(user_filter)
+        elif val == "anti":
+            text, kb = _build_anti_menu(user_filter)
+        elif val == "salary":
+            text, kb = _build_salary_menu(user_filter)
+        elif val == "tz":
+            text, kb = _build_tz_menu(user)
+        elif val == "kw":
+            text, kb = _build_keywords_menu(user_filter)
+        else:
+            text = _format_approved_summary(user, user_filter)
+            kb = _build_settings_main_keyboard(user)
+    elif action == "toggle_cat" and val in CATEGORY_LABELS_RU:
+        cats = list(user_filter.categories or [])
+        if val in cats:
+            cats.remove(val)
+        else:
+            cats.append(val)
+        user_filter = await storage.update_user_filter(user_id, categories=cats)
+        text, kb = _build_categories_menu(user_filter)
+    elif action == "toggle_anti" and val in ("no_calls", "no_sales", "strict_remote_only", "include_no_salary"):
+        new_val = not bool(getattr(user_filter, val, False))
+        user_filter = await storage.update_user_filter(user_id, **{val: new_val})
+        text, kb = _build_anti_menu(user_filter)
+    elif action == "set_salary" and val.isdigit():
+        user_filter = await storage.update_user_filter(user_id, min_salary_rub=int(val))
+        text, kb = _build_salary_menu(user_filter)
+    elif action == "set_tz":
+        try:
+            offset = int(val)
+        except ValueError:
+            await callback.answer("Неверный часовой пояс", show_alert=True)
+            return
+        updated = await storage.update_user_settings(user_id, tz_offset_hours=offset)
+        user = updated or user
+        text, kb = _build_tz_menu(user)
+    elif action == "cycle_quiet":
+        cur_pair = (user.quiet_start_hour, user.quiet_end_hour)
+        if cur_pair == (23, 8):
+            next_start, next_end = 22, 7
+        elif cur_pair == (22, 7):
+            next_start, next_end = None, None
+        else:
+            next_start, next_end = 23, 8
+        updated = await storage.update_user_settings(
+            user_id,
+            quiet_start_hour=next_start,
+            quiet_end_hour=next_end,
+        )
+        user = updated or user
+        text, kb = _build_tz_menu(user)
+    else:
+        await callback.answer("Неизвестное действие", show_alert=True)
+        return
+
+    if callback.message:
+        await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await callback.answer()
+
+
+@vacancies_router.message(Command("vac_include"))
+async def handle_vac_include(message: Message, command: Optional[CommandObject] = None) -> None:
+    storage = get_vacancy_storage()
+    if not settings.VACANCY_MODULE_ENABLED or storage is None:
+        await message.answer("⛔ Модуль удалённых вакансий временно выключен.")
+        return
+    if not message.from_user:
+        return
+    user = await storage.get_user(message.from_user.id)
+    if user is None or user.access_status != "approved":
+        await message.answer("🔒 Нет доступа к модулю вакансий. Нажмите /jobs.")
+        return
+
+    raw = (command.args if command else None) or ""
+    words = _parse_keyword_list(raw)
+    if words is None:
+        await message.answer(
+            "Использование: <code>/vac_include слово1, слово2</code> или <code>/vac_include clear</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await storage.update_user_filter(message.from_user.id, include_keywords=words)
+    if not words:
+        await message.answer("✅ Список ключевых слов (include) очищен.")
+    else:
+        joined = ", ".join(f"<code>{html.escape(w)}</code>" for w in words)
+        await message.answer(
+            f"✅ Ключевые слова обновлены ({len(words)}): {joined}",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+@vacancies_router.message(Command("vac_exclude"))
+async def handle_vac_exclude(message: Message, command: Optional[CommandObject] = None) -> None:
+    storage = get_vacancy_storage()
+    if not settings.VACANCY_MODULE_ENABLED or storage is None:
+        await message.answer("⛔ Модуль удалённых вакансий временно выключен.")
+        return
+    if not message.from_user:
+        return
+    user = await storage.get_user(message.from_user.id)
+    if user is None or user.access_status != "approved":
+        await message.answer("🔒 Нет доступа к модулю вакансий. Нажмите /jobs.")
+        return
+
+    raw = (command.args if command else None) or ""
+    words = _parse_keyword_list(raw)
+    if words is None:
+        await message.answer(
+            "Использование: <code>/vac_exclude слово1, слово2</code> или <code>/vac_exclude clear</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await storage.update_user_filter(message.from_user.id, exclude_keywords=words)
+    if not words:
+        await message.answer("✅ Список стоп-слов (exclude) очищен.")
+    else:
+        joined = ", ".join(f"<code>{html.escape(w)}</code>" for w in words)
+        await message.answer(
+            f"✅ Стоп-слова обновлены ({len(words)}): {joined}",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+@vacancies_router.callback_query(VacReportCB.filter())
+async def handle_vac_report_callback(callback: CallbackQuery, callback_data: VacReportCB) -> None:
+    storage = get_vacancy_storage()
+    if storage is None:
+        await callback.answer("⛔ Модуль вакансий выключен", show_alert=True)
+        return
+    if not callback.from_user:
+        return
+
+    delivery = await storage.set_delivery_feedback(
+        delivery_id=callback_data.delivery_id,
+        user_id=callback.from_user.id,
+        feedback="report_scam",
+    )
+    if delivery is None:
+        await callback.answer("Доставка не найдена", show_alert=True)
+        return
+
+    # Update user's card keyboard: keep URL, replace report button with confirmation
+    if callback.message:
+        builder = InlineKeyboardBuilder()
+        btns: List[InlineKeyboardButton] = []
+        if delivery.vacancy.url:
+            btns.append(InlineKeyboardButton(text="🔗 Открыть вакансию", url=delivery.vacancy.url))
+        btns.append(
+            InlineKeyboardButton(
+                text="✅ Жалоба отправлена",
+                callback_data=VacSettingsCB(action="noop").pack(),
+            )
+        )
+        builder.row(*btns)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=builder.as_markup())
+        except Exception as exc:
+            logger.debug(f"[vacancies] Could not edit report keyboard: {exc}")
+
+    # Notify admin with moderation buttons
+    if settings.ADMIN_USER_ID and callback.bot:
+        v = delivery.vacancy
+        reporter_uname = (
+            f"@{html.escape(callback.from_user.username)}"
+            if getattr(callback.from_user, "username", None)
+            else f"ID <code>{callback.from_user.id}</code>"
+        )
+        safe_title = html.escape(v.title or "Без названия")
+        safe_emp = html.escape(v.employer_name or "Не указан")
+        safe_emp_id = html.escape(v.employer_id or "—")
+        safe_url = html.escape(v.url or "", quote=True)
+        url_line = f'• Ссылка: <a href="{safe_url}">Открыть</a>' if safe_url else "• Ссылка: —"
+
+        admin_text = (
+            "🚩 <b>Жалоба на вакансию (звонки / развод)</b>\n\n"
+            f"• Заголовок: <b>{safe_title}</b>\n"
+            f"• Работодатель: {safe_emp} (<code>{safe_emp_id}</code>)\n"
+            f"{url_line}\n"
+            f"• Пожаловался: {reporter_uname} (<code>{callback.from_user.id}</code>)"
+        )
+        mod_kb = InlineKeyboardBuilder()
+        mod_kb.row(
+            InlineKeyboardButton(
+                text="🚫 Забанить работодателя",
+                callback_data=VacAdminModCB(action="ban_emp", vacancy_id=delivery.vacancy_id).pack(),
+            ),
+            InlineKeyboardButton(
+                text="✅ Ложная тревога",
+                callback_data=VacAdminModCB(action="false_pos", vacancy_id=delivery.vacancy_id).pack(),
+            ),
+        )
+        try:
+            await callback.bot.send_message(
+                chat_id=settings.ADMIN_USER_ID,
+                text=admin_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=mod_kb.as_markup(),
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.warning(f"[vacancies] Failed to notify admin about report: {exc}")
+
+    await callback.answer("Жалоба отправлена администратору")
+
+
+@vacancies_router.callback_query(VacAdminModCB.filter())
+async def handle_vac_admin_mod_callback(callback: CallbackQuery, callback_data: VacAdminModCB) -> None:
+    if not _is_admin(callback.from_user):
+        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await callback.answer("⛔ Модуль вакансий выключен", show_alert=True)
+        return
+
+    base_text = ""
+    if callback.message:
+        base_text = (
+            callback.message.html_text
+            if hasattr(callback.message, "html_text")
+            else (callback.message.text or "")
+        )
+
+    if callback_data.action == "ban_emp":
+        vacancy = await storage.get_vacancy_by_id(callback_data.vacancy_id)
+        if vacancy is None:
+            await callback.answer("Вакансия не найдена", show_alert=True)
+            return
+
+        added_by = callback.from_user.id if callback.from_user else None
+        if vacancy.employer_id:
+            await storage.add_blocklist_rule(
+                rule_type="employer_id",
+                pattern=vacancy.employer_id,
+                reason="user_report",
+                added_by=added_by,
+            )
+        elif vacancy.employer_name:
+            await storage.add_blocklist_rule(
+                rule_type="employer_regex",
+                pattern=re.escape(vacancy.employer_name),
+                reason="user_report",
+                added_by=added_by,
+            )
+
+        if callback.message:
+            await callback.message.edit_text(
+                f"{base_text}\n\n🚫 Работодатель добавлен в глобальный блок-лист",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+                disable_web_page_preview=True,
+            )
+        await callback.answer("Работодатель забанен")
+        return
+
+    if callback_data.action == "false_pos":
+        if callback.message:
+            await callback.message.edit_text(
+                f"{base_text}\n\n✅ Помечено как ложная тревога",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+                disable_web_page_preview=True,
+            )
+        await callback.answer("Помечено как ложная тревога")
+        return
+
+    await callback.answer("Неизвестное действие", show_alert=True)
+
+
+@vacancies_router.message(Command("vac_status"))
+async def handle_vac_status(message: Message) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    counts = await storage.count_users_by_status()
+    rules = await storage.list_blocklist_rules()
+
+    last_ingest = VACANCY_STATS.get("last_ingest_at")
+    last_ingest_str = last_ingest.strftime("%H:%M:%S UTC") if last_ingest else "—"
+    last_dispatch = VACANCY_STATS.get("last_dispatch_at")
+    last_dispatch_str = last_dispatch.strftime("%H:%M:%S UTC") if last_dispatch else "—"
+    last_errors = VACANCY_STATS.get("last_errors") or []
+
+    lines = [
+        "📊 <b>Телеметрия модуля вакансий</b>",
+        f"• Циклов сбора: <b>{VACANCY_STATS.get('cycles_total', 0)}</b> (последний: {last_ingest_str})",
+        f"• Последняя рассылка: {last_dispatch_str}",
+        f"• Сырые: HH <b>{VACANCY_STATS.get('hh_raw', 0)}</b> | TG <b>{VACANCY_STATS.get('tg_raw', 0)}</b>",
+        f"• Сохранено новых: <b>{VACANCY_STATS.get('saved_new', 0)}</b> "
+        f"(✅ {VACANCY_STATS.get('clean', 0)} / ⚠️ {VACANCY_STATS.get('suspect', 0)} / 🚫 {VACANCY_STATS.get('rejected', 0)})",
+        f"• LLM проверок: <b>{VACANCY_STATS.get('llm_checked', 0)}</b>",
+        f"• В очереди / Отправлено DM: <b>{VACANCY_STATS.get('enqueued', 0)}</b> / <b>{VACANCY_STATS.get('dm_sent_total', 0)}</b>",
+        f"• Ошибки DM / Блокировки / Тишина: <b>{VACANCY_STATS.get('dm_failed_total', 0)}</b> / "
+        f"<b>{VACANCY_STATS.get('dm_blocked_total', 0)}</b> / <b>{VACANCY_STATS.get('dm_quiet_deferred', 0)}</b>",
+        f"• Пользователи: approved <b>{counts.get('approved', 0)}</b> | pending <b>{counts.get('pending', 0)}</b> | banned <b>{counts.get('banned', 0)}</b>",
+        f"• Правил в блок-листе: <b>{len(rules)}</b>",
+    ]
+    if last_errors:
+        err_str = "; ".join(html.escape(str(e)) for e in last_errors[-3:])
+        lines.append(f"• Последние ошибки: <code>{err_str}</code>")
+
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@vacancies_router.message(Command("vac_run_now"))
+async def handle_vac_run_now(message: Message) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    tg_channels = parse_tg_channels_csv(settings.VACANCY_TG_CHANNELS)
+    ingest_res = await run_vacancy_ingest_cycle(
+        storage=storage,
+        hh_user_agent=settings.HH_USER_AGENT,
+        hh_access_token=settings.HH_ACCESS_TOKEN,
+        tg_channels=tg_channels,
+        llm_api_key=settings.LLM_API_KEY,
+        llm_base_url=settings.LLM_BASE_URL,
+        llm_model=settings.LLM_MODEL,
+    )
+
+    dispatch_res = {"sent": 0, "failed": 0, "blocked": 0, "quiet_deferred": 0}
+    if message.bot is not None:
+        dispatch_res = await dispatch_pending_deliveries(message.bot, storage, limit=40)
+
+    await message.answer(
+        "⚡ <b>Ручной прогон завершён</b>\n"
+        f"• new: <b>{ingest_res['saved_new']}</b> | clean: <b>{ingest_res['clean']}</b> | "
+        f"enqueued: <b>{ingest_res['enqueued']}</b>\n"
+        f"• sent: <b>{dispatch_res['sent']}</b> | quiet_deferred: <b>{dispatch_res['quiet_deferred']}</b> | "
+        f"failed: <b>{dispatch_res['failed']}</b>",
+        parse_mode=ParseMode.HTML,
+    )

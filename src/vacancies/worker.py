@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import logging
+from typing import Any, Dict, List, Optional, Sequence
+
+import httpx
+from aiogram import Bot
+
+from src.config import settings
+from src.vacancies.antifraud import evaluate_vacancy_antifraud
+from src.vacancies.dispatcher import dispatch_pending_deliveries
+from src.vacancies.matcher import match_vacancies_fanout
+from src.vacancies.models import NormalizedVacancy
+from src.vacancies.sources import fetch_hh_remote_vacancies, fetch_tg_job_channels
+from src.vacancies.storage import VacancyStorage, get_vacancy_storage
+
+logger = logging.getLogger(__name__)
+
+VACANCY_STATS: Dict[str, Any] = {
+    "last_ingest_at": None,
+    "last_dispatch_at": None,
+    "cycles_total": 0,
+    "hh_raw": 0,
+    "tg_raw": 0,
+    "saved_new": 0,
+    "clean": 0,
+    "suspect": 0,
+    "rejected": 0,
+    "llm_checked": 0,
+    "enqueued": 0,
+    "dm_sent_total": 0,
+    "dm_failed_total": 0,
+    "dm_blocked_total": 0,
+    "dm_quiet_deferred": 0,
+    "last_errors": [],
+}
+
+
+def _record_error(err: str) -> None:
+    errors: List[str] = VACANCY_STATS.setdefault("last_errors", [])
+    errors.append(str(err)[:200])
+    if len(errors) > 5:
+        del errors[:-5]
+
+
+def parse_tg_channels_csv(raw: str) -> List[str]:
+    return [
+        c.strip().lstrip("@")
+        for c in (raw or "").split(",")
+        if c.strip().lstrip("@")
+    ]
+
+
+async def run_vacancy_ingest_cycle(
+    storage: VacancyStorage,
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+    hh_user_agent: str = "",
+    hh_access_token: str = "",
+    tg_channels: Sequence[str] = (),
+    llm_api_key: str = "",
+    llm_base_url: str = "",
+    llm_model: str = "",
+    per_page: int = 40,
+    max_details: int = 20,
+    detail_delay_sec: float = 0.35,
+) -> Dict[str, Any]:
+    """Fetch new vacancies from HH & TG, run antifraud, save all, and enqueue clean matches."""
+    user_agent = hh_user_agent or settings.HH_USER_AGENT
+    blocked_employer_ids = await storage.get_blocked_employer_ids()
+    blocked_tg_rules = await storage.list_blocklist_rules(rule_type="tg_channel")
+    blocked_tg_channels = {r.pattern.strip().lstrip("@").lower() for r in blocked_tg_rules}
+
+    recent_hh = await storage.list_recent_vacancies(limit=500, source="hh")
+    known_hh_ids = {v.external_id for v in recent_hh}
+
+    recent_tg = await storage.list_recent_vacancies(limit=500, source="tg")
+    known_tg_ids = {v.external_id for v in recent_tg}
+
+    hh_stats: Dict[str, Any] = {}
+    tg_stats: Dict[str, Any] = {}
+    cycle_errors: List[str] = []
+    fetched: List[NormalizedVacancy] = []
+
+    owns_client = client is None
+    http_client = client if client is not None else httpx.AsyncClient(timeout=15.0)
+    try:
+        # 1. Fetch from api.hh.ru
+        try:
+            hh_items = await fetch_hh_remote_vacancies(
+                client=http_client,
+                user_agent=user_agent,
+                access_token=hh_access_token,
+                per_page=per_page,
+                known_external_ids=known_hh_ids,
+                blocked_employer_ids=blocked_employer_ids,
+                max_details=max_details,
+                detail_delay_sec=detail_delay_sec,
+                stats_out=hh_stats,
+            )
+            if hh_items:
+                extra_known_hh = await storage.get_known_external_ids(
+                    "hh", [v.external_id for v in hh_items]
+                )
+                fetched.extend(v for v in hh_items if v.external_id not in extra_known_hh)
+            for err in hh_stats.get("errors") or []:
+                cycle_errors.append(f"hh: {err}")
+        except Exception as exc:
+            msg = f"hh fetch error: {exc}"
+            logger.warning(f"[vacancies] {msg}")
+            cycle_errors.append(msg)
+
+        # 2. Fetch from Telegram job channels
+        active_tg_channels = [
+            c.strip().lstrip("@")
+            for c in tg_channels
+            if c.strip().lstrip("@") and c.strip().lstrip("@").lower() not in blocked_tg_channels
+        ]
+        if active_tg_channels:
+            try:
+                tg_items = await fetch_tg_job_channels(
+                    client=http_client,
+                    channels=active_tg_channels,
+                    known_external_ids=known_tg_ids,
+                    stats_out=tg_stats,
+                )
+                if tg_items:
+                    extra_known_tg = await storage.get_known_external_ids(
+                        "tg", [v.external_id for v in tg_items]
+                    )
+                    fetched.extend(v for v in tg_items if v.external_id not in extra_known_tg)
+                for err in tg_stats.get("errors") or []:
+                    cycle_errors.append(f"tg: {err}")
+            except Exception as exc:
+                msg = f"tg fetch error: {exc}"
+                logger.warning(f"[vacancies] {msg}")
+                cycle_errors.append(msg)
+
+        # 3. Antifraud evaluation (heuristics + optional LLM gray zone)
+        use_llm = bool(llm_api_key and llm_base_url and llm_model)
+        clean_cnt = 0
+        suspect_cnt = 0
+        rejected_cnt = 0
+        llm_cnt = 0
+
+        for vac in fetched:
+            analysis = await evaluate_vacancy_antifraud(
+                vacancy=vac,
+                storage=storage,
+                client=http_client if use_llm else None,
+                llm_api_key=llm_api_key,
+                llm_base_url=llm_base_url,
+                llm_model=llm_model,
+                use_llm=use_llm,
+            )
+            if analysis.bait_verdict == "clean":
+                clean_cnt += 1
+            elif analysis.bait_verdict == "suspect":
+                suspect_cnt += 1
+            else:
+                rejected_cnt += 1
+            if analysis.llm_checked:
+                llm_cnt += 1
+    finally:
+        if owns_client:
+            await http_client.aclose()
+
+    # 4. Save ALL analyzed vacancies (clean, suspect, rejected) so they aren't re-checked
+    saved_pairs = await storage.save_vacancies_returning(fetched)
+    saved_new = len(saved_pairs)
+
+    # 5. Match clean newly saved vacancies against active approved subscribers
+    enqueued = 0
+    if saved_pairs:
+        subscribers = await storage.list_active_approved_users_with_filters()
+        if subscribers:
+            delivery_pairs = match_vacancies_fanout(saved_pairs, subscribers)
+            if delivery_pairs:
+                enqueued = await storage.enqueue_deliveries(delivery_pairs)
+
+    # 6. Update global telemetry
+    now_utc = datetime.now(timezone.utc)
+    hh_raw = int(hh_stats.get("raw_count", 0))
+    tg_raw = int(tg_stats.get("raw_count", 0))
+
+    VACANCY_STATS["last_ingest_at"] = now_utc
+    VACANCY_STATS["cycles_total"] = int(VACANCY_STATS.get("cycles_total", 0)) + 1
+    VACANCY_STATS["hh_raw"] = int(VACANCY_STATS.get("hh_raw", 0)) + hh_raw
+    VACANCY_STATS["tg_raw"] = int(VACANCY_STATS.get("tg_raw", 0)) + tg_raw
+    VACANCY_STATS["saved_new"] = int(VACANCY_STATS.get("saved_new", 0)) + saved_new
+    VACANCY_STATS["clean"] = int(VACANCY_STATS.get("clean", 0)) + clean_cnt
+    VACANCY_STATS["suspect"] = int(VACANCY_STATS.get("suspect", 0)) + suspect_cnt
+    VACANCY_STATS["rejected"] = int(VACANCY_STATS.get("rejected", 0)) + rejected_cnt
+    VACANCY_STATS["llm_checked"] = int(VACANCY_STATS.get("llm_checked", 0)) + llm_cnt
+    VACANCY_STATS["enqueued"] = int(VACANCY_STATS.get("enqueued", 0)) + enqueued
+    for err in cycle_errors:
+        _record_error(err)
+
+    return {
+        "hh_raw": hh_raw,
+        "tg_raw": tg_raw,
+        "fetched": len(fetched),
+        "saved_new": saved_new,
+        "clean": clean_cnt,
+        "suspect": suspect_cnt,
+        "rejected": rejected_cnt,
+        "llm_checked": llm_cnt,
+        "enqueued": enqueued,
+        "errors": cycle_errors,
+    }
+
+
+async def vacancy_ingest_loop(bot: Bot) -> None:
+    """Background loop polling HH & TG channels periodically and cleaning old vacancies daily."""
+    base_interval = max(60, int(settings.VACANCY_POLL_INTERVAL_SECONDS))
+    consecutive_errors = 0
+    last_cleanup_at: Optional[datetime] = None
+    logger.info(f"[vacancies] Ingest background loop started (interval={base_interval}s).")
+
+    while True:
+        sleep_for = base_interval
+        try:
+            storage = get_vacancy_storage()
+            if storage is not None and settings.VACANCY_MODULE_ENABLED:
+                tg_channels = parse_tg_channels_csv(settings.VACANCY_TG_CHANNELS)
+                summary = await run_vacancy_ingest_cycle(
+                    storage=storage,
+                    hh_user_agent=settings.HH_USER_AGENT,
+                    hh_access_token=settings.HH_ACCESS_TOKEN,
+                    tg_channels=tg_channels,
+                    llm_api_key=settings.LLM_API_KEY,
+                    llm_base_url=settings.LLM_BASE_URL,
+                    llm_model=settings.LLM_MODEL,
+                )
+                logger.info(
+                    "[vacancies] Ingest cycle done: "
+                    f"new={summary['saved_new']} clean={summary['clean']} "
+                    f"suspect={summary['suspect']} rejected={summary['rejected']} "
+                    f"enqueued={summary['enqueued']}"
+                )
+
+                now_utc = datetime.now(timezone.utc)
+                if last_cleanup_at is None or (now_utc - last_cleanup_at) >= timedelta(hours=24):
+                    deleted = await storage.cleanup_old_vacancies(retention_days=30)
+                    last_cleanup_at = now_utc
+                    if deleted:
+                        logger.info(f"[vacancies] Cleaned up {deleted} vacancies older than 30 days.")
+            consecutive_errors = 0
+        except asyncio.CancelledError:
+            logger.info("[vacancies] Ingest background loop stopped.")
+            raise
+        except Exception as exc:
+            consecutive_errors += 1
+            sleep_for = min(base_interval * (2 ** min(consecutive_errors, 3)), 3600)
+            _record_error(f"ingest_loop: {exc}")
+            logger.exception(
+                f"[vacancies] Error in ingest loop (streak={consecutive_errors}), retry in {sleep_for}s: {exc}"
+            )
+
+        try:
+            await asyncio.sleep(sleep_for)
+        except asyncio.CancelledError:
+            logger.info("[vacancies] Ingest background loop stopped during sleep.")
+            raise
+
+
+async def vacancy_dispatch_loop(bot: Bot, interval_sec: int = 15) -> None:
+    """Background loop draining pending DM deliveries every `interval_sec` seconds."""
+    logger.info(f"[vacancies] Dispatch background loop started (interval={interval_sec}s).")
+    while True:
+        try:
+            storage = get_vacancy_storage()
+            if storage is not None and settings.VACANCY_MODULE_ENABLED:
+                stats = await dispatch_pending_deliveries(bot, storage, limit=40)
+                VACANCY_STATS["last_dispatch_at"] = datetime.now(timezone.utc)
+                VACANCY_STATS["dm_sent_total"] = int(VACANCY_STATS.get("dm_sent_total", 0)) + stats["sent"]
+                VACANCY_STATS["dm_failed_total"] = int(VACANCY_STATS.get("dm_failed_total", 0)) + stats["failed"]
+                VACANCY_STATS["dm_blocked_total"] = int(VACANCY_STATS.get("dm_blocked_total", 0)) + stats["blocked"]
+                VACANCY_STATS["dm_quiet_deferred"] = stats["quiet_deferred"]
+        except asyncio.CancelledError:
+            logger.info("[vacancies] Dispatch background loop stopped.")
+            raise
+        except Exception as exc:
+            _record_error(f"dispatch_loop: {exc}")
+            logger.exception(f"[vacancies] Error in dispatch loop: {exc}")
+
+        try:
+            await asyncio.sleep(interval_sec)
+        except asyncio.CancelledError:
+            logger.info("[vacancies] Dispatch background loop stopped during sleep.")
+            raise

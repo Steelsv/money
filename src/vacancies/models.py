@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+import hashlib
+import re
+from typing import List, Optional, Tuple
+
+MIN_VALID_SALARY_RUB = 10_000
+MAX_VALID_SALARY_RUB = 1_500_000
+
+
+@dataclass
+class NormalizedVacancy:
+    source: str  # "hh" | "tg"
+    external_id: str
+    content_hash: str
+    title: str
+    employer_id: Optional[str] = None
+    employer_name: Optional[str] = None
+    salary_from: Optional[int] = None
+    salary_to: Optional[int] = None
+    currency: str = "RUR"
+    city_or_region: Optional[str] = None
+    url: str = ""
+    description_clean: str = ""
+    work_format_ids: List[str] = field(default_factory=list)
+    categories: List[str] = field(default_factory=list)
+    published_at: Optional[datetime] = None
+    has_calls: bool = False
+    has_sales: bool = False
+    is_courier_or_field: bool = False
+    bait_score: int = 0
+    bait_verdict: str = "raw"
+    bait_reasons: List[str] = field(default_factory=list)
+    llm_checked: bool = False
+
+
+def _normalize_hash_part(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    lowered = text.lower().replace("ё", "е")
+    cleaned = re.sub(r"[^0-9a-zа-я\s]", " ", lowered)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def compute_vacancy_content_hash(
+    employer_name: Optional[str],
+    title: str,
+    description_clean: str,
+) -> str:
+    """Compute deterministic sha256 hash for vacancy deduplication across sources."""
+    emp = _normalize_hash_part(employer_name)
+    norm_title = _normalize_hash_part(title)
+    desc300 = _normalize_hash_part(description_clean)[:300]
+    payload = f"{emp}|{norm_title}|{desc300}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _parse_amount(num_str: str, unit_str: Optional[str]) -> Optional[int]:
+    digits = re.sub(r"\s+", "", num_str)
+    if not digits.isdigit():
+        return None
+    val = int(digits)
+    unit = (unit_str or "").lower().strip()
+    if unit.startswith(("к", "k", "тыс")):
+        val *= 1000
+    if MIN_VALID_SALARY_RUB <= val <= MAX_VALID_SALARY_RUB:
+        return val
+    return None
+
+
+def _is_thousand_unit(unit_str: Optional[str]) -> bool:
+    unit = (unit_str or "").lower().strip()
+    return unit.startswith(("к", "k", "тыс"))
+
+
+_NUM_TOKEN = r"(\d{1,3}(?:[ \t]\d{3})+|\d{2,7})"
+_THOUSAND_UNIT = r"(?:к|k|тыс\.?)"
+_RUB_UNIT = r"(?:₽|руб(?:\.|лей|ля)?|р\.?(?:\s*/\s*мес)?)"
+_ANY_UNIT = rf"(?:{_THOUSAND_UNIT}(?:\s*{_RUB_UNIT})?|{_RUB_UNIT})"
+
+_SALARY_RANGE_RE = re.compile(
+    rf"(?:^|(?<=[^\w]))(?:от\s+)?{_NUM_TOKEN}\s*({_THOUSAND_UNIT})?\s*(?:[-–—]|до)\s*{_NUM_TOKEN}\s*({_ANY_UNIT})(?=$|[\s,.;:!?)/])",
+    re.IGNORECASE,
+)
+_SALARY_FROM_RE = re.compile(
+    rf"(?:^|(?<=[^\w]))от\s+{_NUM_TOKEN}\s*({_ANY_UNIT})(?=$|[\s,.;:!?)/])",
+    re.IGNORECASE,
+)
+_SALARY_TO_RE = re.compile(
+    rf"(?:^|(?<=[^\w]))до\s+{_NUM_TOKEN}\s*({_ANY_UNIT})(?=$|[\s,.;:!?)/])",
+    re.IGNORECASE,
+)
+_SALARY_SINGLE_RE = re.compile(
+    rf"(?:^|(?<=[^\w]))(?:(?:зп|з/п|зарплата|оклад|доход|ставка)\s*[:\-–—]?\s*)?{_NUM_TOKEN}\s*({_ANY_UNIT})(?=$|[\s,.;:!?)/])",
+    re.IGNORECASE,
+)
+
+
+def extract_ru_salary_range(text: str) -> Tuple[Optional[int], Optional[int], str]:
+    """Extract RUB salary range (salary_from, salary_to, 'RUR') from free-form Russian text."""
+    if not text:
+        return None, None, "RUR"
+
+    normalized = text.replace("\u00a0", " ").replace("\u202f", " ")
+
+    # 1. Explicit range: "45 000 - 65 000 ₽", "50-70к", "50–70 тыс. руб", "от 50 до 70к"
+    for match in _SALARY_RANGE_RE.finditer(normalized):
+        num1, unit1, num2, unit2 = match.groups()
+        effective_unit1 = unit1
+        if not effective_unit1 and _is_thousand_unit(unit2):
+            digits1 = re.sub(r"\s+", "", num1)
+            if digits1.isdigit() and int(digits1) < 1000:
+                effective_unit1 = "к"
+        val1 = _parse_amount(num1, effective_unit1)
+        val2 = _parse_amount(num2, unit2)
+        if val1 is not None and val2 is not None:
+            if val1 <= val2:
+                return val1, val2, "RUR"
+            return val2, val1, "RUR"
+
+    # 2. Lower bound: "от 45 000 ₽", "от 50000 руб", "от 60к"
+    for match in _SALARY_FROM_RE.finditer(normalized):
+        num1, unit1 = match.groups()
+        val = _parse_amount(num1, unit1)
+        if val is not None:
+            return val, None, "RUR"
+
+    # 3. Upper bound: "до 80 000 р", "до 90 тыс"
+    for match in _SALARY_TO_RE.finditer(normalized):
+        num1, unit1 = match.groups()
+        val = _parse_amount(num1, unit1)
+        if val is not None:
+            return None, val, "RUR"
+
+    # 4. Single salary mention: "зп 60к", "60 000 руб/мес"
+    for match in _SALARY_SINGLE_RE.finditer(normalized):
+        num1, unit1 = match.groups()
+        val = _parse_amount(num1, unit1)
+        if val is not None:
+            return val, val, "RUR"
+
+    return None, None, "RUR"
+
+
+CATEGORY_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
+    (
+        "support_chat",
+        (
+            r"чат[\s-]?поддержк\w*",
+            r"специалист\w*\s+(?:тех\w*\s+)?поддержк\w*",
+            r"тех\w*поддержк\w*",
+            r"\bсаппорт\w*",
+            r"оператор\w*\s+чат\w*",
+            r"клиентск\w*\s+сервис\w*",
+        ),
+    ),
+    (
+        "moderator",
+        (
+            r"\bмодератор\w*",
+            r"контент[\s-]?менеджер\w*",
+            r"\bредактор\w*",
+            r"администратор\w*\s+(?:сайт\w*|канал\w*|сообществ\w*|групп\w*|телеграм\w*|telegram|тг)",
+        ),
+    ),
+    (
+        "assistant",
+        (
+            r"\bассистент\w*",
+            r"личн\w*\s+помощник\w*",
+            r"бизнес[\s-]?ассистент\w*",
+            r"оператор\w*\s+пк\b",
+            r"ввод\w*\s+данных",
+            r"менеджер\w*\s+маркетплейс\w*",
+        ),
+    ),
+    (
+        "it",
+        (
+            r"\bpython\b",
+            r"\bfrontend\b",
+            r"\bbackend\b",
+            r"\bdevops\b",
+            r"\bqa\b",
+            r"\bтестировщик\w*",
+            r"\bразработчик\w*",
+            r"\bпрограммист\w*",
+            r"аналитик\w*\s+данных",
+            r"системн\w*\s+аналитик\w*",
+            r"(?<!\w)1[сc](?!\w)",
+        ),
+    ),
+    (
+        "design_marketing",
+        (
+            r"\bдизайнер\w*",
+            r"\bsmm\b",
+            r"\bсмм\b",
+            r"\bтаргетолог\w*",
+            r"\bмаркетолог\w*",
+            r"\bкопирайтер\w*",
+            r"\bseo\b",
+        ),
+    ),
+    (
+        "sales",
+        (
+            r"менеджер\w*\s+по\s+продаж\w*",
+            r"\bтелемаркетолог\w*",
+            r"аккаунт[\s-]?менеджер\w*",
+            r"\bb2b\b",
+            r"\bсейлз\w*",
+        ),
+    ),
+]
+
+
+def detect_vacancy_categories(title: str, description: str = "") -> List[str]:
+    """Classify vacancy into one or more normalized category tags."""
+    combined = f"{title or ''} {description or ''}".lower().replace("ё", "е")
+    matched: List[str] = []
+    for category, patterns in CATEGORY_PATTERNS:
+        for pat in patterns:
+            if re.search(pat, combined):
+                matched.append(category)
+                break
+    return matched or ["other"]
