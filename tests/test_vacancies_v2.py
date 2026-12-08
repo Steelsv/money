@@ -269,7 +269,12 @@ def test_matcher_no_experience_only_and_min_quality_score():
     v_ok = _make_vac(no_experience_ok=True, requires_portfolio=False, quality_score=75)
     v_port = _make_vac(no_experience_ok=True, requires_portfolio=True, quality_score=80)
     v_low_q = _make_vac(no_experience_ok=True, requires_portfolio=False, quality_score=50)
-    v_senior = _make_vac(no_experience_ok=False, requires_portfolio=False, quality_score=90)
+    v_senior = _make_vac(
+        no_experience_ok=False,
+        experience_level="middle_plus",
+        requires_portfolio=False,
+        quality_score=90,
+    )
 
     assert match_vacancy_for_user(v_ok, user, f_no_exp) is True
     assert match_vacancy_for_user(v_port, user, f_no_exp) is False

@@ -111,7 +111,7 @@ def test_dm_card_compact_vs_expanded_and_keyboards():
         can_mute_employer=True,
     )
     assert len(kb_expanded.inline_keyboard) == 3
-    assert [b.text for b in kb_expanded.inline_keyboard[0]] == ["↗ Откликнуться"]
+    assert [b.text for b in kb_expanded.inline_keyboard[0]] == ["→ Откликнуться"]
     assert [b.text for b in kb_expanded.inline_keyboard[1]] == ["‹ Свернуть", "⚑ Пожаловаться"]
     assert [b.text for b in kb_expanded.inline_keyboard[2]] == ["⊘ Скрыть компанию"]
 
@@ -157,7 +157,7 @@ def test_vac_card_callbacks_expand_collapse_and_mute_emp():
             assert "<b>Описание</b>" in expanded_text
             assert "<blockquote expandable>" in expanded_text
             exp_kb = msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
-            assert exp_kb[0][0].text == "↗ Откликнуться"
+            assert exp_kb[0][0].text == "→ Откликнуться"
             assert exp_kb[1][0].text == "‹ Свернуть"
 
             # 2. collapse
@@ -490,7 +490,7 @@ def test_no_experience_only_allows_junior_without_portfolio_and_blocks_middle_pl
     assert match_vacancy_for_user(v_junior, user, uf) is True
     assert match_vacancy_for_user(v_junior_port, user, uf) is False
     assert match_vacancy_for_user(v_middle, user, uf) is False
-    assert match_vacancy_for_user(v_unknown, user, uf) is False
+    assert match_vacancy_for_user(v_unknown, user, uf) is True
 
 
 def test_quality_score_applies_usd_eur_salary_bonus():

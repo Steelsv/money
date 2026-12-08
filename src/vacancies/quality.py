@@ -125,6 +125,23 @@ _SALARY_ONLY_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TG_BEGINNER_CHANNELS = frozenset({"noexperience", "nanyatassistenta"})
+_TG_SOFT_SALARY_CATEGORIES = frozenset({"support_chat", "moderator", "assistant"})
+_TG_URL_CHANNEL_RE = re.compile(r"(?:^|://)t\.me/(?:s/)?([a-zA-Z0-9_]+)", re.IGNORECASE)
+
+
+def _extract_tg_channel(vacancy: NormalizedVacancy) -> str:
+    emp = (vacancy.employer_name or "").strip()
+    if emp.startswith("@") and len(emp) > 1:
+        return emp.lstrip("@").strip().lower()
+    ext = (vacancy.external_id or "").strip()
+    if "/" in ext:
+        return ext.split("/", 1)[0].lstrip("@").strip().lower()
+    match = _TG_URL_CHANNEL_RE.search(vacancy.url or "")
+    if match:
+        return match.group(1).strip().lower()
+    return ""
+
 
 def _norm(text: str) -> str:
     return (text or "").lower().replace("ё", "е")
@@ -366,6 +383,11 @@ def assess_vacancy_quality(vacancy: NormalizedVacancy) -> QualityAssessment:
         vacancy.description_clean or "",
     )
 
+    is_tg = (vacancy.source or "").lower() == "tg"
+    if is_tg and exp_level == "unknown" and _extract_tg_channel(vacancy) in _TG_BEGINNER_CHANNELS:
+        exp_level = "no_exp"
+        no_exp_ok = True
+
     combined = f"{vacancy.title or ''}\n{vacancy.description_clean or ''}"
     combined_norm = _norm(combined)
 
@@ -400,6 +422,9 @@ def assess_vacancy_quality(vacancy: NormalizedVacancy) -> QualityAssessment:
     cur_code = (vacancy.currency or "RUR").upper()
     rate = _currency_rates.get(cur_code)
     has_salary_anomaly = "salary_anomaly_bait" in (vacancy.bait_reasons or [])
+    has_soft_salary_cat = bool(
+        _TG_SOFT_SALARY_CATEGORIES & set(vacancy.categories or ())
+    )
     if has_salary:
         if rate is not None and not has_salary_anomaly:
             effective_sal = max(
@@ -412,7 +437,7 @@ def assess_vacancy_quality(vacancy: NormalizedVacancy) -> QualityAssessment:
                     _add_hl("достойная ЗП")
                 else:
                     score += 15
-    else:
+    elif not (is_tg and has_soft_salary_cat):
         score -= 10
 
     # Confirmed remote
@@ -421,6 +446,18 @@ def assess_vacancy_quality(vacancy: NormalizedVacancy) -> QualityAssessment:
         score += 10
     else:
         score -= 25
+
+    # Soft boost for clean, detailed remote TG vacancies in target text roles without explicit salary
+    desc_len = len((vacancy.description_clean or "").strip())
+    if (
+        is_tg
+        and not has_salary
+        and has_soft_salary_cat
+        and "REMOTE" in wf_set
+        and desc_len >= 160
+        and vacancy.bait_score == 0
+    ):
+        score += 5
 
     # Explicit no calls/sales
     if has_explicit_no_calls_or_sales(combined_norm) and not vacancy.has_calls:
