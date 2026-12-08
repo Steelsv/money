@@ -161,6 +161,11 @@ class VacancyStorage(Protocol):
         limit: int = 10,
         source: Optional[str] = None,
     ) -> List[NormalizedVacancy]: ...
+    async def list_recent_external_ids(
+        self,
+        source: str,
+        limit: int = 500,
+    ) -> Set[str]: ...
     async def update_user_filter(self, user_id: int, **fields: Any) -> VacUserFilter: ...
     async def update_user_settings(
         self,
@@ -487,6 +492,7 @@ class PostgresVacancyStorage:
             url=str(row["url"]),
             description_clean=str(row["description_clean"]),
             categories=list(row["categories"] or []),
+            work_format_ids=list(row["work_format_ids"] or []) if "work_format_ids" in row else [],
             published_at=row["published_at"],
             has_calls=bool(row["has_calls"]),
             has_sales=bool(row["has_sales"]),
@@ -611,7 +617,7 @@ class PostgresVacancyStorage:
                     INSERT INTO vac_vacancies (
                         source, external_id, content_hash, title,
                         employer_id, employer_name, salary_from, salary_to, currency,
-                        city_or_region, url, description_clean, categories,
+                        city_or_region, url, description_clean, categories, work_format_ids,
                         has_calls, has_sales, is_courier_or_field,
                         bait_score, bait_verdict, bait_reasons, llm_checked,
                         experience_level, no_experience_ok, requires_portfolio,
@@ -620,12 +626,12 @@ class PostgresVacancyStorage:
                     ) VALUES (
                         $1, $2, $3, $4,
                         $5, $6, $7, $8, $9,
-                        $10, $11, $12, $13,
-                        $14, $15, $16,
-                        $17, $18, $19::jsonb, $20,
-                        $21, $22, $23,
-                        $24, $25::jsonb, $26,
-                        $27
+                        $10, $11, $12, $13, $14,
+                        $15, $16, $17,
+                        $18, $19, $20::jsonb, $21,
+                        $22, $23, $24,
+                        $25, $26::jsonb, $27,
+                        $28
                     )
                     ON CONFLICT (source, external_id) DO NOTHING
                     RETURNING id
@@ -643,6 +649,7 @@ class PostgresVacancyStorage:
                     v.url,
                     v.description_clean,
                     list(v.categories or []),
+                    list(v.work_format_ids or []),
                     bool(v.has_calls),
                     bool(v.has_sales),
                     bool(v.is_courier_or_field),
@@ -759,6 +766,24 @@ class PostgresVacancyStorage:
                 limit,
             )
         return [self._row_to_vacancy(r) for r in rows]
+
+    async def list_recent_external_ids(
+        self,
+        source: str,
+        limit: int = 500,
+    ) -> Set[str]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT external_id FROM vac_vacancies
+            WHERE source = $1
+            ORDER BY created_at DESC, id DESC
+            LIMIT $2
+            """,
+            source,
+            limit,
+        )
+        return {str(r["external_id"]) for r in rows if r["external_id"]}
 
     async def update_user_filter(self, user_id: int, **fields: Any) -> VacUserFilter:
         await self.ensure_default_filter(user_id)
@@ -1323,12 +1348,25 @@ class InMemoryVacancyStorage:
         source: Optional[str] = None,
     ) -> List[NormalizedVacancy]:
         items = [
-            (v, created_at)
-            for v, created_at in self._vacancies.values()
+            (created_at, vac_id, v)
+            for vac_id, (v, created_at) in self._vacancies_by_id.items()
             if source is None or v.source == source
         ]
-        items.sort(key=lambda pair: pair[1], reverse=True)
-        return [v for v, _ in items[:limit]]
+        items.sort(key=lambda triple: (triple[0], triple[1]), reverse=True)
+        return [v for _, _, v in items[:limit]]
+
+    async def list_recent_external_ids(
+        self,
+        source: str,
+        limit: int = 500,
+    ) -> Set[str]:
+        items = [
+            (created_at, vac_id, v.external_id)
+            for vac_id, (v, created_at) in self._vacancies_by_id.items()
+            if v.source == source
+        ]
+        items.sort(key=lambda triple: (triple[0], triple[1]), reverse=True)
+        return {ext_id for _, _, ext_id in items[:limit] if ext_id}
 
     async def update_user_filter(self, user_id: int, **fields: Any) -> VacUserFilter:
         user_filter = await self.ensure_default_filter(user_id)

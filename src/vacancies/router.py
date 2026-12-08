@@ -170,25 +170,18 @@ def _format_approved_summary(user: VacUser, user_filter: Optional[VacUserFilter]
         anti_parts.append("только без опыта и портфолио")
     return (
         f"{status_line}\n\n"
-        f"<b>Персональные фильтры:</b>\n"
+        f"<blockquote><b>Персональные фильтры:</b>\n"
         f"• Направления: {cats_label}\n"
         f"• Анти-фильтр: {', '.join(anti_parts)}\n"
         f"• Уровень отбора: {q_label}\n"
         f"• Мин. зарплата: {sal_label} (без ЗП: {no_sal})\n"
         f"• Часовой пояс: {tz_label} · Тихие часы: {quiet_label}\n"
-        f"• Ключевые / стоп-слова: {inc_cnt} / {exc_cnt}"
+        f"• Ключевые / стоп-слова: {inc_cnt} / {exc_cnt}</blockquote>"
     )
 
 
 def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    pause_text = "⏸ Поставить на паузу" if user.is_active else "▶️ Возобновить рассылку"
-    builder.row(
-        InlineKeyboardButton(
-            text=pause_text,
-            callback_data=VacSettingsCB(action="toggle_active").pack(),
-        )
-    )
     builder.row(
         InlineKeyboardButton(
             text="📂 Направления",
@@ -201,7 +194,7 @@ def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
     )
     builder.row(
         InlineKeyboardButton(
-            text="💰 Мин. зарплата",
+            text="💰 Мин. ЗП",
             callback_data=VacSettingsCB(action="menu", value="salary").pack(),
         ),
         InlineKeyboardButton(
@@ -211,11 +204,11 @@ def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
     )
     builder.row(
         InlineKeyboardButton(
-            text="🕒 Часовой пояс и тишина",
+            text="🕒 Часовой пояс",
             callback_data=VacSettingsCB(action="menu", value="tz").pack(),
         ),
         InlineKeyboardButton(
-            text="🔑 Ключевые и стоп-слова",
+            text="🔑 Ключевые слова",
             callback_data=VacSettingsCB(action="menu", value="kw").pack(),
         ),
     )
@@ -223,6 +216,13 @@ def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
         InlineKeyboardButton(
             text="🔍 Свежие подходящие",
             callback_data=VacSettingsCB(action="preview").pack(),
+        )
+    )
+    pause_text = "⏸ Пауза рассылки" if user.is_active else "▶️ Возобновить рассылку"
+    builder.row(
+        InlineKeyboardButton(
+            text=pause_text,
+            callback_data=VacSettingsCB(action="toggle_active").pack(),
         )
     )
     return builder.as_markup()
@@ -235,18 +235,24 @@ def _build_categories_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeybo
         "Отметьте интересующие категории. Если ничего не выбрано — приходят все чистые удалённые вакансии."
     )
     builder = InlineKeyboardBuilder()
+    row_btns: List[InlineKeyboardButton] = []
     for key in _CATEGORY_ORDER:
         mark = "✅" if key in selected else "⬜"
         label = CATEGORY_LABELS_RU.get(key, key)
-        builder.row(
+        row_btns.append(
             InlineKeyboardButton(
                 text=f"{mark} {label}",
                 callback_data=VacSettingsCB(action="toggle_cat", value=key).pack(),
             )
         )
+        if len(row_btns) == 2:
+            builder.row(*row_btns)
+            row_btns = []
+    if row_btns:
+        builder.row(*row_btns)
     builder.row(
         InlineKeyboardButton(
-            text="⬅️ Назад",
+            text="◀️ Главное меню",
             callback_data=VacSettingsCB(action="menu", value="main").pack(),
         )
     )
@@ -1204,17 +1210,25 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
     if action == "preview":
         recent = await storage.list_recent_vacancies(limit=50)
         matched = [v for v in recent if match_vacancy_for_user(v, user, user_filter)][:3]
+        preview_kb = InlineKeyboardBuilder()
+        preview_kb.row(
+            InlineKeyboardButton(
+                text="◀️ Главное меню",
+                callback_data=VacSettingsCB(action="menu", value="main").pack(),
+            )
+        )
+        preview_text = (
+            _format_preview_list(matched)
+            if matched
+            else "🔍 <b>Свежие подходящие</b>\n\nЗа последнее время подходящих чистых вакансий пока нет — проверь фильтры или дождись следующего цикла."
+        )
         if callback.message:
-            if matched:
-                await callback.message.answer(
-                    _format_preview_list(matched),
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-            else:
-                await callback.message.answer(
-                    "За последнее время подходящих чистых вакансий пока нет — проверь фильтры или дождись следующего цикла."
-                )
+            await callback.message.edit_text(
+                preview_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=preview_kb.as_markup(),
+                disable_web_page_preview=True,
+            )
         await callback.answer()
         return
 

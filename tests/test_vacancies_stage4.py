@@ -237,9 +237,9 @@ def test_dispatcher_sends_escaped_html_and_buttons():
         assert "&lt;Тест&gt;" in kwargs["text"]
         kb = kwargs["reply_markup"]
         all_buttons = [btn for row in kb.inline_keyboard for btn in row]
-        assert any(b.url == "https://hh.ru/vacancy/777" for b in all_buttons)
-        assert any((b.callback_data or "").startswith("vac_rep:") for b in all_buttons)
-        assert any((b.callback_data or "").startswith("vac_crd:expand:") for b in all_buttons)
+        assert len(all_buttons) == 1
+        assert all_buttons[0].text == "💼 Открыть вакансию"
+        assert (all_buttons[0].callback_data or "").startswith("vac_crd:expand:")
         assert await storage.fetch_pending_deliveries() == []
 
     asyncio.run(_run())

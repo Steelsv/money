@@ -85,14 +85,11 @@ async def run_vacancy_ingest_cycle(
         if r.rule_type == "tg_channel" and r.pattern
     }
 
-    recent_hh, recent_tg, recent_habr = await asyncio.gather(
-        storage.list_recent_vacancies(limit=500, source="hh"),
-        storage.list_recent_vacancies(limit=500, source="tg"),
-        storage.list_recent_vacancies(limit=500, source="habr"),
+    known_hh_ids, known_tg_ids, known_habr_ids = await asyncio.gather(
+        storage.list_recent_external_ids("hh", limit=500),
+        storage.list_recent_external_ids("tg", limit=500),
+        storage.list_recent_external_ids("habr", limit=500),
     )
-    known_hh_ids = {v.external_id for v in recent_hh}
-    known_tg_ids = {v.external_id for v in recent_tg}
-    known_habr_ids = {v.external_id for v in recent_habr}
 
     hh_stats: Dict[str, Any] = {}
     tg_stats: Dict[str, Any] = {}
@@ -353,7 +350,7 @@ async def vacancy_ingest_loop(bot: Bot) -> None:
                         f"hh={summary['hh_status']} habr_raw={summary['habr_raw']} tg_raw={summary['tg_raw']} "
                         f"new={summary['saved_new']} clean={summary['clean']} "
                         f"suspect={summary['suspect']} rejected={summary['rejected']} "
-                        f"enqueued={summary['enqueued']}"
+                        f"llm={summary['llm_checked']} enqueued={summary['enqueued']}"
                     )
 
                     now_utc = datetime.now(timezone.utc)

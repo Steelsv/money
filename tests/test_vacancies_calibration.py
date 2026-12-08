@@ -290,21 +290,21 @@ def test_habr_title_cleaned_and_dm_badge_honest():
     items = asyncio.run(_run())
     assert len(items) == 1
     vac = items[0]
+    vac.bait_verdict = "clean"
     assert vac.title == "QA Automation (Москва)"
     assert "it" in vac.categories
 
-    # No explicit "без звонков" in description -> neutral clean badge
-    dm_neutral = build_vacancy_dm_text(vac)
-    assert "💬 Без звонков" not in dm_neutral
-    assert "🛡 Анти-развод: чисто" in dm_neutral
-    assert "Подтверждено без звонков" not in dm_neutral
+    # No explicit "без звонков" in description -> neutral clean filter summary in expanded card
+    dm_neutral = build_vacancy_dm_text(vac, expanded=True)
+    assert "без звонков" not in dm_neutral
+    assert "чисто (риск 0/100)" in dm_neutral
 
-    # Explicit "без звонков" -> confirmed badge
+    # Explicit "без звонков" -> confirmed in expanded card
     vac.description_clean = "Только переписка в чате, без звонков и продаж."
-    dm_confirmed = build_vacancy_dm_text(vac)
-    assert "🛡 Анти-развод: чисто · 💬 Подтверждено без звонков" in dm_confirmed
+    dm_confirmed = build_vacancy_dm_text(vac, expanded=True)
+    assert "чисто (риск 0/100) · без звонков" in dm_confirmed
 
-    # has_calls=True -> calls warning badge
+    # has_calls=True -> calls warning in expanded card
     vac.has_calls = True
-    dm_calls = build_vacancy_dm_text(vac)
-    assert "🛡 Анти-развод: чисто · 📞 Возможны звонки" in dm_calls
+    dm_calls = build_vacancy_dm_text(vac, expanded=True)
+    assert "чисто (риск 0/100) · возможны звонки" in dm_calls

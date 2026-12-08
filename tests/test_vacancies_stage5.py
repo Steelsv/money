@@ -345,21 +345,26 @@ def test_jobs_preview_callback_filters_clean_matching_vacancies(monkeypatch):
         cb = _make_callback(_make_user(8501, username="preview_user"))
         await handle_vac_settings_callback(cb, VacSettingsCB(action="preview"))
 
-        assert cb.message.answer.await_count == 1
-        out = cb.message.answer.await_args.args[0]
+        assert cb.message.answer.await_count == 0
+        assert cb.message.edit_text.await_count == 1
+        out = cb.message.edit_text.await_args.args[0]
         assert "Senior Python Dev &lt;Remote&gt;" in out
         assert "180 000–220 000 ₽" in out
         assert 'href="https://career.habr.com/vacancies/1"' in out
         assert "Fake Bait IT" not in out
         assert "Junior Python Low Salary" not in out
         assert "IT Support with Calls" not in out
+        preview_kb = cb.message.edit_text.await_args.kwargs["reply_markup"]
+        assert preview_kb.inline_keyboard[0][0].text == "◀️ Главное меню"
         assert cb.answer.await_count == 1
 
         # Empty match case (raise min_salary_rub above all vacancies)
         await storage.update_user_filter(8501, min_salary_rub=500_000)
         cb_empty = _make_callback(_make_user(8501, username="preview_user"))
         await handle_vac_settings_callback(cb_empty, VacSettingsCB(action="preview"))
-        empty_out = cb_empty.message.answer.await_args.args[0]
+        assert cb_empty.message.answer.await_count == 0
+        assert cb_empty.message.edit_text.await_count == 1
+        empty_out = cb_empty.message.edit_text.await_args.args[0]
         assert "подходящих чистых вакансий пока нет" in empty_out
 
     try:

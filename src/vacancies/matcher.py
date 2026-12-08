@@ -45,9 +45,11 @@ def match_vacancy_for_user(
     if user_filter.no_sales and vacancy.has_sales:
         return False
 
-    # 4.1. No-experience & no-portfolio filter
+    # 4.1. No-experience & no-portfolio filter (allows junior without portfolio)
     if user_filter.no_experience_only:
-        if not vacancy.no_experience_ok or vacancy.requires_portfolio:
+        if vacancy.requires_portfolio or not (
+            vacancy.no_experience_ok or vacancy.experience_level == "junior"
+        ):
             return False
 
     # 4.2. Minimum quality score gate

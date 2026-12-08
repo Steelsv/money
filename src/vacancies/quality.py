@@ -334,17 +334,20 @@ def assess_vacancy_quality(vacancy: NormalizedVacancy) -> QualityAssessment:
         score += 10
         _add_hl("понятный график")
 
-    # Salary check
+    # Salary check (convert USD/EUR to RUB equivalent for scoring)
+    _currency_rates = {"RUR": 1.0, "RUB": 1.0, "USD": 90.0, "EUR": 98.0}
     has_salary = vacancy.salary_from is not None or vacancy.salary_to is not None
-    is_rub = (vacancy.currency or "RUR").upper() in ("RUR", "RUB")
+    cur_code = (vacancy.currency or "RUR").upper()
+    rate = _currency_rates.get(cur_code)
     has_salary_anomaly = "salary_anomaly_bait" in (vacancy.bait_reasons or [])
     if has_salary:
-        if is_rub and not has_salary_anomaly:
+        if rate is not None and not has_salary_anomaly:
             effective_sal = max(
                 v for v in (vacancy.salary_from, vacancy.salary_to) if v is not None
             )
-            if effective_sal >= 30_000:
-                if no_exp_ok and effective_sal >= 50_000:
+            effective_sal_rub = int(effective_sal * rate)
+            if effective_sal_rub >= 30_000:
+                if no_exp_ok and effective_sal_rub >= 50_000:
                     score += 20
                     _add_hl("достойная ЗП")
                 else:

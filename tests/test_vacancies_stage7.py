@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from src.vacancies.antifraud import analyze_vacancy_heuristics
+import httpx
+
+from src.vacancies.antifraud import (
+    LLM_DAILY_QUOTA,
+    analyze_vacancy_heuristics,
+    evaluate_gray_zone_with_llm,
+)
 from src.vacancies.dispatcher import (
     VacCardCB,
     build_vacancy_dm_keyboard,
@@ -17,10 +24,16 @@ from src.vacancies.models import (
     compute_vacancy_content_hash,
     extract_ru_salary_range,
 )
-from src.vacancies.quality import build_clean_summary
-from src.vacancies.router import handle_vac_card_callback
+from src.vacancies.quality import assess_vacancy_quality, build_clean_summary
+from src.vacancies.router import (
+    _build_categories_menu,
+    _build_settings_main_keyboard,
+    _format_approved_summary,
+    handle_vac_card_callback,
+)
 from src.vacancies.storage import (
     InMemoryVacancyStorage,
+    PostgresVacancyStorage,
     VacUser,
     VacUserFilter,
     set_vacancy_storage,
@@ -66,14 +79,16 @@ def test_dm_card_compact_vs_expanded_and_keyboards():
     compact = build_vacancy_dm_text(vac, expanded=False)
     expanded = build_vacancy_dm_text(vac, expanded=True)
 
-    assert "<blockquote>" in compact
+    assert "🔔 <b>Новая вакансия</b>" in compact
     assert "Специалист чат-поддержки" in compact
     assert "55 000–70 000 ₽" in compact
-    assert "📋 Описание и условия:" not in compact
+    assert "🔥 Топ-предложение (80/100)" in compact
+    assert "<b>Описание</b>" not in compact
 
-    assert "📋 Описание и условия:" in expanded
-    assert "🛡 Проверка фильтров:" in expanded
-    assert expanded.count("<blockquote>") == 2
+    assert "<b>Описание</b>" in expanded
+    assert "<blockquote expandable>" in expanded
+    assert "<b>Условия и проверка:</b>" in expanded
+    assert "<blockquote>" in expanded
     assert "Направления: Чат-поддержка" in expanded
     assert "Отвечать пользователям в тикетах." in expanded
 
@@ -84,10 +99,8 @@ def test_dm_card_compact_vs_expanded_and_keyboards():
         expanded=False,
         can_mute_employer=can_mute_employer(vac),
     )
-    row1_texts = [b.text for b in kb_compact.inline_keyboard[0]]
-    row2_texts = [b.text for b in kb_compact.inline_keyboard[1]]
-    assert row1_texts == ["📖 Подробнее", "🔗 Откликнуться"]
-    assert row2_texts == ["🚩 Развод / Звонки", "🔕 Скрыть компанию"]
+    assert len(kb_compact.inline_keyboard) == 1
+    assert [b.text for b in kb_compact.inline_keyboard[0]] == ["💼 Открыть вакансию"]
 
     kb_expanded = build_vacancy_dm_keyboard(
         delivery_id=10,
@@ -96,7 +109,10 @@ def test_dm_card_compact_vs_expanded_and_keyboards():
         expanded=True,
         can_mute_employer=True,
     )
-    assert kb_expanded.inline_keyboard[0][0].text == "◀️ Свернуть"
+    assert len(kb_expanded.inline_keyboard) == 3
+    assert [b.text for b in kb_expanded.inline_keyboard[0]] == ["🔗 Откликнуться"]
+    assert [b.text for b in kb_expanded.inline_keyboard[1]] == ["◀️ Свернуть", "🚩 Пожаловаться"]
+    assert [b.text for b in kb_expanded.inline_keyboard[2]] == ["🔕 Не уведомлять от компании"]
 
     # @channel employer cannot be muted via company button
     tg_vac = _make_sample_vacancy(source="tg", employer_name="@remote_jobs")
@@ -105,10 +121,11 @@ def test_dm_card_compact_vs_expanded_and_keyboards():
         delivery_id=10,
         vacancy_id=42,
         url=vac.url,
-        expanded=False,
+        expanded=True,
         can_mute_employer=can_mute_employer(tg_vac),
     )
-    assert [b.text for b in kb_no_mute.inline_keyboard[1]] == ["🚩 Развод / Звонки"]
+    assert len(kb_no_mute.inline_keyboard) == 2
+    assert [b.text for b in kb_no_mute.inline_keyboard[1]] == ["◀️ Свернуть", "🚩 Пожаловаться"]
 
 
 def test_vac_card_callbacks_expand_collapse_and_mute_emp():
@@ -136,8 +153,11 @@ def test_vac_card_callbacks_expand_collapse_and_mute_emp():
             )
             msg.edit_text.assert_awaited_once()
             expanded_text = msg.edit_text.call_args.args[0]
-            assert "📋 Описание и условия:" in expanded_text
-            assert msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "◀️ Свернуть"
+            assert "<b>Описание</b>" in expanded_text
+            assert "<blockquote expandable>" in expanded_text
+            exp_kb = msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
+            assert exp_kb[0][0].text == "🔗 Откликнуться"
+            assert exp_kb[1][0].text == "◀️ Свернуть"
 
             # 2. collapse
             msg.edit_text.reset_mock()
@@ -146,8 +166,9 @@ def test_vac_card_callbacks_expand_collapse_and_mute_emp():
             )
             msg.edit_text.assert_awaited_once()
             compact_text = msg.edit_text.call_args.args[0]
-            assert "📋 Описание и условия:" not in compact_text
-            assert msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "📖 Подробнее"
+            assert "<b>Описание</b>" not in compact_text
+            assert "🔔 <b>Новая вакансия</b>" in compact_text
+            assert msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "💼 Открыть вакансию"
 
             # 3. mute_emp
             cb.answer.reset_mock()
@@ -316,3 +337,181 @@ def test_inmemory_fl_seen_hashes_persistence_and_trim():
         assert len(trimmed) == 2
 
     asyncio.run(_run())
+
+
+def test_storage_work_format_ids_and_list_recent_external_ids():
+    # Verify PostgresVacancyStorage._row_to_vacancy restores work_format_ids
+    fake_row = {
+        "source": "habr",
+        "external_id": "habr_101",
+        "content_hash": "ch_101",
+        "title": "Python Junior",
+        "employer_id": "e1",
+        "employer_name": "Acme",
+        "salary_from": 80_000,
+        "salary_to": 100_000,
+        "currency": "RUR",
+        "city_or_region": "Москва",
+        "url": "https://career.habr.com/vacancies/101",
+        "description_clean": "Удалённая работа.",
+        "categories": ["it"],
+        "work_format_ids": ["REMOTE"],
+        "published_at": datetime.now(timezone.utc),
+        "has_calls": False,
+        "has_sales": False,
+        "is_courier_or_field": False,
+        "bait_score": 0,
+        "bait_verdict": "clean",
+        "bait_reasons": "[]",
+        "llm_checked": False,
+        "experience_level": "junior",
+        "no_experience_ok": False,
+        "requires_portfolio": False,
+        "quality_score": 60,
+        "quality_highlights": "[]",
+        "summary_clean": "",
+    }
+    restored = PostgresVacancyStorage._row_to_vacancy(fake_row)
+    assert restored.work_format_ids == ["REMOTE"]
+
+    async def _run():
+        storage = InMemoryVacancyStorage()
+        await storage.init()
+        v1 = _make_sample_vacancy(source="habr", external_id="h1", content_hash="c1", work_format_ids=["REMOTE"])
+        v2 = _make_sample_vacancy(source="habr", external_id="h2", content_hash="c2", work_format_ids=["HYBRID"])
+        v3 = _make_sample_vacancy(source="tg", external_id="t1", content_hash="c3", work_format_ids=["REMOTE"])
+        await storage.save_vacancies_returning([v1, v2, v3])
+
+        # Tie-breaker id DESC: h2 must come before h1 when saved in same timestamp
+        recent_habr = await storage.list_recent_vacancies(limit=10, source="habr")
+        assert [v.external_id for v in recent_habr] == ["h2", "h1"]
+        assert recent_habr[0].work_format_ids == ["HYBRID"]
+        assert recent_habr[1].work_format_ids == ["REMOTE"]
+
+        habr_ids = await storage.list_recent_external_ids("habr", limit=1)
+        assert habr_ids == {"h2"}
+        all_habr_ids = await storage.list_recent_external_ids("habr", limit=10)
+        assert all_habr_ids == {"h1", "h2"}
+        tg_ids = await storage.list_recent_external_ids("tg", limit=10)
+        assert tg_ids == {"t1"}
+
+    asyncio.run(_run())
+
+
+def test_llm_daily_quota_not_consumed_on_http_error_and_consumed_on_200():
+    LLM_DAILY_QUOTA.reset()
+    vac = _make_sample_vacancy()
+    seen_payloads = []
+
+    def _handler_500(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(request.read())
+        return httpx.Response(500, json={"error": "server error"})
+
+    def _handler_429(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": "rate limited"})
+
+    def _handler_200(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"is_bait_and_switch": false, "is_real_remote": true, "short_reason": "ok"}'
+                        },
+                    }
+                ]
+            },
+        )
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_500)) as c500:
+            res500 = await evaluate_gray_zone_with_llm(vac, c500, "k", "https://api.test/v1", "m")
+            assert res500 is None
+            assert LLM_DAILY_QUOTA.current_count() == 0
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_429)) as c429:
+            res429 = await evaluate_gray_zone_with_llm(vac, c429, "k", "https://api.test/v1", "m")
+            assert res429 is None
+            assert LLM_DAILY_QUOTA.current_count() == 0
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_200)) as c200:
+            res200 = await evaluate_gray_zone_with_llm(vac, c200, "k", "https://api.test/v1", "m")
+            assert res200 is not None
+            assert res200["is_real_remote"] is True
+            assert LLM_DAILY_QUOTA.current_count() == 1
+
+    try:
+        asyncio.run(_run())
+        assert b'"max_tokens":1200' in seen_payloads[0].replace(b" ", b"")
+    finally:
+        LLM_DAILY_QUOTA.reset()
+
+
+def test_no_experience_only_allows_junior_without_portfolio_and_blocks_middle_plus():
+    user = VacUser(telegram_id=1, access_status="approved", is_active=True)
+    uf = VacUserFilter(user_id=1, no_experience_only=True, strict_remote_only=True)
+
+    v_junior = _make_sample_vacancy(
+        experience_level="junior",
+        no_experience_ok=False,
+        requires_portfolio=False,
+    )
+    v_junior_port = _make_sample_vacancy(
+        experience_level="junior",
+        no_experience_ok=False,
+        requires_portfolio=True,
+    )
+    v_middle = _make_sample_vacancy(
+        experience_level="middle_plus",
+        no_experience_ok=False,
+        requires_portfolio=False,
+    )
+    v_unknown = _make_sample_vacancy(
+        experience_level="unknown",
+        no_experience_ok=False,
+        requires_portfolio=False,
+    )
+
+    assert match_vacancy_for_user(v_junior, user, uf) is True
+    assert match_vacancy_for_user(v_junior_port, user, uf) is False
+    assert match_vacancy_for_user(v_middle, user, uf) is False
+    assert match_vacancy_for_user(v_unknown, user, uf) is False
+
+
+def test_quality_score_applies_usd_eur_salary_bonus():
+    v_no_sal = _make_sample_vacancy(
+        salary_from=None,
+        salary_to=None,
+        currency="USD",
+        description_clean="Удалённая работа в чате без звонков. Оформление по ТК РФ, понятный график 5/2.",
+    )
+    v_usd = _make_sample_vacancy(
+        salary_from=1000,
+        salary_to=1500,
+        currency="USD",
+        description_clean="Удалённая работа в чате без звонков. Оформление по ТК РФ, понятный график 5/2.",
+    )
+    q_no_sal = assess_vacancy_quality(v_no_sal)
+    q_usd = assess_vacancy_quality(v_usd)
+    assert q_usd.quality_score >= q_no_sal.quality_score + 20
+
+
+def test_jobs_grid_menus_and_blockquote_summary():
+    user = VacUser(telegram_id=1, access_status="approved", is_active=True)
+    uf = VacUserFilter(user_id=1, categories=["it", "support_chat"])
+
+    summary = _format_approved_summary(user, uf)
+    assert "<blockquote>" in summary
+    assert "</blockquote>" in summary
+
+    kb = _build_settings_main_keyboard(user)
+    assert len(kb.inline_keyboard) == 5
+    assert [len(row) for row in kb.inline_keyboard] == [2, 2, 2, 1, 1]
+    assert kb.inline_keyboard[3][0].text == "🔍 Свежие подходящие"
+    assert kb.inline_keyboard[4][0].text == "⏸ Пауза рассылки"
+
+    _, cats_kb = _build_categories_menu(uf)
+    assert all(len(row) <= 2 for row in cats_kb.inline_keyboard[:-1])
+    assert [b.text for b in cats_kb.inline_keyboard[-1]] == ["◀️ Главное меню"]

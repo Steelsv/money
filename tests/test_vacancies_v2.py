@@ -277,20 +277,25 @@ def test_matcher_no_experience_only_and_min_quality_score():
     assert match_vacancy_for_user(v_senior, user, f_no_exp) is False
 
 
-# 6. Redesigned DM card with <blockquote>
+# 6. Redesigned v2.2 DM card (compact alert + expanded <blockquote expandable>)
 def test_dm_card_blockquote_and_quality_badge():
     v = _make_vac(
         no_experience_ok=True,
         requires_portfolio=False,
         quality_score=85,
         quality_highlights=["без опыта", "обучение с нуля"],
+        description_clean="Ответы в чате без звонков, официальное оформление <OK>.",
         summary_clean="Ответы в чате без звонков, официальное оформление <OK>.",
     )
-    text = build_vacancy_dm_text(v)
-    assert "<blockquote>Ответы в чате без звонков, официальное оформление &lt;OK&gt;.</blockquote>" in text
-    assert "⭐ <b>Отличное предложение (85/100)</b>" in text
-    assert "🎓 Без опыта и портфолио" in text
-    assert "💬 Подтверждено без звонков" in text
+    compact = build_vacancy_dm_text(v, expanded=False)
+    assert "🔔 <b>Новая вакансия</b>" in compact
+    assert "🔥 Топ-предложение (85/100)" in compact
+    assert "Без опыта" in compact
+
+    expanded = build_vacancy_dm_text(v, expanded=True)
+    assert "<blockquote expandable>Ответы в чате без звонков, официальное оформление &lt;OK&gt;.</blockquote>" in expanded
+    assert "<b>Условия и проверка:</b>" in expanded
+    assert "без звонков" in expanded
 
 
 # 7. Router quality menu, no_experience_only toggle & /vac_purge_old

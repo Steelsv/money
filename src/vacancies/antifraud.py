@@ -481,7 +481,7 @@ async def evaluate_gray_zone_with_llm(
     payload = {
         "model": model,
         "temperature": 0,
-        "max_tokens": 500,
+        "max_tokens": 1200,
         "messages": [
             {"role": "system", "content": _LLM_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
@@ -501,13 +501,25 @@ async def evaluate_gray_zone_with_llm(
         if resp.status_code != 200:
             logger.warning(f"[antifraud] LLM HTTP {resp.status_code} for {vacancy.external_id}")
             return None
+        LLM_DAILY_QUOTA.consume()
         data = resp.json()
         choices = data.get("choices") or []
         if not choices:
+            logger.warning(f"[antifraud] LLM returned empty choices for {vacancy.external_id}")
             return None
+        finish_reason = choices[0].get("finish_reason")
+        if finish_reason == "length":
+            logger.warning(
+                f"[antifraud] LLM response truncated (finish_reason=length) for {vacancy.external_id}"
+            )
         message = choices[0].get("message") or {}
         content = message.get("content") or ""
-        return _extract_json_object(str(content))
+        parsed = _extract_json_object(str(content))
+        if parsed is None:
+            logger.warning(
+                f"[antifraud] LLM returned unparseable JSON (finish_reason={finish_reason}) for {vacancy.external_id}"
+            )
+        return parsed
     except Exception as e:
         logger.warning(f"[antifraud] LLM arbitration failed for {vacancy.external_id}: {e}")
         return None
@@ -589,7 +601,6 @@ async def evaluate_vacancy_antifraud(
     )
 
     if should_call_llm:
-        LLM_DAILY_QUOTA.consume()
         llm_res = await evaluate_gray_zone_with_llm(
             vacancy=vacancy,
             client=client,

@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS vac_vacancies (
     url TEXT NOT NULL,
     description_clean TEXT NOT NULL,
     categories TEXT[] NOT NULL DEFAULT '{}',
+    work_format_ids TEXT[] NOT NULL DEFAULT '{}',
     has_calls BOOLEAN NOT NULL DEFAULT FALSE,
     has_sales BOOLEAN NOT NULL DEFAULT FALSE,
     is_courier_or_field BOOLEAN NOT NULL DEFAULT FALSE,
@@ -125,6 +126,7 @@ ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS requires_portfolio BOOLEAN NO
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS quality_score SMALLINT NOT NULL DEFAULT 0;
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS quality_highlights JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS summary_clean TEXT NOT NULL DEFAULT '';
+ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS work_format_ids TEXT[] NOT NULL DEFAULT '{}';
 
 -- Persistent freelance radar seen hashes (survives Render ephemeral disk redeploys)
 CREATE TABLE IF NOT EXISTS fl_seen_hashes (
