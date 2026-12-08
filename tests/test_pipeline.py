@@ -1954,20 +1954,78 @@ def test_reddit_freelance_filters():
     assert is_reddit_client_post("Seeking Telegram bot dev", "freelance_forhire")
     assert not is_reddit_client_post("Python discussion about asyncio", "forhire")
 
-    # PythonJobs: allow all except [For Hire] / [Offer]
-    assert is_reddit_client_post("Remote Python / FastAPI contractor needed", "PythonJobs")
+    # PythonJobs: no exception — must also have explicit hiring intent and not ForHire
+    assert is_reddit_client_post("Seeking Remote Python / FastAPI contractor", "PythonJobs")
     assert is_reddit_client_post("[Hiring] LLM RAG engineer", "PythonJobs")
     assert not is_reddit_client_post("[For Hire] Python developer looking for work", "PythonJobs")
+    assert not is_reddit_client_post("[ForHire] [FullRemote] Python scripts & automation", "PythonJobs")
+    assert not is_reddit_client_post("Can I do my dsa in python?", "PythonJobs")
 
-    # 2. Stack whitelist: IT/automation passes, design/video/copywriting rejected
+    # 2. Stack whitelist: IT/automation passes, design/video/copywriting & substring false positives rejected
     assert matches_reddit_stack_whitelist("[Hiring] Python Telegram bot", "")
     assert matches_reddit_stack_whitelist("[Task] Need data scraping", "Use Playwright or Selenium")
     assert matches_reddit_stack_whitelist("[Hiring] Automate Excel & Google Sheets", "")
     assert matches_reddit_stack_whitelist("[Hiring] Build FastAPI webhook + LLM RAG", "")
 
+    assert not matches_reddit_stack_whitelist("[Hiring] Chatters - Weekly Pay", "Training Provided, paid daily")
+    assert not matches_reddit_stack_whitelist("[Hiring] About both email lists", "Wait for reply")
     assert not matches_reddit_stack_whitelist("[Hiring] Logo design and branding", "Need Figma and Illustrator expert")
     assert not matches_reddit_stack_whitelist("[Task] Video editing for YouTube", "Paid daily, rapid delivery, both short and long form")
     assert not matches_reddit_stack_whitelist("[Hiring] SEO copywriter", "Write 5 paragraphs about travel")
+
+
+def test_reddit_production_noise_regressions():
+    """Verify real production noise cases ([ForHire], DSA question, Chatters/Training, [removed]) are rejected."""
+    from src.scraper import _parse_reddit_posts
+
+    posts = [
+        {
+            "id": "n1",
+            "subreddit": "PythonJobs",
+            "author": "dev_spam",
+            "title": "[ForHire] [FullRemote] Python scripts and automation",
+            "selftext": "I am available for freelance Python work.",
+            "permalink": "/r/PythonJobs/comments/n1/forhire/",
+        },
+        {
+            "id": "n2",
+            "subreddit": "PythonJobs",
+            "author": "student1",
+            "title": "Can I do my dsa in python?",
+            "selftext": "Preparing for interviews, wondering about Python.",
+            "permalink": "/r/PythonJobs/comments/n2/dsa/",
+        },
+        {
+            "id": "n3",
+            "subreddit": "forhire",
+            "author": "ofm_agency",
+            "title": "[Hiring] Chatters - Weekly Pay",
+            "selftext": "Training Provided. OnlyFans chatters needed.",
+            "permalink": "/r/forhire/comments/n3/chatters/",
+        },
+        {
+            "id": "n4",
+            "subreddit": "slavelabour",
+            "author": "ghost",
+            "title": "[Hiring] AI training specialist needed",
+            "selftext": "[removed]",
+            "permalink": "/r/slavelabour/comments/n4/removed/",
+        },
+        {
+            "id": "ok1",
+            "subreddit": "forhire",
+            "author": "real_client",
+            "title": "[Hiring] Need a Python Telegram bot developer ($150)",
+            "selftext": "Looking for someone to build an aiogram webhook bot.",
+            "permalink": "/r/forhire/comments/ok1/tg_bot/",
+        },
+    ]
+
+    parsed = _parse_reddit_posts(posts)
+    assert len(parsed) == 1
+    assert parsed[0]["title"] == "[Hiring] Need a Python Telegram bot developer ($150)"
+    assert parsed[0]["author"] == "u/real_client"
+    assert parsed[0]["budget"] == "$150"
 
 
 def test_reddit_freelance_rss_parsing_card_and_resilience(tmp_path, monkeypatch):

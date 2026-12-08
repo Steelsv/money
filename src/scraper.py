@@ -107,9 +107,32 @@ REDDIT_FREELANCE_SUBREDDITS = (
     "DoneDirtCheap",
     "PythonJobs",
     "freelance_forhire",
+    "hireaprogrammer",
+    "Jobs4Bitcoins",
 )
 REDDIT_USER_AGENT = settings.REDDIT_USER_AGENT
 _REDDIT_OAUTH_CACHE: Dict[str, Any] = {"token": None, "expires_at": 0.0}
+REDDIT_FOR_HIRE_PATTERNS = (
+    r"\bfor\s*[-_]?\s*hire\b",
+    r"\[for\s*hire\]",
+    r"\[offer\]",
+    r"\[forhire\]",
+    r"\bnot\s+hiring\b",
+    r"\bi\s+am\s+available\s+for\b",
+    r"\bi['’]?m\s+available\s+for\b",
+    r"\bavailable\s+for\s+freelance\b",
+    r"\bhire\s+me\b",
+)
+REDDIT_HIRING_INTENT_PATTERNS = (
+    r"\[hiring\]",
+    r"\[task\]",
+    r"\bhiring\b",
+    r"\blooking\s+for\b",
+    r"\bneed\s+(?:a|an|someone|help)\b",
+    r"\bseeking\b",
+    r"\bwant\s+to\s+hire\b",
+    r"\bpaying\b",
+)
 REDDIT_STACK_WHITELIST_PATTERNS = (
     r"\bpython\b",
     r"\bbots?\b",
@@ -117,39 +140,54 @@ REDDIT_STACK_WHITELIST_PATTERNS = (
     r"\btelethon\b",
     r"\baiogram\b",
     r"\bdiscord\b",
-    r"\bscrap\w*",
-    r"\bpars\w*",
-    r"\bautomat\w*",
+    r"\bscrap(?:er|ing|e)\b",
+    r"\bpars(?:er|ing)\b",
+    r"\bautomat(?:ion|e)\b",
     r"\bapis?\b",
     r"\bai\b",
     r"\bllms?\b",
     r"\bgpt\b",
     r"\bopenai\b",
     r"\bclaude\b",
-    r"\bscripts?\b",
+    r"\bscript(?:ing|s)?\b",
     r"\bfastapi\b",
     r"\bplaywright\b",
     r"\bselenium\b",
     r"\bn8n\b",
     r"\bmake\.com\b",
+    r"\bzapier\b",
     r"\bbackend\b",
     r"\breact\b",
     r"\btypescript\b",
+    r"\bwebhooks?\b",
+    r"\bcrawler\b",
     r"\bgemini\b",
     r"\brag\b",
     r"\bexcel\b",
     r"\bgoogle\s+sheets\b",
-    r"\bwebhooks?\b",
 )
-REDDIT_STOP_WORDS = (
-    "logo",
-    "thumbnail",
-    "video edit",
-    "tiktok",
-    "essay",
-    "homework",
-    "assignment",
-    "tutor",
+REDDIT_STOP_WORD_PATTERNS = (
+    r"\blogo\b",
+    r"\bthumbnail\b",
+    r"\bvideo\s+edit(?:ing|or)?\b",
+    r"\btiktok\b",
+    r"\bessay\b",
+    r"\bhomework\b",
+    r"\bassignment\b",
+    r"\btutor\b",
+    r"\bchatters?\b",
+    r"\bonlyfans\b",
+    r"\bofm\b",
+    r"\bcold\s+call(?:ing|er)?\b",
+    r"\bappointment\s+setter\b",
+    r"\bvirtual\s+assistant\b",
+    r"\bdata\s+entry\b",
+    r"\bmicro1\b",
+    r"\boutlier\b",
+    r"\bdataannotation\b",
+    r"\bscale\s+ai\b",
+    r"\bmercor\b",
+    r"\bai\s+train(?:ing|er)\b",
 )
 
 RU_VIBECODE_KEYWORDS = [
@@ -272,11 +310,11 @@ def extract_ru_budget(text: str) -> Optional[str]:
 
 
 def has_reddit_stop_words(title: str, text: str = "") -> bool:
-    """Case-insensitive check for radar and Reddit-specific stop words."""
+    """Case-insensitive word-boundary check for radar and Reddit-specific stop words."""
     if has_radar_stop_words(title, text):
         return True
     combined = f"{title} {text}".lower()
-    return any(stop_word in combined for stop_word in REDDIT_STOP_WORDS)
+    return any(re.search(pat, combined, re.IGNORECASE) for pat in REDDIT_STOP_WORD_PATTERNS)
 
 
 def extract_bounty_amount(text: str) -> Optional[str]:
@@ -1145,28 +1183,16 @@ async def fetch_telegram_public_channels(
     return leads
 
 
-def is_reddit_client_post(title: str, subreddit: str) -> bool:
-    """Allow only client/hiring posts; strictly reject competitor [For Hire] / [Offer] / For Hire posts."""
+def is_reddit_client_post(title: str, subreddit: str = "", text: str = "") -> bool:
+    """Allow only client/hiring posts across all subreddits; strictly reject [ForHire]/[For Hire]/[Offer] posts."""
     if not title:
         return False
-    title_lower = title.lower()
-    sub_lower = subreddit.lower().removeprefix("r/")
-
-    if "[for hire]" in title_lower or "[offer]" in title_lower or re.search(r"\bfor\s+hire\b", title_lower):
+    check_for_hire = f"{title} {text[:400]}".lower()
+    if any(re.search(pat, check_for_hire, re.IGNORECASE) for pat in REDDIT_FOR_HIRE_PATTERNS):
         return False
 
-    if sub_lower == "pythonjobs":
-        return True
-
-    intent_patterns = (
-        r"\[hiring\]",
-        r"\[task\]",
-        r"\blooking\s+for\b",
-        r"\bneed\s+a\b",
-        r"\bhiring\b",
-        r"\bseeking\b",
-    )
-    return any(re.search(pat, title_lower) for pat in intent_patterns)
+    combined = f"{title} {text}".lower()
+    return any(re.search(pat, combined, re.IGNORECASE) for pat in REDDIT_HIRING_INTENT_PATTERNS)
 
 
 def matches_reddit_stack_whitelist(title: str, text: str = "") -> bool:
@@ -1195,19 +1221,24 @@ def _parse_reddit_posts(
         else:
             post_url = str(post.get("url") or "").strip()
 
-        if not title or not post_url or not sub_clean:
-            continue
-        if not is_reddit_client_post(title, sub_clean):
+        raw_selftext = str(post.get("selftext") or "").strip()
+        if raw_selftext.lower() in {"[removed]", "[deleted]"}:
             continue
 
-        clean_body = clean_html(str(post.get("selftext") or ""))
+        author_raw = str(post.get("author") or "").strip().removeprefix("u/").removeprefix("/u/")
+        if author_raw.lower() in {"[deleted]", "[removed]", "automoderator"}:
+            continue
+        author = f"u/{author_raw}" if author_raw else ""
+
+        clean_body = clean_html(raw_selftext)
+        if not title or not post_url or not sub_clean:
+            continue
+        if not is_reddit_client_post(title, sub_clean, clean_body):
+            continue
         if has_reddit_stop_words(title, clean_body):
             continue
         if not matches_reddit_stack_whitelist(title, clean_body):
             continue
-
-        author_raw = str(post.get("author") or "").strip().removeprefix("u/").removeprefix("/u/")
-        author = f"u/{author_raw}" if author_raw and author_raw not in {"[deleted]", "[removed]", "AutoModerator"} else ""
         budget = extract_bounty_amount(f"{title} {clean_body}") or "Negotiable ($)"
         matched_stack = detect_stack(title, clean_body)
         leads.append({
