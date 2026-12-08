@@ -13,7 +13,11 @@ from src.vacancies.antifraud import evaluate_vacancy_antifraud
 from src.vacancies.dispatcher import dispatch_pending_deliveries
 from src.vacancies.matcher import match_vacancies_fanout
 from src.vacancies.models import NormalizedVacancy
-from src.vacancies.sources import fetch_hh_remote_vacancies, fetch_tg_job_channels
+from src.vacancies.sources import (
+    fetch_habr_remote_vacancies,
+    fetch_hh_remote_vacancies,
+    fetch_tg_job_channels,
+)
 from src.vacancies.storage import VacancyStorage, get_vacancy_storage
 
 logger = logging.getLogger(__name__)
@@ -23,7 +27,9 @@ VACANCY_STATS: Dict[str, Any] = {
     "last_dispatch_at": None,
     "cycles_total": 0,
     "hh_raw": 0,
+    "hh_status": "ok",
     "tg_raw": 0,
+    "habr_raw": 0,
     "saved_new": 0,
     "clean": 0,
     "suspect": 0,
@@ -58,7 +64,7 @@ async def run_vacancy_ingest_cycle(
     *,
     client: Optional[httpx.AsyncClient] = None,
     hh_user_agent: str = "",
-    hh_access_token: str = "",
+    hh_access_token: Optional[str] = None,
     tg_channels: Sequence[str] = (),
     llm_api_key: str = "",
     llm_base_url: str = "",
@@ -67,7 +73,7 @@ async def run_vacancy_ingest_cycle(
     max_details: int = 20,
     detail_delay_sec: float = 0.35,
 ) -> Dict[str, Any]:
-    """Fetch new vacancies from HH & TG, run antifraud, save all, and enqueue clean matches."""
+    """Fetch new vacancies from HH, Habr & TG, run antifraud, save all, and enqueue clean matches."""
     user_agent = hh_user_agent or settings.HH_USER_AGENT
     blocked_employer_ids = await storage.get_blocked_employer_ids()
     blocked_tg_rules = await storage.list_blocklist_rules(rule_type="tg_channel")
@@ -79,40 +85,70 @@ async def run_vacancy_ingest_cycle(
     recent_tg = await storage.list_recent_vacancies(limit=500, source="tg")
     known_tg_ids = {v.external_id for v in recent_tg}
 
+    recent_habr = await storage.list_recent_vacancies(limit=500, source="habr")
+    known_habr_ids = {v.external_id for v in recent_habr}
+
     hh_stats: Dict[str, Any] = {}
     tg_stats: Dict[str, Any] = {}
+    habr_stats: Dict[str, Any] = {}
     cycle_errors: List[str] = []
     fetched: List[NormalizedVacancy] = []
+
+    skip_hh = (
+        (hh_access_token is not None and not hh_access_token.strip())
+        or (hh_access_token is None and client is None)
+    )
+    hh_status = "skipped (no token)" if skip_hh else "ok"
 
     owns_client = client is None
     http_client = client if client is not None else httpx.AsyncClient(timeout=15.0)
     try:
-        # 1. Fetch from api.hh.ru
-        try:
-            hh_items = await fetch_hh_remote_vacancies(
-                client=http_client,
-                user_agent=user_agent,
-                access_token=hh_access_token,
-                per_page=per_page,
-                known_external_ids=known_hh_ids,
-                blocked_employer_ids=blocked_employer_ids,
-                max_details=max_details,
-                detail_delay_sec=detail_delay_sec,
-                stats_out=hh_stats,
-            )
-            if hh_items:
-                extra_known_hh = await storage.get_known_external_ids(
-                    "hh", [v.external_id for v in hh_items]
+        # 1. Fetch from api.hh.ru (skip silently when no OAuth token configured)
+        if not skip_hh:
+            try:
+                hh_items = await fetch_hh_remote_vacancies(
+                    client=http_client,
+                    user_agent=user_agent,
+                    access_token=hh_access_token or "",
+                    per_page=per_page,
+                    known_external_ids=known_hh_ids,
+                    blocked_employer_ids=blocked_employer_ids,
+                    max_details=max_details,
+                    detail_delay_sec=detail_delay_sec,
+                    stats_out=hh_stats,
                 )
-                fetched.extend(v for v in hh_items if v.external_id not in extra_known_hh)
-            for err in hh_stats.get("errors") or []:
-                cycle_errors.append(f"hh: {err}")
+                if hh_items:
+                    extra_known_hh = await storage.get_known_external_ids(
+                        "hh", [v.external_id for v in hh_items]
+                    )
+                    fetched.extend(v for v in hh_items if v.external_id not in extra_known_hh)
+                for err in hh_stats.get("errors") or []:
+                    cycle_errors.append(f"hh: {err}")
+            except Exception as exc:
+                msg = f"hh fetch error: {exc}"
+                logger.warning(f"[vacancies] {msg}")
+                cycle_errors.append(msg)
+
+        # 2. Fetch from Habr Career RSS
+        try:
+            habr_items = await fetch_habr_remote_vacancies(
+                client=http_client,
+                known_external_ids=known_habr_ids,
+                stats_out=habr_stats,
+            )
+            if habr_items:
+                extra_known_habr = await storage.get_known_external_ids(
+                    "habr", [v.external_id for v in habr_items]
+                )
+                fetched.extend(v for v in habr_items if v.external_id not in extra_known_habr)
+            for err in habr_stats.get("errors") or []:
+                cycle_errors.append(f"habr: {err}")
         except Exception as exc:
-            msg = f"hh fetch error: {exc}"
+            msg = f"habr fetch error: {exc}"
             logger.warning(f"[vacancies] {msg}")
             cycle_errors.append(msg)
 
-        # 2. Fetch from Telegram job channels
+        # 3. Fetch from Telegram job channels
         active_tg_channels = [
             c.strip().lstrip("@")
             for c in tg_channels
@@ -184,11 +220,14 @@ async def run_vacancy_ingest_cycle(
     now_utc = datetime.now(timezone.utc)
     hh_raw = int(hh_stats.get("raw_count", 0))
     tg_raw = int(tg_stats.get("raw_count", 0))
+    habr_raw = int(habr_stats.get("raw_count", 0))
 
     VACANCY_STATS["last_ingest_at"] = now_utc
     VACANCY_STATS["cycles_total"] = int(VACANCY_STATS.get("cycles_total", 0)) + 1
     VACANCY_STATS["hh_raw"] = int(VACANCY_STATS.get("hh_raw", 0)) + hh_raw
+    VACANCY_STATS["hh_status"] = hh_status
     VACANCY_STATS["tg_raw"] = int(VACANCY_STATS.get("tg_raw", 0)) + tg_raw
+    VACANCY_STATS["habr_raw"] = int(VACANCY_STATS.get("habr_raw", 0)) + habr_raw
     VACANCY_STATS["saved_new"] = int(VACANCY_STATS.get("saved_new", 0)) + saved_new
     VACANCY_STATS["clean"] = int(VACANCY_STATS.get("clean", 0)) + clean_cnt
     VACANCY_STATS["suspect"] = int(VACANCY_STATS.get("suspect", 0)) + suspect_cnt
@@ -200,7 +239,9 @@ async def run_vacancy_ingest_cycle(
 
     return {
         "hh_raw": hh_raw,
+        "hh_status": hh_status,
         "tg_raw": tg_raw,
+        "habr_raw": habr_raw,
         "fetched": len(fetched),
         "saved_new": saved_new,
         "clean": clean_cnt,
@@ -236,6 +277,7 @@ async def vacancy_ingest_loop(bot: Bot) -> None:
                 )
                 logger.info(
                     "[vacancies] Ingest cycle done: "
+                    f"hh={summary['hh_status']} habr_raw={summary['habr_raw']} tg_raw={summary['tg_raw']} "
                     f"new={summary['saved_new']} clean={summary['clean']} "
                     f"suspect={summary['suspect']} rejected={summary['rejected']} "
                     f"enqueued={summary['enqueued']}"

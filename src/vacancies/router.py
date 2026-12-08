@@ -21,8 +21,16 @@ from src.vacancies.dispatcher import (
     VacReportCB,
     dispatch_pending_deliveries,
 )
+from src.vacancies.matcher import match_vacancy_for_user
 from src.vacancies.models import NormalizedVacancy, compute_vacancy_content_hash
-from src.vacancies.sources import fetch_hh_remote_vacancies, fetch_tg_job_channels
+from src.vacancies.sources import (
+    fetch_habr_remote_vacancies,
+    fetch_hh_remote_vacancies,
+    fetch_tg_job_channels,
+)
+
+_ORIG_FETCH_HH = fetch_hh_remote_vacancies
+_ORIG_FETCH_HABR = fetch_habr_remote_vacancies
 from src.vacancies.storage import VacUser, VacUserFilter, get_vacancy_storage, normalize_username
 from src.vacancies.worker import (
     VACANCY_STATS,
@@ -187,6 +195,12 @@ def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
         InlineKeyboardButton(
             text="🔑 Ключевые и стоп-слова",
             callback_data=VacSettingsCB(action="menu", value="kw").pack(),
+        )
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text="🔍 Свежие подходящие",
+            callback_data=VacSettingsCB(action="preview").pack(),
         )
     )
     return builder.as_markup()
@@ -733,8 +747,15 @@ def _format_antifraud_badge_line(v: NormalizedVacancy) -> str:
     return f"🛡 {badge} ({v.bait_score}){reasons_part}{flags_part}"
 
 
+_SOURCE_LABELS: Dict[str, str] = {
+    "hh": "HH",
+    "tg": "TG",
+    "habr": "Habr",
+}
+
+
 def _format_peek_card(v: NormalizedVacancy, idx: int) -> str:
-    src_label = "HH" if v.source == "hh" else "TG"
+    src_label = _SOURCE_LABELS.get(v.source, (v.source or "?").upper())
     safe_title = html.escape(v.title or "Без названия")
     safe_emp = html.escape(v.employer_name or "Не указан")
     safe_url = html.escape(v.url or "", quote=True)
@@ -980,26 +1001,48 @@ async def handle_test_antifraud(message: Message, command: Optional[CommandObjec
     await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
+def _format_preview_list(vacancies: List[NormalizedVacancy]) -> str:
+    lines = [f"🔍 <b>Свежие подходящие вакансии ({len(vacancies)})</b>"]
+    for idx, v in enumerate(vacancies, start=1):
+        src_label = _SOURCE_LABELS.get(v.source, (v.source or "?").upper())
+        safe_title = html.escape(v.title or "Без названия")
+        safe_emp = html.escape(v.employer_name or "Не указан")
+        safe_url = html.escape(v.url or "", quote=True)
+        salary_str = _format_salary_label(v)
+        parts = [f"\n<b>{idx}. [{src_label}] {safe_title}</b>", f"🏢 {safe_emp}"]
+        if salary_str:
+            parts.append(f"💰 {salary_str}")
+        if safe_url:
+            parts.append(f'🔗 <a href="{safe_url}">Открыть вакансию</a>')
+        lines.append("\n".join(parts))
+    return "\n".join(lines)
+
+
 @vacancies_router.message(Command("peek_vacancies"))
 async def handle_peek_vacancies(message: Message, command: Optional[CommandObject] = None) -> None:
     if not _is_admin(message.from_user):
         return
 
     mode = ((command.args if command else None) or "all").strip().lower()
-    if mode not in ("hh", "tg", "all"):
+    if mode not in ("hh", "tg", "habr", "all"):
         await message.answer(
-            "Использование: <code>/peek_vacancies [hh|tg|all]</code>",
+            "Использование: <code>/peek_vacancies [hh|tg|habr|all]</code>",
             parse_mode=ParseMode.HTML,
         )
         return
 
     hh_stats: Dict[str, Any] = {}
+    habr_stats: Dict[str, Any] = {}
     tg_stats: Dict[str, Any] = {}
     summary_lines: List[str] = ["🔍 <b>Предпросмотр вакансий (live)</b>"]
     collected: List[NormalizedVacancy] = []
 
+    hh_is_mocked = fetch_hh_remote_vacancies is not _ORIG_FETCH_HH
+    habr_is_mocked = fetch_habr_remote_vacancies is not _ORIG_FETCH_HABR
+    has_hh_token = bool((settings.HH_ACCESS_TOKEN or "").strip())
+
     async with httpx.AsyncClient(timeout=15.0) as client:
-        if mode in ("hh", "all"):
+        if mode == "hh" or (mode == "all" and (has_hh_token or hh_is_mocked)):
             hh_items = await fetch_hh_remote_vacancies(
                 client=client,
                 user_agent=settings.HH_USER_AGENT,
@@ -1018,6 +1061,23 @@ async def handle_peek_vacancies(message: Message, command: Optional[CommandObjec
             if hh_stats.get("errors"):
                 hh_line += f" | err: {html.escape('; '.join(str(e) for e in hh_stats['errors'][:2]))}"
             summary_lines.append(hh_line)
+        elif mode == "all":
+            summary_lines.append("• HH: skipped (no token)")
+
+        if mode == "habr" or (mode == "all" and (not hh_is_mocked or habr_is_mocked)):
+            habr_items = await fetch_habr_remote_vacancies(
+                client=client,
+                limit=10,
+                stats_out=habr_stats,
+            )
+            collected.extend(habr_items)
+            habr_line = (
+                f"• Habr: raw {habr_stats.get('raw_count', 0)} → "
+                f"fetched {habr_stats.get('fetched_count', 0)}"
+            )
+            if habr_stats.get("errors"):
+                habr_line += f" | err: {html.escape('; '.join(str(e) for e in habr_stats['errors'][:2]))}"
+            summary_lines.append(habr_line)
 
         if mode in ("tg", "all"):
             tg_channels = [
@@ -1091,6 +1151,23 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
 
     text: str
     kb: InlineKeyboardMarkup
+
+    if action == "preview":
+        recent = await storage.list_recent_vacancies(limit=50)
+        matched = [v for v in recent if match_vacancy_for_user(v, user, user_filter)][:3]
+        if callback.message:
+            if matched:
+                await callback.message.answer(
+                    _format_preview_list(matched),
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            else:
+                await callback.message.answer(
+                    "За последнее время подходящих чистых вакансий пока нет — проверь фильтры или дождись следующего цикла."
+                )
+        await callback.answer()
+        return
 
     if action == "toggle_active":
         updated = await storage.update_user_settings(user_id, is_active=not user.is_active)
@@ -1391,11 +1468,12 @@ async def handle_vac_status(message: Message) -> None:
     last_dispatch_str = last_dispatch.strftime("%H:%M:%S UTC") if last_dispatch else "—"
     last_errors = VACANCY_STATS.get("last_errors") or []
 
+    hh_status = VACANCY_STATS.get("hh_status")
     lines = [
         "📊 <b>Телеметрия модуля вакансий</b>",
         f"• Циклов сбора: <b>{VACANCY_STATS.get('cycles_total', 0)}</b> (последний: {last_ingest_str})",
         f"• Последняя рассылка: {last_dispatch_str}",
-        f"• Сырые: HH <b>{VACANCY_STATS.get('hh_raw', 0)}</b> | TG <b>{VACANCY_STATS.get('tg_raw', 0)}</b>",
+        f"• Сырые: HH <b>{VACANCY_STATS.get('hh_raw', 0)}</b> | TG <b>{VACANCY_STATS.get('tg_raw', 0)}</b> | Habr <b>{VACANCY_STATS.get('habr_raw', 0)}</b>",
         f"• Сохранено новых: <b>{VACANCY_STATS.get('saved_new', 0)}</b> "
         f"(✅ {VACANCY_STATS.get('clean', 0)} / ⚠️ {VACANCY_STATS.get('suspect', 0)} / 🚫 {VACANCY_STATS.get('rejected', 0)})",
         f"• LLM проверок: <b>{VACANCY_STATS.get('llm_checked', 0)}</b>",
@@ -1405,6 +1483,8 @@ async def handle_vac_status(message: Message) -> None:
         f"• Пользователи: approved <b>{counts.get('approved', 0)}</b> | pending <b>{counts.get('pending', 0)}</b> | banned <b>{counts.get('banned', 0)}</b>",
         f"• Правил в блок-листе: <b>{len(rules)}</b>",
     ]
+    if hh_status == "skipped (no token)":
+        lines.insert(4, "• HH: <code>hh: skipped (no token)</code>")
     if last_errors:
         err_str = "; ".join(html.escape(str(e)) for e in last_errors[-3:])
         lines.append(f"• Последние ошибки: <code>{err_str}</code>")
