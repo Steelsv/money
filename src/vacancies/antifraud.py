@@ -58,6 +58,16 @@ _COURIER_PATTERNS: Sequence[str] = (
     r"\bпункт\w*\s+выдач\w*",
     r"\bпвз\b",
     r"\bсклад\w*\s+(?:озон|ozon|вайлдберриз|wildberries)",
+    r"\bс\s+выездами\b",
+    r"\bвыезд\w*\s+на\s+(?:показы|сделки|объекты|встречи|адрес\w*)",
+)
+
+_AVITO_SCAM_PATTERNS: Sequence[str] = (
+    r"\bразмещ\w+\s+объявлени\w+\s+на\s+авито",
+    r"\bзашел\s+на\s+авито",
+    r"\bна\s+карте\s+\+",
+    r"\bавито\s+по\s+готов\w+\s+шаблон\w*",
+    r"\bпомощник\w*\s+по\s+размещени\w+\s+объявлени\w*",
 )
 
 _SCAM_PATTERNS: Sequence[str] = (
@@ -82,6 +92,7 @@ _CALLS_PATTERNS: Sequence[str] = (
     r"\bприем\w*\s+звонк\w*",
     r"\bобзвон\w*",
     r"\bколл[-\s]?центр\w*",
+    r"\bcall[-\s]?центр\w*",
     r"\bcall[-\s]?center\b",
     r"\bip[-\s]?телефони\w*",
     r"\bтелефони\w+",
@@ -89,6 +100,10 @@ _CALLS_PATTERNS: Sequence[str] = (
     r"\bтихое\s+(?:помещение|место)\s+для\s+(?:работы|звонков)",
     r"\bконсультирование\s+по\s+телефону",
     r"\bгоряч\w+\s+лини\w*",
+    r"\bвидео[-\s]?аудиосвяз\w*",
+    r"\bаудиосвяз\w*",
+    r"\bголосов\w+\s+(?:связ\w*|звонк\w*|консульт\w*)",
+    r"\bтелефонн\w+\s+(?:переговор\w*|продаж\w*|консульт\w*)",
 )
 
 _SALES_PATTERNS: Sequence[str] = (
@@ -103,6 +118,15 @@ _SALES_PATTERNS: Sequence[str] = (
     r"\bпривлечени\w+\s+клиентов",
     r"\bактивн\w+\s+продаж\w*",
     r"\bтепл\w+\s+продаж\w*",
+    r"\bменеджер\w*\s+по\s+продажам\b",
+    r"\bsales\s+manager\b",
+    r"\bаккаунт[-\s]?менеджер\w*",
+    r"\bотдел\w*\s+продаж\w*",
+    r"\bс\s+продаж[иа]\b",
+    r"%\s*от\s+продаж",
+    r"\bпроводить\s+презентаци\w+\s+продукт\w*",
+    r"\bвыявлять\s+потребност\w+\s+клиент\w*",
+    r"\bобрабатывать\s+входящ\w+\s+заявк\w*",
 )
 
 _TITLE_CHAT_RE = re.compile(r"(?:чат|переписк|текст|без\s+звонков|модератор)")
@@ -110,6 +134,7 @@ _TITLE_VOICE_PATTERNS: Sequence[str] = (
     r"звонк\w*",
     r"телефон\w*",
     r"колл[-\s]?центр\w*",
+    r"call[-\s]?центр\w*",
     r"голос\w*",
     r"call[-\s]?center",
 )
@@ -262,6 +287,11 @@ def analyze_vacancy_heuristics(
         score += 70
         reasons.append("courier_or_field")
 
+    # Avito ad-posting / scam bait
+    if find_affirmative_matches(combined_norm, _AVITO_SCAM_PATTERNS):
+        score += 75
+        reasons.append("avito_scam_bait")
+
     # Scam / MLM / webcam chatter
     if find_affirmative_matches(combined_norm, _SCAM_PATTERNS):
         score += 70
@@ -287,10 +317,20 @@ def analyze_vacancy_heuristics(
 
     # Salary anomaly bait (non-IT entry role with abnormally high RUB salary)
     is_rub = (vacancy.currency or "RUR").upper() in ("RUR", "RUB")
+    is_it_role = bool(_TITLE_IT_ROLE_RE.search(title_norm))
     if (
         is_rub
+        and not is_it_role
+        and re.search(r"\bбез\s+опыта\b", combined_norm)
+        and vacancy.salary_from is not None
+        and vacancy.salary_from >= 300_000
+    ):
+        score += 45
+        reasons.append("salary_anomaly_bait")
+    elif (
+        is_rub
         and _TITLE_ENTRY_ROLE_RE.search(title_norm)
-        and not _TITLE_IT_ROLE_RE.search(title_norm)
+        and not is_it_role
         and (
             (vacancy.salary_to is not None and vacancy.salary_to >= 150_000)
             or (vacancy.salary_from is not None and vacancy.salary_from >= 120_000)

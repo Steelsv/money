@@ -144,18 +144,23 @@ def extract_ru_salary_range(text: str) -> Tuple[Optional[int], Optional[int], st
     return None, None, "RUR"
 
 
+SUPPORT_CHAT_TITLE_PATTERNS: Tuple[str, ...] = (
+    r"чат[\s-]?поддержк\w*",
+    r"специалист\w*\s+(?:по\s+)?техническ\w*\s+поддержк\w*",
+    r"специалист\w*\s+поддержк\w*",
+    r"тех\w*поддержк\w*",
+    r"\bсаппорт\w*",
+    r"\bsupport\b",
+    r"оператор\w*\s+чат\w*",
+)
+
+SUPPORT_CHAT_DESC_PATTERNS: Tuple[str, ...] = (
+    r"поддержк\w*\s+в\s+чат\w*",
+    r"оператор\w*\s+чат\w*",
+    r"отвечать\s+в\s+чат\w*\s+поддержк\w*",
+)
+
 CATEGORY_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
-    (
-        "support_chat",
-        (
-            r"чат[\s-]?поддержк\w*",
-            r"специалист\w*\s+(?:тех\w*\s+)?поддержк\w*",
-            r"тех\w*поддержк\w*",
-            r"\bсаппорт\w*",
-            r"оператор\w*\s+чат\w*",
-            r"клиентск\w*\s+сервис\w*",
-        ),
-    ),
     (
         "moderator",
         (
@@ -183,12 +188,24 @@ CATEGORY_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
             r"\bfrontend\b",
             r"\bbackend\b",
             r"\bdevops\b",
+            r"\bdevsecops\b",
             r"\bqa\b",
             r"\bтестировщик\w*",
             r"\bразработчик\w*",
             r"\bпрограммист\w*",
+            r"\bаналитик\w*",
+            r"\bбизнес[\s-]?аналитик\w*",
             r"аналитик\w*\s+данных",
             r"системн\w*\s+аналитик\w*",
+            r"\bdwh\b",
+            r"\bdata\s+scientist\b",
+            r"\bdata\s+analyst\b",
+            r"архитектор\w*\s+по\b",
+            r"сетев\w+\s+инженер\w*",
+            r"\bai[-\s]?разработчик\w*",
+            r"\bai[-\s]?автоматизатор\w*",
+            r"\b1c\s+developer\b",
+            r"\b1с\s+разработчик\w*",
             r"(?<!\w)1[сc](?!\w)",
         ),
     ),
@@ -200,8 +217,16 @@ CATEGORY_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
             r"\bсмм\b",
             r"\bтаргетолог\w*",
             r"\bмаркетолог\w*",
+            r"\bcrm[-\s]?маркетолог\w*",
             r"\bкопирайтер\w*",
             r"\bseo\b",
+            r"таргетирован\w+\s+реклам\w*",
+            r"интернет[\s-]?реклам\w*",
+            r"медийн\w+\s+реклам\w*",
+            r"\bprogrammatic\b",
+            r"\bdigital[-\s]?стратег\w*",
+            r"\be[-\s]?commerce\b",
+            r"медиапланировани\w*",
         ),
     ),
     (
@@ -219,8 +244,16 @@ CATEGORY_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
 
 def detect_vacancy_categories(title: str, description: str = "") -> List[str]:
     """Classify vacancy into one or more normalized category tags."""
-    combined = f"{title or ''} {description or ''}".lower().replace("ё", "е")
+    title_norm = (title or "").lower().replace("ё", "е")
+    desc_norm = (description or "").lower().replace("ё", "е")
+    combined = f"{title_norm} {desc_norm}"
     matched: List[str] = []
+
+    if any(re.search(pat, title_norm) for pat in SUPPORT_CHAT_TITLE_PATTERNS) or any(
+        re.search(pat, desc_norm) for pat in SUPPORT_CHAT_DESC_PATTERNS
+    ):
+        matched.append("support_chat")
+
     for category, patterns in CATEGORY_PATTERNS:
         for pat in patterns:
             if re.search(pat, combined):

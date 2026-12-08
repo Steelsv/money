@@ -22,10 +22,21 @@ logger = logging.getLogger(__name__)
 HABR_CAREER_RSS_URL = "https://career.habr.com/vacancies/rss?remote=true&currency=RUR&type=all"
 
 _HABR_VACANCY_ID_RE = re.compile(r"/vacancies/(\d+)")
+_HABR_TITLE_WRAP_RE = re.compile(r"^\s*Требуется\s*[«\"]([^»\"]+)[»\"]\s*", re.IGNORECASE)
 _EMPLOYER_FROM_DESC_RE = re.compile(
     r"(?:компания|работодатель)\s*[:—\-]\s*([^\n.;,]{2,80})",
     re.IGNORECASE,
 )
+
+
+def _clean_habr_title(raw_title: str) -> str:
+    title = clean_html(raw_title).strip()
+    m = _HABR_TITLE_WRAP_RE.match(title)
+    if m:
+        role = m.group(1).strip()
+        rest = title[m.end() :].strip()
+        title = f"{role} {rest}".strip() if rest else role
+    return re.sub(r"\s+", " ", title).strip()
 
 
 def _extract_habr_external_id(entry: Any, link: str) -> str:
@@ -128,7 +139,7 @@ async def fetch_habr_remote_vacancies(
             continue
 
         raw_title = str(entry.get("title") or "")
-        title = clean_html(raw_title).strip()
+        title = _clean_habr_title(raw_title)
         if not title:
             continue
 

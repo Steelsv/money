@@ -29,11 +29,36 @@ TG_PROMO_MARKERS = (
     "розыгрыш",
 )
 
+_INVISIBLE_WS_RE = re.compile(r"[\u2800\u200b\u200c\u200d\ufeff\xa0]")
 _LEADING_NOISE_RE = re.compile(r"^[\s🔥⚡💼🚀✅📌📍⭐️🌟💎🎯👉👉🏻👇📢❗‼️•\-–—|/:]+")
+
+_RESUME_PERSON_RE = re.compile(
+    r"👤\s*[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+,\s*\d{2}\s*(?:год|года|лет)\b"
+)
+_RESUME_MARKERS_RE = re.compile(
+    r"(?:#ищуработу|#резюме|📌\s*о\s*себе|\bищу\s+работу\b)",
+    re.IGNORECASE,
+)
+
+_DIGEST_TITLE_RE = re.compile(r"^вакансии\s+(?:в|по|для)\b", re.IGNORECASE)
+_VACANCY_STRUCTURE_RE = re.compile(
+    r"(?:обязанности|требования|условия|график|оплата|зарплата|\bзп\b|"
+    r"ищем|требуется|\bвакансия\b|занятость|формат\s+работы|"
+    r"от\s+\d|до\s+\d|₽|\bруб\w*)",
+    re.IGNORECASE,
+)
+
+_TG_REMOTE_RE = re.compile(
+    r"(?:удален|удалён|remote|из\s+дома|дистанционн|"
+    r"онлайн[-\s]?формат|онлайн\s+в\s+формате|"
+    r"из\s+любого\s+города|полностью\s+удален)",
+    re.IGNORECASE,
+)
 
 
 def _extract_tg_title(text: str) -> str:
-    for line in text.splitlines():
+    normalized = _INVISIBLE_WS_RE.sub(" ", text or "")
+    for line in normalized.splitlines():
         cleaned = line.strip()
         if not cleaned:
             continue
@@ -41,11 +66,12 @@ def _extract_tg_title(text: str) -> str:
         # Strip leading hashtag tokens (e.g. "#вакансия #удаленка Менеджер")
         cleaned = re.sub(r"^(?:#[\wа-яА-ЯёЁ]+\s*)+", "", cleaned).strip()
         cleaned = _LEADING_NOISE_RE.sub("", cleaned).strip()
-        if cleaned and not cleaned.startswith("#"):
-            if len(cleaned) > MAX_TITLE_LEN:
-                return cleaned[: MAX_TITLE_LEN - 3].rstrip() + "..."
-            return cleaned
-    fallback = re.sub(r"\s+", " ", text).strip()
+        if not cleaned or cleaned.startswith("#") or not re.search(r"[a-zA-Zа-яА-ЯёЁ0-9]", cleaned):
+            continue
+        if len(cleaned) > MAX_TITLE_LEN:
+            return cleaned[: MAX_TITLE_LEN - 3].rstrip() + "..."
+        return cleaned
+    fallback = re.sub(r"\s+", " ", normalized).strip()
     if len(fallback) > MAX_TITLE_LEN:
         return fallback[: MAX_TITLE_LEN - 3].rstrip() + "..."
     return fallback
@@ -54,6 +80,29 @@ def _extract_tg_title(text: str) -> str:
 def _is_promo_post(text: str) -> bool:
     lowered = text.lower()
     return any(marker in lowered for marker in TG_PROMO_MARKERS)
+
+
+def _is_resume_post(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_RESUME_MARKERS_RE.search(text) or _RESUME_PERSON_RE.search(text))
+
+
+def _is_editorial_or_digest(text: str, title: Optional[str] = None) -> bool:
+    if not text:
+        return True
+    resolved_title = title if title is not None else _extract_tg_title(text)
+    if _DIGEST_TITLE_RE.search(resolved_title.strip()):
+        return True
+    lowered = text.lower()
+    if (
+        len(re.findall(r"\bподробнее\b", lowered)) >= 3
+        or len(re.findall(r"\bзарплата\s*:", lowered)) >= 3
+    ):
+        return True
+    if not _VACANCY_STRUCTURE_RE.search(text):
+        return True
+    return False
 
 
 async def fetch_tg_job_channels(
@@ -72,6 +121,8 @@ async def fetch_tg_job_channels(
         "skipped_age": 0,
         "skipped_short": 0,
         "skipped_promo": 0,
+        "skipped_resume": 0,
+        "skipped_editorial": 0,
         "errors": [],
     }
     if stats_out is not None:
@@ -118,7 +169,7 @@ async def fetch_tg_job_channels(
 
         for post in parser.posts:
             data_post = (post.get("data_post") or "").strip()
-            raw_text = html.unescape(post.get("text") or "").strip()
+            raw_text = _INVISIBLE_WS_RE.sub(" ", html.unescape(post.get("text") or "")).strip()
             dt_str = (post.get("datetime") or "").strip()
 
             if not data_post or not raw_text or not dt_str:
@@ -148,12 +199,27 @@ async def fetch_tg_job_channels(
                 stats["skipped_promo"] += 1
                 continue
 
+            if _is_resume_post(clean_text):
+                stats["skipped_resume"] += 1
+                continue
+
             title = _extract_tg_title(clean_text)
+            if _is_editorial_or_digest(clean_text, title):
+                stats["skipped_editorial"] += 1
+                continue
+
             employer_name = f"@{channel}"
             salary_from, salary_to, currency = extract_ru_salary_range(clean_text)
             post_url = (post.get("url") or "").strip() or f"https://t.me/{data_post}"
             categories = detect_vacancy_categories(title, clean_text)
             content_hash = compute_vacancy_content_hash(employer_name, title, clean_text)
+
+            if _TG_REMOTE_RE.search(clean_text):
+                work_format_ids = ["REMOTE"]
+                city_or_region = "РФ / Удалённо"
+            else:
+                work_format_ids = ["UNKNOWN"]
+                city_or_region = "Не уточнено"
 
             results.append(
                 NormalizedVacancy(
@@ -166,9 +232,10 @@ async def fetch_tg_job_channels(
                     salary_from=salary_from,
                     salary_to=salary_to,
                     currency=currency,
-                    city_or_region="РФ / Удалённо",
+                    city_or_region=city_or_region,
                     url=post_url,
                     description_clean=clean_text,
+                    work_format_ids=work_format_ids,
                     categories=categories,
                     published_at=post_dt,
                 )

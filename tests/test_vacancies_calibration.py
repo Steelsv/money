@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+
+import httpx
+
+from src.vacancies.antifraud import analyze_vacancy_heuristics
+from src.vacancies.dispatcher import build_vacancy_dm_text
+from src.vacancies.matcher import match_vacancy_for_user
+from src.vacancies.models import NormalizedVacancy, detect_vacancy_categories
+from src.vacancies.sources.habr_career import fetch_habr_remote_vacancies
+from src.vacancies.sources.tg_jobs import (
+    _extract_tg_title,
+    _is_editorial_or_digest,
+    _is_resume_post,
+    fetch_tg_job_channels,
+)
+from src.vacancies.storage import VacUser, VacUserFilter
+
+
+def _make_user() -> VacUser:
+    return VacUser(telegram_id=101, access_status="approved", is_active=True)
+
+
+def _make_tg_html(posts: list[tuple[str, str, str]]) -> str:
+    blocks = []
+    for data_post, dt_iso, text_html in posts:
+        blocks.append(
+            f"""
+            <div class="tgme_widget_message" data-post="{data_post}">
+              <div class="tgme_widget_message_text">{text_html}</div>
+              <a class="tgme_widget_message_date" href="https://t.me/{data_post}">
+                <time datetime="{dt_iso}"></time>
+              </a>
+            </div>
+            """
+        )
+    return "<html><body>" + "\n".join(blocks) + "</body></html>"
+
+
+def test_call_center_operator_detected_and_filtered():
+    vac = NormalizedVacancy(
+        source="hh",
+        external_id="cal-1",
+        content_hash="h1",
+        title="Оператор call-центра",
+        description_clean="Работа из дома по графику 2/2, видео-аудиосвязь с клиентами.",
+        work_format_ids=["REMOTE"],
+        categories=["other"],
+    )
+    res = analyze_vacancy_heuristics(vac)
+    assert res.has_calls is True
+    vac.bait_verdict = res.bait_verdict
+    vac.has_calls = res.has_calls
+    vac.has_sales = res.has_sales
+    vac.is_courier_or_field = res.is_courier_or_field
+
+    user = _make_user()
+    f_no_calls = VacUserFilter(user_id=101, no_calls=True, no_sales=False, strict_remote_only=True)
+    assert match_vacancy_for_user(vac, user, f_no_calls) is False
+
+
+def test_real_estate_sales_field_and_salary_bait_rejected():
+    vac = NormalizedVacancy(
+        source="hh",
+        external_id="cal-2",
+        content_hash="h2",
+        title="Менеджер по продажам новостроек",
+        description_clean=(
+            "От 900 000 ₽ • Без опыта. Работа с выездами на показы и сделки. "
+            "Высокий % от продаж, отдел продаж обучает с нуля."
+        ),
+        salary_from=900_000,
+        currency="RUR",
+        work_format_ids=["REMOTE"],
+    )
+    res = analyze_vacancy_heuristics(vac)
+    assert res.bait_verdict == "rejected"
+    assert res.is_courier_or_field is True
+    assert res.has_sales is True
+    assert "salary_anomaly_bait" in res.bait_reasons
+
+
+def test_honest_course_sales_clean_but_filtered_by_no_sales():
+    vac = NormalizedVacancy(
+        source="hh",
+        external_id="cal-3",
+        content_hash="h3",
+        title="Менеджер по продажам курсов",
+        description_clean=(
+            "Удалённая работа в онлайн-школе: обрабатывать входящие заявки, "
+            "выявлять потребности клиентов и проводить презентацию продукта. "
+            "Оклад + % от продаж."
+        ),
+        salary_from=70_000,
+        salary_to=120_000,
+        currency="RUR",
+        work_format_ids=["REMOTE"],
+        categories=["sales"],
+    )
+    res = analyze_vacancy_heuristics(vac)
+    assert res.bait_verdict == "clean"
+    assert res.has_sales is True
+
+    vac.bait_verdict = res.bait_verdict
+    vac.has_sales = res.has_sales
+    vac.has_calls = res.has_calls
+    vac.is_courier_or_field = res.is_courier_or_field
+
+    user = _make_user()
+    f_no_sales = VacUserFilter(user_id=101, no_calls=False, no_sales=True, strict_remote_only=True)
+    f_allow_sales = VacUserFilter(user_id=101, no_calls=False, no_sales=False, strict_remote_only=True)
+    assert match_vacancy_for_user(vac, user, f_no_sales) is False
+    assert match_vacancy_for_user(vac, user, f_allow_sales) is True
+
+
+def test_avito_scam_bait_rejected():
+    vac = NormalizedVacancy(
+        source="tg",
+        external_id="cal-4",
+        content_hash="h4",
+        title="Подработка онлайн",
+        description_clean=(
+            "Проснулся. Зашел на Авито. На карте +14.000 рублей. "
+            "Нужен помощник по размещению объявлений на Авито по готовым шаблонам."
+        ),
+        work_format_ids=["REMOTE"],
+    )
+    res = analyze_vacancy_heuristics(vac)
+    assert res.bait_verdict == "rejected"
+    assert res.bait_score >= 75
+
+
+def test_sdek_crm_marketer_not_false_positive_courier():
+    title = "CRM-маркетолог"
+    desc = (
+        "Компания СДЕК занимается доставкой посылок по всей стране и миру. "
+        "Ищем CRM-маркетолога в команду e-commerce и интернет-рекламы. "
+        "Полностью удалённый формат работы, оклад 130 000 ₽."
+    )
+    cats = detect_vacancy_categories(title, desc)
+    assert "design_marketing" in cats
+
+    vac = NormalizedVacancy(
+        source="hh",
+        external_id="cal-5",
+        content_hash="h5",
+        title=title,
+        employer_name="СДЕК",
+        description_clean=desc,
+        salary_from=130_000,
+        currency="RUR",
+        work_format_ids=["REMOTE"],
+        categories=cats,
+    )
+    res = analyze_vacancy_heuristics(vac)
+    assert res.bait_verdict == "clean"
+    assert res.is_courier_or_field is False
+
+
+def test_tg_braille_whitespace_and_hashtags_title_extraction():
+    raw = (
+        "\u2800\n"
+        "❗️❗️❗️❗️\n"
+        "#ищу #ассистент\n"
+        "Ассистент руководителя в онлайн-проект\n"
+        "Удалённая работа, график 5/2, зарплата от 55 000 ₽."
+    )
+    title = _extract_tg_title(raw)
+    assert title.startswith("Ассистент руководителя")
+
+
+def test_tg_filters_resume_digest_editorial_and_offline_remote_flag():
+    now_iso = datetime.now(timezone.utc).isoformat()
+    resume_text = (
+        "👤 Алёна Мошкова, 32 года<br>"
+        "📌 О себе: опытный проджект-менеджер, ищу работу в стабильной команде "
+        "на удалённый формат, готова приступить с понедельника. #резюме #ищуработу"
+    )
+    digest_text = (
+        "Вакансии в маркетинге за неделю:<br>"
+        "1. Таргетолог — Зарплата: 90 000 ₽, подробнее в канале.<br>"
+        "2. SMM-менеджер — Зарплата: 70 000 ₽, подробнее по ссылке.<br>"
+        "3. Копирайтер — Зарплата: 60 000 ₽, подробнее тут."
+    )
+    editorial_text = (
+        "В Новом году точно сменю работу!<br>"
+        "Откликаюсь на вакансии, а на собеседования не зовут — "
+        "разбираем пять главных ошибок в сопроводительном письме и портфолио."
+    )
+    offline_text = (
+        "Социальный помощник / Правительство Москвы<br>"
+        "Требуется специалист в центр социального обслуживания. "
+        "Обязанности: помощь жителям района, оформление документов. "
+        "График 5/2, зарплата от 75 000 ₽."
+    )
+    remote_text = (
+        "\u2800<br>"
+        "#ищу<br>"
+        "Ассистент руководителя в EdTech<br>"
+        "Обязанности: ведение календаря и таблиц. "
+        "Полностью удаленно, график 5/2, оплата от 60 000 ₽."
+    )
+
+    assert _is_resume_post(resume_text.replace("<br>", "\n")) is True
+    assert _is_editorial_or_digest(digest_text.replace("<br>", "\n")) is True
+    assert _is_editorial_or_digest(editorial_text.replace("<br>", "\n")) is True
+
+    html_page = _make_tg_html(
+        [
+            ("jobs_ch/1", now_iso, resume_text),
+            ("jobs_ch/2", now_iso, digest_text),
+            ("jobs_ch/3", now_iso, editorial_text),
+            ("jobs_ch/4", now_iso, offline_text),
+            ("jobs_ch/5", now_iso, remote_text),
+        ]
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=html_page)
+
+    async def _run():
+        transport = httpx.MockTransport(_handler)
+        stats: dict = {}
+        async with httpx.AsyncClient(transport=transport) as client:
+            return (
+                await fetch_tg_job_channels(client, ["jobs_ch"], stats_out=stats),
+                stats,
+            )
+
+    vacancies, stats = asyncio.run(_run())
+    assert stats["skipped_resume"] == 1
+    assert stats["skipped_editorial"] == 2
+    assert len(vacancies) == 2
+
+    by_id = {v.external_id: v for v in vacancies}
+
+    offline_vac = by_id["jobs_ch/4"]
+    assert offline_vac.work_format_ids == ["UNKNOWN"]
+    assert offline_vac.city_or_region == "Не уточнено"
+    offline_vac.bait_verdict = "clean"
+    user = _make_user()
+    f_strict = VacUserFilter(user_id=101, strict_remote_only=True, no_calls=False, no_sales=False)
+    assert match_vacancy_for_user(offline_vac, user, f_strict) is False
+
+    remote_vac = by_id["jobs_ch/5"]
+    assert remote_vac.title.startswith("Ассистент руководителя")
+    assert remote_vac.work_format_ids == ["REMOTE"]
+    assert remote_vac.city_or_region == "РФ / Удалённо"
+
+
+def test_categories_lawyer_not_support_chat_and_dwh_is_it():
+    lawyer_cats = detect_vacancy_categories(
+        "Юрист",
+        "Фоксфорд. Правовое сопровождение договоров, клиентский сервис и взаимодействие с командой.",
+    )
+    assert "support_chat" not in lawyer_cats
+
+    dwh_cats = detect_vacancy_categories(
+        "DWH Analyst",
+        "Построение витрин данных и аналитических отчётов.",
+    )
+    assert "it" in dwh_cats
+
+
+def test_habr_title_cleaned_and_dm_badge_honest():
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Habr Career</title>
+        <item>
+          <title>Требуется «QA Automation » (Москва)</title>
+          <link>https://career.habr.com/vacancies/1000999</link>
+          <description>Автоматизация тестирования backend-сервисов на Python. Удалённая работа.</description>
+          <pubDate>Tue, 08 Dec 2026 10:00:00 +0000</pubDate>
+        </item>
+      </channel>
+    </rss>
+    """
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=rss_xml)
+
+    async def _run():
+        transport = httpx.MockTransport(_handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await fetch_habr_remote_vacancies(client, limit=10)
+
+    items = asyncio.run(_run())
+    assert len(items) == 1
+    vac = items[0]
+    assert vac.title == "QA Automation (Москва)"
+    assert "it" in vac.categories
+
+    # No explicit "без звонков" in description -> neutral clean badge
+    dm_neutral = build_vacancy_dm_text(vac)
+    assert "💬 Без звонков" not in dm_neutral
+    assert "🛡 Анти-развод: чисто" in dm_neutral
+    assert "Подтверждено без звонков" not in dm_neutral
+
+    # Explicit "без звонков" -> confirmed badge
+    vac.description_clean = "Только переписка в чате, без звонков и продаж."
+    dm_confirmed = build_vacancy_dm_text(vac)
+    assert "🛡 Анти-развод: чисто · 💬 Подтверждено без звонков" in dm_confirmed
+
+    # has_calls=True -> calls warning badge
+    vac.has_calls = True
+    dm_calls = build_vacancy_dm_text(vac)
+    assert "🛡 Анти-развод: чисто · 📞 Возможны звонки" in dm_calls

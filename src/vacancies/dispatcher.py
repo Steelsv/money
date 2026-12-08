@@ -14,6 +14,7 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from src.vacancies.antifraud import has_explicit_no_calls_or_sales
 from src.vacancies.models import NormalizedVacancy
 from src.vacancies.storage import VacancyStorage
 
@@ -84,8 +85,12 @@ def build_vacancy_dm_text(vacancy: NormalizedVacancy) -> str:
         snippet = raw_desc
     safe_snippet = html.escape(snippet)
 
-    calls_badge = "📞 Возможны звонки" if vacancy.has_calls else "💬 Без звонков"
-    badge_line = f"🛡 Анти-развод: чисто · {calls_badge}"
+    if vacancy.has_calls:
+        badge_line = "🛡 Анти-развод: чисто · 📞 Возможны звонки"
+    elif has_explicit_no_calls_or_sales(vacancy.description_clean):
+        badge_line = "🛡 Анти-развод: чисто · 💬 Подтверждено без звонков"
+    else:
+        badge_line = "🛡 Анти-развод: чисто"
 
     lines = [
         f"<b>{safe_title}</b>",
