@@ -72,9 +72,9 @@ _RADAR_STATS: Dict[str, Any] = {
     "cycles": 0,
     "seen_count": 0,
     "sources": {
-        "kwork": {"count": 0, "status": "pending"},
-        "tg": {"count": 0, "status": "pending"},
-        "reddit": {"count": 0, "status": "pending"},
+        "kwork": {"raw": 0, "passed": 0, "count": 0, "status": "pending"},
+        "tg": {"raw": 0, "passed": 0, "count": 0, "status": "pending"},
+        "reddit": {"raw": 0, "passed": 0, "count": 0, "status": "pending"},
     },
 }
 
@@ -422,8 +422,9 @@ async def handle_status(message: Message):
     def _fmt_source(key: str, label: str) -> str:
         info = sources.get(key, {})
         st = html.escape(str(info.get("status", "pending")))
-        cnt = info.get("count", 0)
-        return f"• {label}: <b>{st}</b> ({cnt})"
+        raw = info.get("raw", info.get("count", 0))
+        passed = info.get("passed", info.get("count", 0))
+        return f"• {label}: <b>{st}</b> (raw: {raw} → passed: {passed})"
 
     text = (
         f"📡 <b>Lead Radar Status</b>\n\n"
@@ -721,11 +722,16 @@ async def run_fl_radar_cycle(
     _RADAR_STATS["cycles"] = _RADAR_STATS.get("cycles", 0) + 1
     _RADAR_STATS["last_run_at"] = datetime.now(timezone.utc)
 
+    source_stats_out: Dict[str, Dict[str, Any]] = {
+        "kwork": {},
+        "tg": {},
+        "reddit": {},
+    }
     async with httpx.AsyncClient(follow_redirects=True, timeout=RADAR_HTTP_TIMEOUT) as client:
         results = await asyncio.gather(
-            fetch_kwork(client),
-            fetch_telegram_public_channels(client),
-            fetch_reddit_freelance(client),
+            fetch_kwork(client, stats_out=source_stats_out["kwork"]),
+            fetch_telegram_public_channels(client, stats_out=source_stats_out["tg"]),
+            fetch_reddit_freelance(client, stats_out=source_stats_out["reddit"]),
             return_exceptions=True,
         )
 
@@ -733,7 +739,16 @@ async def run_fl_radar_cycle(
     sources_stats = _RADAR_STATS.setdefault("sources", {})
     for source_key, res in zip(("kwork", "tg", "reddit"), results):
         if isinstance(res, list):
-            sources_stats[source_key] = {"count": len(res), "status": "OK"}
+            st_info = source_stats_out[source_key]
+            if "status" in st_info:
+                sources_stats[source_key] = st_info
+            else:
+                sources_stats[source_key] = {
+                    "raw": len(res),
+                    "passed": len(res),
+                    "count": len(res),
+                    "status": "OK",
+                }
             all_leads.extend(res)
         elif isinstance(res, Exception):
             err_msg = (
@@ -741,7 +756,7 @@ async def run_fl_radar_cycle(
                 if isinstance(res, httpx.HTTPStatusError)
                 else (str(res)[:80] or type(res).__name__)
             )
-            sources_stats[source_key] = {"count": 0, "status": err_msg}
+            sources_stats[source_key] = {"raw": 0, "passed": 0, "count": 0, "status": err_msg}
             logger.warning(f"[fl_radar] Source {source_key} fetch failed: {res}")
 
     unique_leads = {}

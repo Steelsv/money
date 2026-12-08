@@ -1945,9 +1945,13 @@ def test_reddit_freelance_filters():
     assert is_reddit_client_post("[TASK] Build Playwright script", "slavelabour")
 
     assert not is_reddit_client_post("[For Hire] Senior Python Developer", "forhire")
+    assert not is_reddit_client_post("For Hire: Python automation engineer", "forhire")
     assert not is_reddit_client_post("[Offer] I will build your Telegram bot", "slavelabour")
     assert not is_reddit_client_post("[OFFER] FastAPI scripts for $20", "DoneDirtCheap")
-    assert not is_reddit_client_post("Looking for a developer without tag", "forhire")
+    assert is_reddit_client_post("Looking for a Python developer", "forhire")
+    assert is_reddit_client_post("Need a FastAPI developer", "slavelabour")
+    assert is_reddit_client_post("Seeking Telegram bot dev", "freelance_forhire")
+    assert not is_reddit_client_post("Python discussion about asyncio", "forhire")
 
     # PythonJobs: allow all except [For Hire] / [Offer]
     assert is_reddit_client_post("Remote Python / FastAPI contractor needed", "PythonJobs")
@@ -2019,21 +2023,42 @@ def test_reddit_freelance_rss_parsing_card_and_resilience(tmp_path, monkeypatch)
     assert "aiogram + FastAPI" in card
 
     async def _test_fetch_and_cycle():
+        # Arctic Shift API (Mirror) returns JSON posts and passes User-Agent
+        arctic_payload = {
+            "data": [
+                {
+                    "id": "abc123",
+                    "subreddit": "forhire",
+                    "author": "client1",
+                    "title": "[Hiring] Build a Python Telegram bot ($300)",
+                    "selftext": "Need aiogram + FastAPI bot.",
+                    "permalink": "/r/forhire/comments/abc123/build_python_bot/",
+                    "created_utc": 1733640000,
+                }
+            ]
+        }
+        stats = {}
         mock_client = AsyncMock(spec=httpx.AsyncClient)
-        mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, headers={}, text=sample_rss))
-        fetched = await fetch_reddit_freelance(mock_client, subreddits=["forhire"])
+        mock_client.get = AsyncMock(return_value=MagicMock(status_code=200, headers={}, json=lambda: arctic_payload))
+        fetched = await fetch_reddit_freelance(mock_client, subreddits=["forhire"], stats_out=stats)
         assert len(fetched) == 1
+        assert fetched[0]["author"] == "u/client1"
+        assert stats["status"] == "OK (Mirror)"
+        assert stats["raw"] == 1 and stats["passed"] == 1
         sent_headers = mock_client.get.call_args.kwargs["headers"]
         assert sent_headers["User-Agent"] == REDDIT_USER_AGENT
 
-        # 429 stops polling remaining subreddits
+        # 429 across Arctic Shift + direct fallback records HTTP 429
+        stats_429 = {}
         mock_client.get = AsyncMock(return_value=MagicMock(status_code=429, headers={"Retry-After": "60"}, text=""))
-        assert await fetch_reddit_freelance(mock_client, subreddits=["forhire", "slavelabour"]) == []
-        assert mock_client.get.call_count == 1
+        assert await fetch_reddit_freelance(mock_client, subreddits=["forhire", "slavelabour"], stats_out=stats_429) == []
+        assert stats_429["status"] == "HTTP 429"
 
-        # TimeoutException does not crash
+        # TimeoutException does not crash and records Timeout
+        stats_to = {}
         mock_client.get = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
-        assert await fetch_reddit_freelance(mock_client, subreddits=["forhire"]) == []
+        assert await fetch_reddit_freelance(mock_client, subreddits=["forhire"], stats_out=stats_to) == []
+        assert stats_to["status"] == "Timeout"
 
         # Isolation in run_fl_radar_cycle: Reddit error does not break Kwork
         test_sent_file = tmp_path / "sent_hashes_reddit.json"
@@ -2332,9 +2357,9 @@ def test_status_command_admin_only():
             _RADAR_STATS["cycles"] = 7
             _RADAR_STATS["seen_count"] = 42
             _RADAR_STATS["sources"] = {
-                "kwork": {"count": 4, "status": "OK"},
-                "tg": {"count": 2, "status": "OK"},
-                "reddit": {"count": 0, "status": "HTTP 429"},
+                "kwork": {"raw": 10, "passed": 4, "count": 4, "status": "OK"},
+                "tg": {"raw": 8, "passed": 2, "count": 2, "status": "OK"},
+                "reddit": {"raw": 0, "passed": 0, "count": 0, "status": "HTTP 429"},
             }
 
             with patch("src.bot.settings.ADMIN_USER_ID", 123456):
@@ -2346,9 +2371,9 @@ def test_status_command_admin_only():
                 text = admin_msg.answer.call_args[0][0]
                 assert "7" in text
                 assert "42" in text
-                assert "Kwork" in text and "OK" in text
-                assert "TG" in text
-                assert "Reddit" in text and "HTTP 429" in text
+                assert "Kwork" in text and "OK" in text and "raw: 10 → passed: 4" in text
+                assert "TG" in text and "raw: 8 → passed: 2" in text
+                assert "Reddit" in text and "HTTP 429" in text and "raw: 0 → passed: 0" in text
         finally:
             _RADAR_STATS.clear()
             _RADAR_STATS.update(snapshot)
@@ -2494,3 +2519,157 @@ def test_webhook_e2e_start_and_vip_channel(client):
     plain_callbacks = [btn.callback_data for row in plain_method.reply_markup.inline_keyboard for btn in row]
     assert "buy_sub" in plain_callbacks
     assert "buy_csv" in plain_callbacks
+
+
+def test_reddit_arctic_shift_oauth_fallback_and_telemetry(tmp_path, monkeypatch):
+    """Verify Arctic Shift API, OAuth2 + 401 refresh, stop-words, card meta, and honest _RADAR_STATS telemetry."""
+    import asyncio
+    import httpx
+    from src.bot import _RADAR_STATS, handle_status, run_fl_radar_cycle
+    from src.publisher import build_radar_vip_text
+    from src.scraper import _REDDIT_OAUTH_CACHE, fetch_reddit_freelance
+
+    arctic_forhire = {
+        "data": [
+            {
+                "id": "r1",
+                "subreddit": "forhire",
+                "author": "alice_dev",
+                "title": "[Hiring] Build Telegram bot with aiogram & FastAPI",
+                "selftext": "Budget 250 EUR. Need webhook integration.",
+                "permalink": "/r/forhire/comments/r1/tg_bot/",
+                "created_utc": 1733640000,
+            },
+            {
+                "id": "r2",
+                "subreddit": "forhire",
+                "author": "spammer",
+                "title": "[For Hire] Python developer looking for work",
+                "selftext": "Hire me for python bots",
+                "permalink": "/r/forhire/comments/r2/for_hire/",
+                "created_utc": 1733640000,
+            },
+            {
+                "id": "r3",
+                "subreddit": "forhire",
+                "author": "designer_req",
+                "title": "[Task] need logo for Python startup",
+                "selftext": "Need a minimalist logo",
+                "permalink": "/r/forhire/comments/r3/logo/",
+                "created_utc": 1733640000,
+            },
+        ]
+    }
+
+    async def _test():
+        # 1. Arctic Shift partial resilience: slavelabour returns 500, forhire returns 200 -> OK (Mirror)
+        async def _mock_get_mirror(url, **kwargs):
+            if "subreddit=slavelabour" in url:
+                return MagicMock(status_code=500, headers={}, json=lambda: {})
+            return MagicMock(status_code=200, headers={}, json=lambda: arctic_forhire)
+
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.get = AsyncMock(side_effect=_mock_get_mirror)
+        stats_mirror = {}
+        leads = await fetch_reddit_freelance(client, subreddits=["forhire", "slavelabour"], stats_out=stats_mirror)
+        assert len(leads) == 1
+        lead = leads[0]
+        assert lead["company"] == "r/forhire"
+        assert lead["author"] == "u/alice_dev"
+        assert lead["budget"] == "250 EUR"
+        assert lead["url"] == "https://www.reddit.com/r/forhire/comments/r1/tg_bot/"
+        assert stats_mirror == {"status": "OK (Mirror)", "raw": 3, "passed": 1, "count": 1}
+
+        vip_card = build_radar_vip_text(lead)
+        assert "r/forhire" in vip_card
+        assert "u/alice_dev" in vip_card
+        assert "250 EUR" in vip_card
+
+        # 2. OAuth2 with 401 token refresh -> OK (OAuth)
+        _REDDIT_OAUTH_CACHE["token"] = "stale_token"
+        _REDDIT_OAUTH_CACHE["expires_at"] = 9999999999.0
+        oauth_payload = {
+            "data": {
+                "children": [
+                    {
+                        "kind": "t3",
+                        "data": {
+                            "id": "o1",
+                            "subreddit": "PythonJobs",
+                            "author": "bob_cto",
+                            "title": "Need a Python scraper using Playwright",
+                            "selftext": "Pay $400 USD",
+                            "permalink": "/r/PythonJobs/comments/o1/scraper/",
+                            "created_utc": 1733640000,
+                        },
+                    }
+                ]
+            }
+        }
+        oauth_calls = {"get": 0, "post": 0}
+
+        async def _mock_post_token(url, **kwargs):
+            oauth_calls["post"] += 1
+            return MagicMock(status_code=200, json=lambda: {"access_token": "fresh_token", "expires_in": 3600})
+
+        async def _mock_get_oauth(url, **kwargs):
+            oauth_calls["get"] += 1
+            if oauth_calls["get"] == 1:
+                return MagicMock(status_code=401, headers={})
+            return MagicMock(status_code=200, headers={}, json=lambda: oauth_payload)
+
+        oauth_client = AsyncMock(spec=httpx.AsyncClient)
+        oauth_client.post = AsyncMock(side_effect=_mock_post_token)
+        oauth_client.get = AsyncMock(side_effect=_mock_get_oauth)
+        stats_oauth = {}
+        with patch("src.scraper.settings.REDDIT_CLIENT_ID", "cid"), \
+             patch("src.scraper.settings.REDDIT_CLIENT_SECRET", "csec"):
+            oauth_leads = await fetch_reddit_freelance(oauth_client, subreddits=["PythonJobs"], stats_out=stats_oauth)
+        assert len(oauth_leads) == 1
+        assert oauth_leads[0]["author"] == "u/bob_cto"
+        assert oauth_calls["post"] == 1 and oauth_calls["get"] == 2
+        assert stats_oauth == {"status": "OK (OAuth)", "raw": 1, "passed": 1, "count": 1}
+
+        # 3. Honest error telemetry in _RADAR_STATS and /status (HTTP 403)
+        test_sent_file = tmp_path / "sent_hashes_telemetry.json"
+        monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+        snapshot = dict(_RADAR_STATS)
+        try:
+            async def _fake_kwork(c, stats_out=None):
+                if stats_out is not None:
+                    stats_out.update({"status": "OK", "raw": 5, "passed": 1, "count": 1})
+                return []
+
+            async def _fake_tg(c, stats_out=None):
+                if stats_out is not None:
+                    stats_out.update({"status": "OK", "raw": 12, "passed": 0, "count": 0})
+                return []
+
+            async def _fake_reddit(c, stats_out=None):
+                if stats_out is not None:
+                    stats_out.update({"status": "HTTP 403", "raw": 0, "passed": 0, "count": 0})
+                return []
+
+            with patch("src.bot.fetch_kwork", side_effect=_fake_kwork), \
+                 patch("src.bot.fetch_telegram_public_channels", side_effect=_fake_tg), \
+                 patch("src.bot.fetch_reddit_freelance", side_effect=_fake_reddit):
+                await run_fl_radar_cycle(seen_ids=set(), silent=True)
+
+            assert _RADAR_STATS["sources"]["kwork"]["raw"] == 5
+            assert _RADAR_STATS["sources"]["tg"]["raw"] == 12
+            assert _RADAR_STATS["sources"]["reddit"]["status"] == "HTTP 403"
+
+            admin_msg = AsyncMock()
+            admin_msg.from_user = MagicMock(id=123456)
+            admin_msg.answer = AsyncMock()
+            with patch("src.bot.settings.ADMIN_USER_ID", 123456):
+                await handle_status(admin_msg)
+            status_text = admin_msg.answer.call_args[0][0]
+            assert "Kwork: <b>OK</b> (raw: 5 → passed: 1)" in status_text
+            assert "TG: <b>OK</b> (raw: 12 → passed: 0)" in status_text
+            assert "Reddit: <b>HTTP 403</b> (raw: 0 → passed: 0)" in status_text
+        finally:
+            _RADAR_STATS.clear()
+            _RADAR_STATS.update(snapshot)
+
+    asyncio.run(_test())

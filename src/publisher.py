@@ -143,13 +143,34 @@ def _strip_contacts_and_links(text: str) -> str:
     return cleaned
 
 
+def _format_reddit_meta_line(lead: Dict[str, Any]) -> str:
+    """Format subreddit and author metadata line for Reddit leads."""
+    if str(lead.get("source") or "").strip().lower() != "reddit_freelance":
+        return ""
+    parts: List[str] = []
+    company = str(lead.get("company") or "").strip()
+    if company.lower().startswith("r/"):
+        parts.append(html.escape(company))
+    else:
+        m = re.search(r"reddit\.com/(r/[A-Za-z0-9_]+)", str(lead.get("url") or ""), re.IGNORECASE)
+        if m:
+            parts.append(html.escape(m.group(1)))
+    author = str(lead.get("author") or "").strip()
+    if author:
+        author_label = author if author.startswith("u/") else f"u/{author}"
+        parts.append(html.escape(author_label))
+    if not parts:
+        return ""
+    return f"\n📌 <b>Источник:</b> {' · '.join(parts)}"
+
+
 def build_radar_vip_text(lead: Dict[str, Any]) -> str:
     """Format instant VIP channel card for a freelance radar lead (HTML-escaped)."""
     badge = _get_radar_source_badge(lead)
     title_clean = _clean_short_text(str(lead.get("title") or "Новый заказ"), max_len=140)
     title = html.escape(title_clean or "Новый заказ")
     budget = _format_channel_budget(lead)
-    metrics_line = _format_kwork_metrics_line(lead)
+    metrics_line = _format_kwork_metrics_line(lead) or _format_reddit_meta_line(lead)
     desc_clean = _clean_short_text(str(lead.get("raw_content") or ""), max_len=200)
     desc_block = f"\n\n{html.escape(desc_clean)}" if desc_clean else ""
 

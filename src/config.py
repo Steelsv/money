@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     TG_ORDER_CHANNELS: str = "job_python,FreeVacanciesIT"
     ENABLE_BACKGROUND_RADAR: bool = True
     FL_RADAR_INTERVAL_SECONDS: int = 180
+    REDDIT_CLIENT_ID: str = ""
+    REDDIT_CLIENT_SECRET: str = ""
+    REDDIT_USER_AGENT: str = "python:it-lead-radar:v1.2 (by /u/Steelsv)"
 
     @field_validator("ADMIN_USER_ID", mode="before")
     @classmethod
