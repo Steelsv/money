@@ -7,10 +7,16 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import httpx
 from aiogram import Bot
+from aiogram.enums import ParseMode
 
 from src.config import settings
+from src.ui_icons import safe_send_message
 from src.vacancies.antifraud import evaluate_vacancy_antifraud
-from src.vacancies.dispatcher import dispatch_pending_deliveries
+from src.vacancies.dispatcher import (
+    build_vacancy_channel_keyboard,
+    build_vacancy_dm_text,
+    dispatch_pending_deliveries,
+)
 from src.vacancies.matcher import match_vacancies_fanout
 from src.vacancies.models import NormalizedVacancy
 from src.vacancies.sources import (
@@ -62,6 +68,7 @@ def parse_tg_channels_csv(raw: str) -> List[str]:
 async def run_vacancy_ingest_cycle(
     storage: VacancyStorage,
     *,
+    bot: Optional[Bot] = None,
     client: Optional[httpx.AsyncClient] = None,
     hh_user_agent: str = "",
     hh_access_token: Optional[str] = None,
@@ -281,6 +288,28 @@ async def run_vacancy_ingest_cycle(
             if delivery_pairs:
                 enqueued = await storage.enqueue_deliveries(delivery_pairs)
 
+    # 5.1. Optional showcase channel broadcast for top clean vacancies (quality_score >= 65)
+    channel_posted = 0
+    channel_id = (settings.VACANCY_CHANNEL_ID or "").strip()
+    if bot is not None and channel_id and saved_pairs:
+        for _, vac in saved_pairs:
+            if vac.bait_verdict != "clean" or vac.quality_score < 65:
+                continue
+            try:
+                await safe_send_message(
+                    bot,
+                    chat_id=channel_id,
+                    text=build_vacancy_dm_text(vac, expanded=False),
+                    reply_markup=build_vacancy_channel_keyboard(vac.url),
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                channel_posted += 1
+            except Exception as exc:
+                msg = f"channel post error ({channel_id}): {exc}"
+                logger.warning(f"[vacancies] {msg}")
+                cycle_errors.append(msg)
+
     # 6. Update global telemetry
     now_utc = datetime.now(timezone.utc)
     hh_raw = int(hh_stats.get("raw_count", 0))
@@ -314,6 +343,7 @@ async def run_vacancy_ingest_cycle(
         "rejected": rejected_cnt,
         "llm_checked": llm_cnt,
         "enqueued": enqueued,
+        "channel_posted": channel_posted,
         "errors": cycle_errors,
     }
 
@@ -337,6 +367,7 @@ async def vacancy_ingest_loop(bot: Bot) -> None:
                     tg_channels = parse_tg_channels_csv(settings.VACANCY_TG_CHANNELS)
                     summary = await run_vacancy_ingest_cycle(
                         storage=storage,
+                        bot=bot,
                         client=shared_client,
                         hh_user_agent=settings.HH_USER_AGENT,
                         hh_access_token=settings.HH_ACCESS_TOKEN,

@@ -11,6 +11,21 @@ MAX_VALID_SALARY_RUB = 1_500_000
 MIN_VALID_SALARY_FX = 200
 MAX_VALID_SALARY_FX = 30_000
 
+_LEADING_EMOJI_NOISE_RE = re.compile(
+    r"^[\s\u2800\u200b\u200c\u200d\ufeff\xa0\u202f"
+    r"\U0001F000-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF\u2190-\u21FF"
+    r"\u25A0-\u25FF\uFE0E\uFE0F\u20E3•·●○◦▪▫\-–—|/:!]+",
+    re.UNICODE,
+)
+
+
+def strip_leading_emojis(text: str) -> str:
+    """Remove leading decorative emojis, symbols, and bullets from a vacancy title."""
+    if not text:
+        return ""
+    cleaned = _LEADING_EMOJI_NOISE_RE.sub("", text).strip()
+    return cleaned or text.strip()
+
 
 @dataclass
 class NormalizedVacancy:

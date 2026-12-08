@@ -6,7 +6,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 import httpx
-from aiogram import Router
+from aiogram import F, Router
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.filters.callback_data import CallbackData
@@ -14,8 +14,16 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from src.config import settings
+from src.ui_icons import (
+    btn,
+    ico,
+    safe_answer,
+    safe_edit_reply_markup,
+    safe_edit_text,
+    safe_send_message,
+)
 from src.vacancies.access import evaluate_user_access
-from src.vacancies.antifraud import BaitAnalysis, evaluate_vacancy_antifraud
+from src.vacancies.antifraud import LLM_DAILY_QUOTA, BaitAnalysis, evaluate_vacancy_antifraud
 from src.vacancies.dispatcher import (
     CATEGORY_LABELS_RU,
     VacCardCB,
@@ -35,7 +43,13 @@ from src.vacancies.sources import (
 
 _ORIG_FETCH_HH = fetch_hh_remote_vacancies
 _ORIG_FETCH_HABR = fetch_habr_remote_vacancies
-from src.vacancies.storage import VacUser, VacUserFilter, get_vacancy_storage, normalize_username
+from src.vacancies.storage import (
+    DEFAULT_USER_FILTER_VALUES,
+    VacUser,
+    VacUserFilter,
+    get_vacancy_storage,
+    normalize_username,
+)
 from src.vacancies.worker import (
     VACANCY_STATS,
     parse_tg_channels_csv,
@@ -60,6 +74,14 @@ class VacSettingsCB(CallbackData, prefix="vac_cfg"):
 class VacAdminModCB(CallbackData, prefix="vac_mod"):
     action: str  # "ban_emp" | "false_pos"
     vacancy_id: int
+
+
+class VacAdminPanelCB(CallbackData, prefix="vac_adm"):
+    action: str  # "main" | "status" | "run_now" | "peek" | "access" | "blocklist" | "purge" | ...
+    value: str = ""
+
+
+_ADMIN_PENDING_INPUT: Dict[int, Dict[str, Any]] = {}
 
 
 _CATEGORY_ORDER: List[str] = [
@@ -96,7 +118,7 @@ _ANTI_TOGGLES: List[tuple[str, str]] = [
     ("no_sales", "Без продаж"),
     ("strict_remote_only", "Строго удалёнка"),
     ("include_no_salary", "Показывать без ЗП"),
-    ("no_experience_only", "🎓 Без опыта и портфолио"),
+    ("no_experience_only", "Без опыта и портфолио"),
 ]
 
 _QUALITY_PRESETS: List[tuple[str, int]] = [
@@ -122,12 +144,14 @@ def _format_tz_msk(tz_offset_hours: int) -> str:
 def _build_admin_access_keyboard(user_id: int) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(
-        InlineKeyboardButton(
-            text="✅ Одобрить",
+        btn(
+            "Одобрить",
+            "check",
             callback_data=VacAccessCB(action="approve", user_id=user_id).pack(),
         ),
-        InlineKeyboardButton(
-            text="❌ Отклонить",
+        btn(
+            "Отклонить",
+            "cross",
             callback_data=VacAccessCB(action="reject", user_id=user_id).pack(),
         ),
     )
@@ -142,9 +166,9 @@ def _format_quiet_hours(start_hour: Optional[int], end_hour: Optional[int]) -> s
 
 def _format_approved_summary(user: VacUser, user_filter: Optional[VacUserFilter]) -> str:
     status_line = (
-        "✅ <b>Доступ к радару удалённых вакансий РФ активен</b>"
+        f"{ico('check')} <b>Доступ к радару удалённых вакансий РФ активен</b>"
         if user.is_active
-        else "⏸ <b>Радар удалённых вакансий РФ на паузе</b>"
+        else f"{ico('pause')} <b>Радар удалённых вакансий РФ на паузе</b>"
     )
     cats = (user_filter.categories if user_filter else []) or []
     cats_label = (
@@ -183,46 +207,60 @@ def _format_approved_summary(user: VacUser, user_filter: Optional[VacUserFilter]
 def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(
-        InlineKeyboardButton(
-            text="📂 Направления",
+        btn(
+            "Направления",
+            "folder",
             callback_data=VacSettingsCB(action="menu", value="cats").pack(),
         ),
-        InlineKeyboardButton(
-            text="🛡 Анти-фильтр",
+        btn(
+            "Анти-фильтр",
+            "shield",
             callback_data=VacSettingsCB(action="menu", value="anti").pack(),
         ),
     )
     builder.row(
-        InlineKeyboardButton(
-            text="💰 Мин. ЗП",
+        btn(
+            "Мин. ЗП",
+            "money",
             callback_data=VacSettingsCB(action="menu", value="salary").pack(),
         ),
-        InlineKeyboardButton(
-            text="⭐ Уровень отбора",
+        btn(
+            "Уровень отбора",
+            "star",
             callback_data=VacSettingsCB(action="menu", value="quality").pack(),
         ),
     )
     builder.row(
-        InlineKeyboardButton(
-            text="🕒 Часовой пояс",
+        btn(
+            "Часовой пояс",
+            "clock",
             callback_data=VacSettingsCB(action="menu", value="tz").pack(),
         ),
-        InlineKeyboardButton(
-            text="🔑 Ключевые слова",
+        btn(
+            "Ключевые слова",
+            "tag",
             callback_data=VacSettingsCB(action="menu", value="kw").pack(),
         ),
     )
     builder.row(
-        InlineKeyboardButton(
-            text="🔍 Свежие подходящие",
+        btn(
+            "Свежие подходящие",
+            "search",
             callback_data=VacSettingsCB(action="preview").pack(),
         )
     )
-    pause_text = "⏸ Пауза рассылки" if user.is_active else "▶️ Возобновить рассылку"
     builder.row(
-        InlineKeyboardButton(
-            text=pause_text,
+        btn(
+            "Пауза рассылки" if user.is_active else "Возобновить рассылку",
+            "pause" if user.is_active else "play",
             callback_data=VacSettingsCB(action="toggle_active").pack(),
+        )
+    )
+    builder.row(
+        btn(
+            "Сбросить к дефолту",
+            "refresh",
+            callback_data=VacSettingsCB(action="reset_defaults").pack(),
         )
     )
     return builder.as_markup()
@@ -231,17 +269,18 @@ def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
 def _build_categories_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardMarkup]:
     selected = set(user_filter.categories or [])
     text = (
-        "📂 <b>Выбор направлений</b>\n\n"
+        f"{ico('folder')} <b>Выбор направлений</b>\n\n"
         "Отметьте интересующие категории. Если ничего не выбрано — приходят все чистые удалённые вакансии."
     )
     builder = InlineKeyboardBuilder()
     row_btns: List[InlineKeyboardButton] = []
     for key in _CATEGORY_ORDER:
-        mark = "✅" if key in selected else "⬜"
+        icon_key = "check" if key in selected else "empty_box"
         label = CATEGORY_LABELS_RU.get(key, key)
         row_btns.append(
-            InlineKeyboardButton(
-                text=f"{mark} {label}",
+            btn(
+                label,
+                icon_key,
                 callback_data=VacSettingsCB(action="toggle_cat", value=key).pack(),
             )
         )
@@ -251,8 +290,9 @@ def _build_categories_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeybo
     if row_btns:
         builder.row(*row_btns)
     builder.row(
-        InlineKeyboardButton(
-            text="◀️ Главное меню",
+        btn(
+            "Главное меню",
+            "back",
             callback_data=VacSettingsCB(action="menu", value="main").pack(),
         )
     )
@@ -261,22 +301,24 @@ def _build_categories_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeybo
 
 def _build_anti_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardMarkup]:
     text = (
-        "🛡 <b>Анти-фильтр вакансий</b>\n\n"
+        f"{ico('shield')} <b>Анти-фильтр вакансий</b>\n\n"
         "Настройте жёсткие ограничения для фильтрации звонков, продаж и офисных ролей."
     )
     builder = InlineKeyboardBuilder()
     for field_name, label in _ANTI_TOGGLES:
         enabled = bool(getattr(user_filter, field_name, False))
-        mark = "✅" if enabled else "⬜"
+        icon_key = "check" if enabled else "empty_box"
         builder.row(
-            InlineKeyboardButton(
-                text=f"{mark} {label}",
+            btn(
+                label,
+                icon_key,
                 callback_data=VacSettingsCB(action="toggle_anti", value=field_name).pack(),
             )
         )
     builder.row(
-        InlineKeyboardButton(
-            text="⬅️ Назад",
+        btn(
+            "Назад",
+            "back",
             callback_data=VacSettingsCB(action="menu", value="main").pack(),
         )
     )
@@ -287,16 +329,16 @@ def _build_salary_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardM
     cur = user_filter.min_salary_rub
     cur_label = f"от {cur:,} ₽".replace(",", " ") if cur > 0 else "Любая"
     text = (
-        "💰 <b>Минимальная зарплата</b>\n\n"
+        f"{ico('money')} <b>Минимальная зарплата</b>\n\n"
         f"Текущий порог: <b>{cur_label}</b>"
     )
     builder = InlineKeyboardBuilder()
     row_btns: List[InlineKeyboardButton] = []
     for label, amount in _SALARY_PRESETS:
-        prefix = "✅ " if cur == amount else ""
         row_btns.append(
-            InlineKeyboardButton(
-                text=f"{prefix}{label}",
+            btn(
+                label,
+                "check" if cur == amount else None,
                 callback_data=VacSettingsCB(action="set_salary", value=str(amount)).pack(),
             )
         )
@@ -306,8 +348,9 @@ def _build_salary_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardM
     if row_btns:
         builder.row(*row_btns)
     builder.row(
-        InlineKeyboardButton(
-            text="⬅️ Назад",
+        btn(
+            "Назад",
+            "back",
             callback_data=VacSettingsCB(action="menu", value="main").pack(),
         )
     )
@@ -317,29 +360,31 @@ def _build_salary_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardM
 def _build_tz_menu(user: VacUser) -> tuple[str, InlineKeyboardMarkup]:
     quiet_label = _format_quiet_hours(user.quiet_start_hour, user.quiet_end_hour)
     text = (
-        "🕒 <b>Часовой пояс и тихие часы</b>\n\n"
+        f"{ico('clock')} <b>Часовой пояс и тихие часы</b>\n\n"
         f"• Текущий пояс: <b>{_format_tz_msk(user.tz_offset_hours)} (UTC{user.tz_offset_hours:+d})</b>\n"
         f"• Тихие часы: <b>{quiet_label}</b>\n\n"
         "В тихие часы уведомления откладываются и приходят утром."
     )
     builder = InlineKeyboardBuilder()
     for label, offset in _TZ_PRESETS:
-        prefix = "✅ " if user.tz_offset_hours == offset else ""
         builder.row(
-            InlineKeyboardButton(
-                text=f"{prefix}{label}",
+            btn(
+                label,
+                "check" if user.tz_offset_hours == offset else None,
                 callback_data=VacSettingsCB(action="set_tz", value=str(offset)).pack(),
             )
         )
     builder.row(
-        InlineKeyboardButton(
-            text=f"🌙 Тихие часы: {quiet_label} (переключить)",
+        btn(
+            f"Тихие часы: {quiet_label} (переключить)",
+            "moon",
             callback_data=VacSettingsCB(action="cycle_quiet").pack(),
         )
     )
     builder.row(
-        InlineKeyboardButton(
-            text="⬅️ Назад",
+        btn(
+            "Назад",
+            "back",
             callback_data=VacSettingsCB(action="menu", value="main").pack(),
         )
     )
@@ -350,22 +395,23 @@ def _build_quality_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboard
     cur = int(user_filter.min_quality_score)
     cur_label = next((lbl for lbl, val in _QUALITY_PRESETS if val == cur), f"{cur}+")
     text = (
-        "⭐ <b>Уровень отбора вакансий</b>\n\n"
+        f"{ico('star')} <b>Уровень отбора вакансий</b>\n\n"
         f"Текущий порог качества: <b>{cur_label}</b>\n\n"
         "Скоринг оценивает обучение с нуля, фикс/оформление, график, ЗП и отсутствие «воды»."
     )
     builder = InlineKeyboardBuilder()
     for label, threshold in _QUALITY_PRESETS:
-        prefix = "✅ " if cur == threshold else ""
         builder.row(
-            InlineKeyboardButton(
-                text=f"{prefix}{label}",
+            btn(
+                label,
+                "check" if cur == threshold else None,
                 callback_data=VacSettingsCB(action="set_quality", value=str(threshold)).pack(),
             )
         )
     builder.row(
-        InlineKeyboardButton(
-            text="⬅️ Назад",
+        btn(
+            "Назад",
+            "back",
             callback_data=VacSettingsCB(action="menu", value="main").pack(),
         )
     )
@@ -384,7 +430,7 @@ def _build_keywords_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboar
         else "<i>не заданы</i>"
     )
     text = (
-        "🔑 <b>Ключевые и стоп-слова</b>\n\n"
+        f"{ico('tag')} <b>Ключевые и стоп-слова</b>\n\n"
         f"• <b>Включать (include):</b> {inc}\n"
         f"• <b>Исключать (exclude):</b> {exc}\n\n"
         "Для изменения отправьте команду:\n"
@@ -393,8 +439,9 @@ def _build_keywords_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboar
     )
     builder = InlineKeyboardBuilder()
     builder.row(
-        InlineKeyboardButton(
-            text="⬅️ Назад",
+        btn(
+            "Назад",
+            "back",
             callback_data=VacSettingsCB(action="menu", value="main").pack(),
         )
     )
@@ -452,7 +499,8 @@ async def handle_jobs(message: Message) -> None:
     )
 
     if decision.access_status == "approved":
-        await message.answer(
+        await safe_answer(
+            message,
             _format_approved_summary(decision.user, decision.user_filter),
             parse_mode=ParseMode.HTML,
             reply_markup=_build_settings_main_keyboard(decision.user),
@@ -482,7 +530,8 @@ async def handle_jobs(message: Message) -> None:
             f"• Имя: {safe_name}"
         )
         try:
-            await message.bot.send_message(
+            await safe_send_message(
+                message.bot,
                 chat_id=settings.ADMIN_USER_ID,
                 text=admin_text,
                 parse_mode=ParseMode.HTML,
@@ -1057,39 +1106,27 @@ async def handle_test_antifraud(message: Message, command: Optional[CommandObjec
 
 
 def _format_preview_list(vacancies: List[NormalizedVacancy]) -> str:
-    lines = [f"🔍 <b>Свежие подходящие вакансии ({len(vacancies)})</b>"]
+    lines = [f"{ico('search')} <b>Свежие подходящие вакансии ({len(vacancies)})</b>"]
     for idx, v in enumerate(vacancies, start=1):
         src_label = _SOURCE_LABELS.get(v.source, (v.source or "?").upper())
         safe_title = html.escape(v.title or "Без названия")
         safe_emp = html.escape(v.employer_name or "Не указан")
         safe_url = html.escape(v.url or "", quote=True)
         salary_str = _format_salary_label(v)
-        parts = [f"\n<b>{idx}. [{src_label}] {safe_title}</b>", f"🏢 {safe_emp}"]
+        parts = [f"\n<b>{idx}. [{src_label}] {safe_title}</b>", f"{ico('company')} {safe_emp}"]
         if salary_str:
-            parts.append(f"💰 {salary_str}")
+            parts.append(f"{ico('money')} {salary_str}")
         if safe_url:
-            parts.append(f'🔗 <a href="{safe_url}">Открыть вакансию</a>')
+            parts.append(f'{ico("link")} <a href="{safe_url}">Открыть вакансию</a>')
         lines.append("\n".join(parts))
     return "\n".join(lines)
 
 
-@vacancies_router.message(Command("peek_vacancies"))
-async def handle_peek_vacancies(message: Message, command: Optional[CommandObject] = None) -> None:
-    if not _is_admin(message.from_user):
-        return
-
-    mode = ((command.args if command else None) or "all").strip().lower()
-    if mode not in ("hh", "tg", "habr", "all"):
-        await message.answer(
-            "Использование: <code>/peek_vacancies [hh|tg|habr|all]</code>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
+async def _build_peek_vacancies_text(mode: str = "all") -> str:
     hh_stats: Dict[str, Any] = {}
     habr_stats: Dict[str, Any] = {}
     tg_stats: Dict[str, Any] = {}
-    summary_lines: List[str] = ["🔍 <b>Предпросмотр вакансий (live)</b>"]
+    summary_lines: List[str] = [f"{ico('search')} <b>Предпросмотр вакансий (live)</b>"]
     collected: List[NormalizedVacancy] = []
 
     hh_is_mocked = fetch_hh_remote_vacancies is not _ORIG_FETCH_HH
@@ -1176,8 +1213,24 @@ async def handle_peek_vacancies(message: Message, command: Optional[CommandObjec
         body += "\n\n" + "\n\n".join(cards)
     else:
         body += "\n\n<i>Свежих вакансий не найдено.</i>"
+    return body
 
-    await message.answer(body, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+@vacancies_router.message(Command("peek_vacancies"))
+async def handle_peek_vacancies(message: Message, command: Optional[CommandObject] = None) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    mode = ((command.args if command else None) or "all").strip().lower()
+    if mode not in ("hh", "tg", "habr", "all"):
+        await message.answer(
+            "Использование: <code>/peek_vacancies [hh|tg|habr|all]</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    body = await _build_peek_vacancies_text(mode)
+    await safe_answer(message, body, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
 @vacancies_router.callback_query(VacSettingsCB.filter())
@@ -1212,24 +1265,40 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
         matched = [v for v in recent if match_vacancy_for_user(v, user, user_filter)][:3]
         preview_kb = InlineKeyboardBuilder()
         preview_kb.row(
-            InlineKeyboardButton(
-                text="◀️ Главное меню",
+            btn(
+                "Главное меню",
+                "back",
                 callback_data=VacSettingsCB(action="menu", value="main").pack(),
             )
         )
         preview_text = (
             _format_preview_list(matched)
             if matched
-            else "🔍 <b>Свежие подходящие</b>\n\nЗа последнее время подходящих чистых вакансий пока нет — проверь фильтры или дождись следующего цикла."
+            else f"{ico('search')} <b>Свежие подходящие</b>\n\nЗа последнее время подходящих чистых вакансий пока нет — проверь фильтры или дождись следующего цикла."
         )
         if callback.message:
-            await callback.message.edit_text(
+            await safe_edit_text(
+                callback.message,
                 preview_text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=preview_kb.as_markup(),
                 disable_web_page_preview=True,
             )
         await callback.answer()
+        return
+
+    if action == "reset_defaults":
+        user_filter = await storage.update_user_filter(user_id, **DEFAULT_USER_FILTER_VALUES)
+        text = _format_approved_summary(user, user_filter)
+        kb = _build_settings_main_keyboard(user)
+        if callback.message:
+            await safe_edit_text(
+                callback.message,
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        await callback.answer("Профиль сброшен к дефолту")
         return
 
     if action == "toggle_active":
@@ -1306,7 +1375,7 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
         return
 
     if callback.message:
-        await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        await safe_edit_text(callback.message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
     await callback.answer()
 
 
@@ -1394,7 +1463,8 @@ async def handle_vac_card_callback(callback: CallbackQuery, callback_data: VacCa
 
     if callback_data.action == "expand":
         if callback.message:
-            await callback.message.edit_text(
+            await safe_edit_text(
+                callback.message,
                 build_vacancy_dm_text(vacancy, expanded=True),
                 reply_markup=build_vacancy_dm_keyboard(
                     delivery_id=callback_data.delivery_id,
@@ -1411,7 +1481,8 @@ async def handle_vac_card_callback(callback: CallbackQuery, callback_data: VacCa
 
     if callback_data.action == "collapse":
         if callback.message:
-            await callback.message.edit_text(
+            await safe_edit_text(
+                callback.message,
                 build_vacancy_dm_text(vacancy, expanded=False),
                 reply_markup=build_vacancy_dm_keyboard(
                     delivery_id=callback_data.delivery_id,
@@ -1469,16 +1540,17 @@ async def handle_vac_report_callback(callback: CallbackQuery, callback_data: Vac
         builder = InlineKeyboardBuilder()
         btns: List[InlineKeyboardButton] = []
         if delivery.vacancy.url:
-            btns.append(InlineKeyboardButton(text="🔗 Открыть вакансию", url=delivery.vacancy.url))
+            btns.append(btn("Открыть вакансию", "link", url=delivery.vacancy.url))
         btns.append(
-            InlineKeyboardButton(
-                text="✅ Жалоба отправлена",
+            btn(
+                "Жалоба отправлена",
+                "check",
                 callback_data=VacSettingsCB(action="noop").pack(),
             )
         )
         builder.row(*btns)
         try:
-            await callback.message.edit_reply_markup(reply_markup=builder.as_markup())
+            await safe_edit_reply_markup(callback.message, reply_markup=builder.as_markup())
         except Exception as exc:
             logger.debug(f"[vacancies] Could not edit report keyboard: {exc}")
 
@@ -1497,7 +1569,7 @@ async def handle_vac_report_callback(callback: CallbackQuery, callback_data: Vac
         url_line = f'• Ссылка: <a href="{safe_url}">Открыть</a>' if safe_url else "• Ссылка: —"
 
         admin_text = (
-            "🚩 <b>Жалоба на вакансию (звонки / развод)</b>\n\n"
+            f"{ico('flag')} <b>Жалоба на вакансию (звонки / развод)</b>\n\n"
             f"• Заголовок: <b>{safe_title}</b>\n"
             f"• Работодатель: {safe_emp} (<code>{safe_emp_id}</code>)\n"
             f"{url_line}\n"
@@ -1505,17 +1577,20 @@ async def handle_vac_report_callback(callback: CallbackQuery, callback_data: Vac
         )
         mod_kb = InlineKeyboardBuilder()
         mod_kb.row(
-            InlineKeyboardButton(
-                text="🚫 Забанить работодателя",
+            btn(
+                "Забанить работодателя",
+                "ban",
                 callback_data=VacAdminModCB(action="ban_emp", vacancy_id=delivery.vacancy_id).pack(),
             ),
-            InlineKeyboardButton(
-                text="✅ Ложная тревога",
+            btn(
+                "Ложная тревога",
+                "check",
                 callback_data=VacAdminModCB(action="false_pos", vacancy_id=delivery.vacancy_id).pack(),
             ),
         )
         try:
-            await callback.bot.send_message(
+            await safe_send_message(
+                callback.bot,
                 chat_id=settings.ADMIN_USER_ID,
                 text=admin_text,
                 parse_mode=ParseMode.HTML,
@@ -1593,6 +1668,69 @@ async def handle_vac_admin_mod_callback(callback: CallbackQuery, callback_data: 
     await callback.answer("Неизвестное действие", show_alert=True)
 
 
+async def _build_vac_status_text(storage: Any) -> str:
+    counts = await storage.count_users_by_status()
+    rules = await storage.list_blocklist_rules()
+    preapproved = await storage.list_preapproved_usernames()
+
+    last_ingest = VACANCY_STATS.get("last_ingest_at")
+    last_ingest_str = last_ingest.strftime("%H:%M:%S UTC") if last_ingest else "—"
+    last_dispatch = VACANCY_STATS.get("last_dispatch_at")
+    last_dispatch_str = last_dispatch.strftime("%H:%M:%S UTC") if last_dispatch else "—"
+    last_errors = VACANCY_STATS.get("last_errors") or []
+
+    hh_status = VACANCY_STATS.get("hh_status")
+    llm_today = LLM_DAILY_QUOTA.current_count()
+    llm_limit = int(settings.LLM_MAX_CALLS_PER_DAY)
+
+    lines = [
+        f"{ico('stats')} <b>Телеметрия модуля вакансий</b>",
+        f"• Циклов сбора: <b>{VACANCY_STATS.get('cycles_total', 0)}</b> (последний: {last_ingest_str})",
+        f"• Последняя рассылка: {last_dispatch_str}",
+        f"• Сырые: HH <b>{VACANCY_STATS.get('hh_raw', 0)}</b> | TG <b>{VACANCY_STATS.get('tg_raw', 0)}</b> | Habr <b>{VACANCY_STATS.get('habr_raw', 0)}</b>",
+        f"• Сохранено новых: <b>{VACANCY_STATS.get('saved_new', 0)}</b> "
+        f"(✅ {VACANCY_STATS.get('clean', 0)} / ⚠️ {VACANCY_STATS.get('suspect', 0)} / 🚫 {VACANCY_STATS.get('rejected', 0)})",
+        f"• LLM проверок: <b>{VACANCY_STATS.get('llm_checked', 0)}</b> (Groq сегодня: <b>{llm_today}/{llm_limit}</b>)",
+        f"• В очереди / Отправлено DM: <b>{VACANCY_STATS.get('enqueued', 0)}</b> / <b>{VACANCY_STATS.get('dm_sent_total', 0)}</b>",
+        f"• Ошибки DM / Блокировки / Тишина: <b>{VACANCY_STATS.get('dm_failed_total', 0)}</b> / "
+        f"<b>{VACANCY_STATS.get('dm_blocked_total', 0)}</b> / <b>{VACANCY_STATS.get('dm_quiet_deferred', 0)}</b>",
+        f"• Пользователи: approved <b>{counts.get('approved', 0)}</b> | pending <b>{counts.get('pending', 0)}</b> | banned <b>{counts.get('banned', 0)}</b> (whitelist: <b>{len(preapproved)}</b>)",
+        f"• Правил в блок-листе: <b>{len(rules)}</b>",
+    ]
+    if hh_status == "skipped (no token)":
+        lines.insert(4, "• HH: <code>hh: skipped (no token)</code>")
+    if last_errors:
+        err_str = "; ".join(html.escape(str(e)) for e in last_errors[-3:])
+        lines.append(f"• Последние ошибки: <code>{err_str}</code>")
+    return "\n".join(lines)
+
+
+async def _execute_vac_run_now(storage: Any, bot: Any) -> str:
+    tg_channels = parse_tg_channels_csv(settings.VACANCY_TG_CHANNELS)
+    ingest_res = await run_vacancy_ingest_cycle(
+        storage=storage,
+        bot=bot,
+        hh_user_agent=settings.HH_USER_AGENT,
+        hh_access_token=settings.HH_ACCESS_TOKEN,
+        tg_channels=tg_channels,
+        llm_api_key=settings.LLM_API_KEY,
+        llm_base_url=settings.LLM_BASE_URL,
+        llm_model=settings.LLM_MODEL,
+    )
+
+    dispatch_res = {"sent": 0, "failed": 0, "blocked": 0, "quiet_deferred": 0}
+    if bot is not None:
+        dispatch_res = await dispatch_pending_deliveries(bot, storage, limit=40)
+
+    return (
+        f"{ico('fire')} <b>Ручной прогон завершён</b>\n"
+        f"• new: <b>{ingest_res['saved_new']}</b> | clean: <b>{ingest_res['clean']}</b> | "
+        f"enqueued: <b>{ingest_res['enqueued']}</b>\n"
+        f"• sent: <b>{dispatch_res['sent']}</b> | quiet_deferred: <b>{dispatch_res['quiet_deferred']}</b> | "
+        f"failed: <b>{dispatch_res['failed']}</b>"
+    )
+
+
 @vacancies_router.message(Command("vac_status"))
 async def handle_vac_status(message: Message) -> None:
     if not _is_admin(message.from_user):
@@ -1603,37 +1741,8 @@ async def handle_vac_status(message: Message) -> None:
         await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
         return
 
-    counts = await storage.count_users_by_status()
-    rules = await storage.list_blocklist_rules()
-
-    last_ingest = VACANCY_STATS.get("last_ingest_at")
-    last_ingest_str = last_ingest.strftime("%H:%M:%S UTC") if last_ingest else "—"
-    last_dispatch = VACANCY_STATS.get("last_dispatch_at")
-    last_dispatch_str = last_dispatch.strftime("%H:%M:%S UTC") if last_dispatch else "—"
-    last_errors = VACANCY_STATS.get("last_errors") or []
-
-    hh_status = VACANCY_STATS.get("hh_status")
-    lines = [
-        "📊 <b>Телеметрия модуля вакансий</b>",
-        f"• Циклов сбора: <b>{VACANCY_STATS.get('cycles_total', 0)}</b> (последний: {last_ingest_str})",
-        f"• Последняя рассылка: {last_dispatch_str}",
-        f"• Сырые: HH <b>{VACANCY_STATS.get('hh_raw', 0)}</b> | TG <b>{VACANCY_STATS.get('tg_raw', 0)}</b> | Habr <b>{VACANCY_STATS.get('habr_raw', 0)}</b>",
-        f"• Сохранено новых: <b>{VACANCY_STATS.get('saved_new', 0)}</b> "
-        f"(✅ {VACANCY_STATS.get('clean', 0)} / ⚠️ {VACANCY_STATS.get('suspect', 0)} / 🚫 {VACANCY_STATS.get('rejected', 0)})",
-        f"• LLM проверок: <b>{VACANCY_STATS.get('llm_checked', 0)}</b>",
-        f"• В очереди / Отправлено DM: <b>{VACANCY_STATS.get('enqueued', 0)}</b> / <b>{VACANCY_STATS.get('dm_sent_total', 0)}</b>",
-        f"• Ошибки DM / Блокировки / Тишина: <b>{VACANCY_STATS.get('dm_failed_total', 0)}</b> / "
-        f"<b>{VACANCY_STATS.get('dm_blocked_total', 0)}</b> / <b>{VACANCY_STATS.get('dm_quiet_deferred', 0)}</b>",
-        f"• Пользователи: approved <b>{counts.get('approved', 0)}</b> | pending <b>{counts.get('pending', 0)}</b> | banned <b>{counts.get('banned', 0)}</b>",
-        f"• Правил в блок-листе: <b>{len(rules)}</b>",
-    ]
-    if hh_status == "skipped (no token)":
-        lines.insert(4, "• HH: <code>hh: skipped (no token)</code>")
-    if last_errors:
-        err_str = "; ".join(html.escape(str(e)) for e in last_errors[-3:])
-        lines.append(f"• Последние ошибки: <code>{err_str}</code>")
-
-    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+    text = await _build_vac_status_text(storage)
+    await safe_answer(message, text, parse_mode=ParseMode.HTML)
 
 
 @vacancies_router.message(Command("vac_run_now"))
@@ -1646,29 +1755,8 @@ async def handle_vac_run_now(message: Message) -> None:
         await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
         return
 
-    tg_channels = parse_tg_channels_csv(settings.VACANCY_TG_CHANNELS)
-    ingest_res = await run_vacancy_ingest_cycle(
-        storage=storage,
-        hh_user_agent=settings.HH_USER_AGENT,
-        hh_access_token=settings.HH_ACCESS_TOKEN,
-        tg_channels=tg_channels,
-        llm_api_key=settings.LLM_API_KEY,
-        llm_base_url=settings.LLM_BASE_URL,
-        llm_model=settings.LLM_MODEL,
-    )
-
-    dispatch_res = {"sent": 0, "failed": 0, "blocked": 0, "quiet_deferred": 0}
-    if message.bot is not None:
-        dispatch_res = await dispatch_pending_deliveries(message.bot, storage, limit=40)
-
-    await message.answer(
-        "⚡ <b>Ручной прогон завершён</b>\n"
-        f"• new: <b>{ingest_res['saved_new']}</b> | clean: <b>{ingest_res['clean']}</b> | "
-        f"enqueued: <b>{ingest_res['enqueued']}</b>\n"
-        f"• sent: <b>{dispatch_res['sent']}</b> | quiet_deferred: <b>{dispatch_res['quiet_deferred']}</b> | "
-        f"failed: <b>{dispatch_res['failed']}</b>",
-        parse_mode=ParseMode.HTML,
-    )
+    text = await _execute_vac_run_now(storage, message.bot)
+    await safe_answer(message, text, parse_mode=ParseMode.HTML)
 
 
 @vacancies_router.message(Command("vac_purge_old"))
@@ -1682,7 +1770,403 @@ async def handle_vac_purge_old(message: Message) -> None:
         return
 
     deleted = await storage.purge_vacancies()
-    await message.answer(
-        f"🧹 Очищено старых вакансий: <b>{deleted}</b> (пользователи, фильтры и блок-лист сохранены).",
+    await safe_answer(
+        message,
+        f"{ico('trash')} Очищено старых вакансий: <b>{deleted}</b> (пользователи, фильтры и блок-лист сохранены).",
         parse_mode=ParseMode.HTML,
     )
+
+
+# ---------------- Interactive /admin panel (v2.3) ----------------
+
+def _build_admin_back_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        btn(
+            "Назад в /admin",
+            "back",
+            callback_data=VacAdminPanelCB(action="main").pack(),
+        )
+    )
+    return builder.as_markup()
+
+
+def _build_admin_main_screen() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        f"{ico('settings')} <b>Админ-панель модуля вакансий</b>\n\n"
+        "<blockquote>"
+        "• <b>Статус</b> — БД, воркеры и расход Groq LLM\n"
+        "• <b>Запустить сбор</b> — принудительный цикл прямо сейчас\n"
+        "• <b>Доступы</b> — выдать доступ по @username или отозвать\n"
+        "• <b>Блок-лист</b> — забанить компанию или стоп-слово\n"
+        "• <b>Кэш</b> — очистить старые вакансии (фильтры сохранятся)"
+        "</blockquote>"
+    )
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        btn("Статус", "stats", callback_data=VacAdminPanelCB(action="status").pack()),
+        btn("Запустить сбор", "play", callback_data=VacAdminPanelCB(action="run_now").pack()),
+    )
+    builder.row(
+        btn("Предпросмотр TG", "search", callback_data=VacAdminPanelCB(action="peek", value="tg").pack()),
+        btn("Предпросмотр Habr", "search", callback_data=VacAdminPanelCB(action="peek", value="habr").pack()),
+    )
+    builder.row(
+        btn("Доступы / @user", "users", callback_data=VacAdminPanelCB(action="access").pack()),
+        btn("Блок-лист", "ban", callback_data=VacAdminPanelCB(action="blocklist").pack()),
+    )
+    builder.row(
+        btn("Очистить кэш", "trash", callback_data=VacAdminPanelCB(action="purge").pack()),
+    )
+    return text, builder.as_markup()
+
+
+async def _build_admin_access_screen(storage: Any) -> tuple[str, InlineKeyboardMarkup]:
+    users = await storage.list_users(limit=20)
+    approved_users = [u for u in users if u.access_status == "approved"]
+    preapproved = await storage.list_preapproved_usernames()
+
+    lines = [f"{ico('users')} <b>Управление доступами</b>\n"]
+    if approved_users:
+        lines.append("<b>Активные (approved):</b>")
+        for u in approved_users[:15]:
+            uname = f"@{html.escape(u.username)}" if u.username else "без username"
+            role_tag = " [admin]" if u.role == "admin" else ""
+            lines.append(f"• <code>{u.telegram_id}</code> {uname}{role_tag}")
+    else:
+        lines.append("<b>Активные (approved):</b> <i>нет</i>")
+
+    lines.append("")
+    if preapproved:
+        lines.append("<b>Ожидают входа (whitelist @username):</b>")
+        for uname in preapproved[:15]:
+            lines.append(f"• @{html.escape(uname)}")
+    else:
+        lines.append("<b>Ожидают входа (whitelist @username):</b> <i>пусто</i>")
+
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        btn(
+            "+ Добавить @username",
+            "plus",
+            callback_data=VacAdminPanelCB(action="ask_whitelist").pack(),
+        )
+    )
+    for u in approved_users:
+        if u.role == "admin" or (settings.ADMIN_USER_ID and u.telegram_id == settings.ADMIN_USER_ID):
+            continue
+        label = f"Отозвать @{u.username}" if u.username else f"Отозвать {u.telegram_id}"
+        builder.row(
+            btn(
+                label[:40],
+                "cross",
+                callback_data=VacAdminPanelCB(action="revoke_uid", value=str(u.telegram_id)).pack(),
+            )
+        )
+    for uname in preapproved[:5]:
+        builder.row(
+            btn(
+                f"Убрать @{uname}"[:40],
+                "cross",
+                callback_data=VacAdminPanelCB(action="del_pre", value=uname[:40]).pack(),
+            )
+        )
+    builder.row(
+        btn(
+            "Назад в /admin",
+            "back",
+            callback_data=VacAdminPanelCB(action="main").pack(),
+        )
+    )
+    return "\n".join(lines), builder.as_markup()
+
+
+async def _build_admin_blocklist_screen(storage: Any) -> tuple[str, InlineKeyboardMarkup]:
+    rules = await storage.list_blocklist_rules()
+    lines = [f"{ico('ban')} <b>Глобальный блок-лист ({len(rules)})</b>\n"]
+    if rules:
+        for idx, r in enumerate(rules[:20], start=1):
+            reason_part = f" — {html.escape(r.reason)}" if r.reason else ""
+            lines.append(
+                f"{idx}. <b>{html.escape(r.rule_type)}</b>: <code>{html.escape(r.pattern)}</code>{reason_part}"
+            )
+        if len(rules) > 20:
+            lines.append(f"\n<i>… и ещё {len(rules) - 20} правил</i>")
+    else:
+        lines.append("<i>Блок-лист пока пуст.</i>")
+
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        btn(
+            "+ Забанить компанию",
+            "ban",
+            callback_data=VacAdminPanelCB(action="ask_ban_company").pack(),
+        ),
+        btn(
+            "+ Забанить слово",
+            "ban",
+            callback_data=VacAdminPanelCB(action="ask_ban_word").pack(),
+        ),
+    )
+    builder.row(
+        btn(
+            "Назад в /admin",
+            "back",
+            callback_data=VacAdminPanelCB(action="main").pack(),
+        )
+    )
+    return "\n".join(lines), builder.as_markup()
+
+
+@vacancies_router.message(Command("admin"))
+async def handle_admin_panel(message: Message) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    if message.from_user:
+        _ADMIN_PENDING_INPUT.pop(message.from_user.id, None)
+
+    text, kb = _build_admin_main_screen()
+    await safe_answer(message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@vacancies_router.callback_query(VacAdminPanelCB.filter())
+async def handle_admin_panel_callback(
+    callback: CallbackQuery,
+    callback_data: VacAdminPanelCB,
+) -> None:
+    if not _is_admin(callback.from_user):
+        await callback.answer("⛔ Нет доступа", show_alert=True)
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await callback.answer("⛔ Модуль вакансий выключен", show_alert=True)
+        return
+
+    admin_id = callback.from_user.id
+    action = callback_data.action
+    val = callback_data.value
+
+    if action == "main":
+        _ADMIN_PENDING_INPUT.pop(admin_id, None)
+        text, kb = _build_admin_main_screen()
+        if callback.message:
+            await safe_edit_text(callback.message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action == "status":
+        _ADMIN_PENDING_INPUT.pop(admin_id, None)
+        text = await _build_vac_status_text(storage)
+        if callback.message:
+            await safe_edit_text(
+                callback.message,
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_admin_back_keyboard(),
+            )
+        await callback.answer()
+        return
+
+    if action == "run_now":
+        _ADMIN_PENDING_INPUT.pop(admin_id, None)
+        text = await _execute_vac_run_now(storage, callback.bot)
+        if callback.message:
+            await safe_edit_text(
+                callback.message,
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_admin_back_keyboard(),
+            )
+        await callback.answer("Цикл завершён")
+        return
+
+    if action == "peek" and val in ("tg", "habr", "hh", "all"):
+        _ADMIN_PENDING_INPUT.pop(admin_id, None)
+        text = await _build_peek_vacancies_text(val)
+        if callback.message:
+            await safe_edit_text(
+                callback.message,
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_admin_back_keyboard(),
+                disable_web_page_preview=True,
+            )
+        await callback.answer()
+        return
+
+    if action == "purge":
+        _ADMIN_PENDING_INPUT.pop(admin_id, None)
+        deleted = await storage.purge_vacancies()
+        text = (
+            f"{ico('trash')} Очищено старых вакансий: <b>{deleted}</b> "
+            "(пользователи, фильтры и блок-лист сохранены)."
+        )
+        if callback.message:
+            await safe_edit_text(
+                callback.message,
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_admin_back_keyboard(),
+            )
+        await callback.answer("Кэш очищен")
+        return
+
+    if action == "access":
+        _ADMIN_PENDING_INPUT.pop(admin_id, None)
+        text, kb = await _build_admin_access_screen(storage)
+        if callback.message:
+            await safe_edit_text(callback.message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action == "revoke_uid" and val.isdigit():
+        target_id = int(val)
+        await storage.set_user_access(target_id, "banned")
+        text, kb = await _build_admin_access_screen(storage)
+        if callback.message:
+            await safe_edit_text(callback.message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        await callback.answer("Доступ отозван")
+        return
+
+    if action == "del_pre" and val:
+        await storage.remove_preapproved_username(val)
+        text, kb = await _build_admin_access_screen(storage)
+        if callback.message:
+            await safe_edit_text(callback.message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        await callback.answer("Удалено из whitelist")
+        return
+
+    if action == "blocklist":
+        _ADMIN_PENDING_INPUT.pop(admin_id, None)
+        text, kb = await _build_admin_blocklist_screen(storage)
+        if callback.message:
+            await safe_edit_text(callback.message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action in ("ask_whitelist", "ask_ban_company", "ask_ban_word"):
+        mode_map = {
+            "ask_whitelist": (
+                "add_whitelist",
+                f"{ico('users')} <b>Добавить в whitelist</b>\n\nОтправьте следующим сообщением <code>@username</code> пользователя.",
+                "access",
+            ),
+            "ask_ban_company": (
+                "ban_company",
+                f"{ico('ban')} <b>Забанить компанию</b>\n\nОтправьте следующим сообщением название компании.",
+                "blocklist",
+            ),
+            "ask_ban_word": (
+                "ban_word",
+                f"{ico('ban')} <b>Забанить стоп-слово</b>\n\nОтправьте следующим сообщением слово или фразу для глобального блок-листа.",
+                "blocklist",
+            ),
+        }
+        mode, prompt_text, back_action = mode_map[action]
+        _ADMIN_PENDING_INPUT[admin_id] = {"mode": mode, "panel_message": callback.message}
+        cancel_kb = InlineKeyboardBuilder()
+        cancel_kb.row(
+            btn("Отмена", "back", callback_data=VacAdminPanelCB(action=back_action).pack())
+        )
+        if callback.message:
+            await safe_edit_text(
+                callback.message,
+                prompt_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb.as_markup(),
+            )
+        await callback.answer()
+        return
+
+    await callback.answer("Неизвестное действие", show_alert=True)
+
+
+@vacancies_router.message(
+    F.from_user.func(lambda u: bool(u and _is_admin(u) and u.id in _ADMIN_PENDING_INPUT))
+    & F.text
+    & ~F.text.startswith("/")
+)
+async def handle_admin_pending_input(message: Message) -> None:
+    if not _is_admin(message.from_user):
+        return
+    admin_id = message.from_user.id
+    state = _ADMIN_PENDING_INPUT.pop(admin_id, None)
+    if not state:
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    raw_text = (message.text or "").strip()
+    mode = state.get("mode")
+
+    if mode == "add_whitelist":
+        norm = normalize_username(raw_text.split()[0] if raw_text else "")
+        if not norm:
+            await safe_answer(
+                message,
+                f"{ico('cross')} Некорректный username. Попробуйте снова через /admin.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_admin_back_keyboard(),
+            )
+            return
+        existing = await storage.get_user_by_username(norm)
+        if existing is not None:
+            await storage.set_user_access(existing.telegram_id, "approved")
+            await storage.ensure_default_filter(existing.telegram_id)
+            notice = f"{ico('check')} Пользователь @{html.escape(norm)} сразу одобрен.\n\n"
+        else:
+            await storage.add_preapproved_username(norm, added_by=admin_id)
+            notice = f"{ico('check')} @{html.escape(norm)} добавлен в whitelist (авто-одобрение при входе).\n\n"
+        screen_text, kb = await _build_admin_access_screen(storage)
+        await safe_answer(message, notice + screen_text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if mode == "ban_company":
+        if not raw_text:
+            await safe_answer(
+                message,
+                f"{ico('cross')} Пустое название компании.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_admin_back_keyboard(),
+            )
+            return
+        await storage.add_blocklist_rule(
+            rule_type="employer_regex",
+            pattern=re.escape(raw_text),
+            reason="admin_panel",
+            added_by=admin_id,
+        )
+        screen_text, kb = await _build_admin_blocklist_screen(storage)
+        notice = f"{ico('ban')} Компания <code>{html.escape(raw_text)}</code> добавлена в блок-лист.\n\n"
+        await safe_answer(message, notice + screen_text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if mode == "ban_word":
+        if not raw_text:
+            await safe_answer(
+                message,
+                f"{ico('cross')} Пустое стоп-слово.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_admin_back_keyboard(),
+            )
+            return
+        await storage.add_blocklist_rule(
+            rule_type="text_regex",
+            pattern=re.escape(raw_text),
+            reason="admin_panel",
+            added_by=admin_id,
+        )
+        screen_text, kb = await _build_admin_blocklist_screen(storage)
+        notice = f"{ico('ban')} Стоп-слово <code>{html.escape(raw_text)}</code> добавлено в блок-лист.\n\n"
+        await safe_answer(message, notice + screen_text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return

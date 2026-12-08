@@ -33,10 +33,16 @@ CREATE TABLE IF NOT EXISTS vac_access_invites (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS vac_preapproved_usernames (
+    username TEXT PRIMARY KEY,
+    added_by BIGINT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS vac_user_filters (
     id SERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL UNIQUE REFERENCES vac_users(telegram_id) ON DELETE CASCADE,
-    categories TEXT[] NOT NULL DEFAULT '{}',
+    categories TEXT[] NOT NULL DEFAULT ARRAY['support_chat', 'moderator', 'assistant']::TEXT[],
     include_keywords TEXT[] NOT NULL DEFAULT '{}',
     exclude_keywords TEXT[] NOT NULL DEFAULT '{}',
     min_salary_rub INTEGER NOT NULL DEFAULT 0,
@@ -44,8 +50,8 @@ CREATE TABLE IF NOT EXISTS vac_user_filters (
     strict_remote_only BOOLEAN NOT NULL DEFAULT TRUE,
     no_calls BOOLEAN NOT NULL DEFAULT TRUE,
     no_sales BOOLEAN NOT NULL DEFAULT TRUE,
-    no_experience_only BOOLEAN NOT NULL DEFAULT FALSE,
-    min_quality_score SMALLINT NOT NULL DEFAULT 0,
+    no_experience_only BOOLEAN NOT NULL DEFAULT TRUE,
+    min_quality_score SMALLINT NOT NULL DEFAULT 45,
     region_note TEXT NOT NULL DEFAULT 'РФ',
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -117,8 +123,13 @@ CREATE TABLE IF NOT EXISTS vac_global_blocklist (
 );
 
 -- Idempotent v2.0 schema migrations (preserve existing users, filters, and blocklist)
-ALTER TABLE vac_user_filters ADD COLUMN IF NOT EXISTS no_experience_only BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE vac_user_filters ADD COLUMN IF NOT EXISTS min_quality_score SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE vac_user_filters ADD COLUMN IF NOT EXISTS no_experience_only BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE vac_user_filters ADD COLUMN IF NOT EXISTS min_quality_score SMALLINT NOT NULL DEFAULT 45;
+
+-- Idempotent v2.3 default profile migration for newly created filters
+ALTER TABLE vac_user_filters ALTER COLUMN categories SET DEFAULT ARRAY['support_chat', 'moderator', 'assistant']::TEXT[];
+ALTER TABLE vac_user_filters ALTER COLUMN no_experience_only SET DEFAULT TRUE;
+ALTER TABLE vac_user_filters ALTER COLUMN min_quality_score SET DEFAULT 45;
 
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS experience_level TEXT NOT NULL DEFAULT 'unknown';
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS no_experience_ok BOOLEAN NOT NULL DEFAULT FALSE;

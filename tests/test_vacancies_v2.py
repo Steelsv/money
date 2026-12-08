@@ -288,8 +288,8 @@ def test_dm_card_blockquote_and_quality_badge():
         summary_clean="Ответы в чате без звонков, официальное оформление <OK>.",
     )
     compact = build_vacancy_dm_text(v, expanded=False)
-    assert "🔔 <b>Новая вакансия</b>" in compact
-    assert "🔥 Топ-предложение (85/100)" in compact
+    assert "<b>Новая вакансия</b>" in compact
+    assert "Топ-предложение (85/100)" in compact
     assert "Без опыта" in compact
 
     expanded = build_vacancy_dm_text(v, expanded=True)
@@ -320,7 +320,12 @@ def test_router_v2_callbacks_and_purge_preserves_users_filters_blocklist(monkeyp
             answer=AsyncMock(),
         )
 
-        # Toggle no_experience_only
+        # Toggle no_experience_only (starts True by default -> False -> True)
+        await handle_vac_settings_callback(
+            cb, VacSettingsCB(action="toggle_anti", value="no_experience_only")
+        )
+        uf = await storage.get_user_filter(999)
+        assert uf.no_experience_only is False
         await handle_vac_settings_callback(
             cb, VacSettingsCB(action="toggle_anti", value="no_experience_only")
         )

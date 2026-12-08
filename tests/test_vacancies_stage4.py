@@ -120,6 +120,8 @@ def _chelyabinsk_user_and_filter(**filter_overrides):
         strict_remote_only=True,
         no_calls=True,
         no_sales=True,
+        no_experience_only=False,
+        min_quality_score=0,
     )
     f_defaults.update(filter_overrides)
     return user, VacUserFilter(**f_defaults)
@@ -238,7 +240,7 @@ def test_dispatcher_sends_escaped_html_and_buttons():
         kb = kwargs["reply_markup"]
         all_buttons = [btn for row in kb.inline_keyboard for btn in row]
         assert len(all_buttons) == 1
-        assert all_buttons[0].text == "💼 Открыть вакансию"
+        assert "Открыть вакансию" in all_buttons[0].text
         assert (all_buttons[0].callback_data or "").startswith("vac_crd:expand:")
         assert await storage.fetch_pending_deliveries() == []
 
@@ -425,6 +427,8 @@ def test_e2e_ingest_and_dispatch_two_users_no_duplicates():
             categories=["support_chat"],
             no_calls=True,
             no_sales=True,
+            no_experience_only=False,
+            min_quality_score=0,
         )
         # User B: sales, allows calls & sales
         await storage.upsert_user(7002, username="user_b", access_status="approved")
@@ -434,6 +438,8 @@ def test_e2e_ingest_and_dispatch_two_users_no_duplicates():
             categories=["sales"],
             no_calls=False,
             no_sales=False,
+            no_experience_only=False,
+            min_quality_score=0,
         )
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
@@ -497,10 +503,12 @@ def test_inline_settings_callbacks_and_pause(monkeypatch):
         await handle_jobs(msg)
         assert msg.answer.await_args.kwargs["reply_markup"] is not None
 
-        # Toggle category support_chat
+        # Toggle category support_chat (starts in default categories -> removed on first toggle, added back on second)
         cb = _make_callback(u)
         await handle_vac_settings_callback(cb, VacSettingsCB(action="toggle_cat", value="support_chat"))
-        assert (await storage.get_user_filter(8001)).categories == ["support_chat"]
+        assert "support_chat" not in (await storage.get_user_filter(8001)).categories
+        await handle_vac_settings_callback(cb, VacSettingsCB(action="toggle_cat", value="support_chat"))
+        assert "support_chat" in (await storage.get_user_filter(8001)).categories
 
         # Toggle anti-filter no_calls -> False
         await handle_vac_settings_callback(cb, VacSettingsCB(action="toggle_anti", value="no_calls"))

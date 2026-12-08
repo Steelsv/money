@@ -14,6 +14,7 @@ from src.vacancies.models import (
     compute_vacancy_content_hash,
     detect_vacancy_categories,
     extract_ru_salary_range,
+    strip_leading_emojis,
 )
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,73 @@ TG_PROMO_MARKERS = (
 
 _INVISIBLE_WS_RE = re.compile(r"[\u2800\u200b\u200c\u200d\ufeff\xa0]")
 _LEADING_NOISE_RE = re.compile(r"^[\s🔥⚡💼🚀✅📌📍⭐️🌟💎🎯👉👉🏻👇📢❗‼️•\-–—|/:]+")
+
+_GENERIC_VACANCY_PREFIX_RE = re.compile(
+    r"^(?:[^\wА-Яа-яЁё]*\s*)?вакансия\s*(?:[—–:-]\s*(.*))?$",
+    re.IGNORECASE,
+)
+_LOCATION_FORMAT_TOKENS = {
+    "удаленно",
+    "удалённо",
+    "удаленка",
+    "удалёнка",
+    "remote",
+    "москва",
+    "мск",
+    "санкт-петербург",
+    "санкт петербург",
+    "спб",
+    "питер",
+    "рф",
+    "россия",
+    "офис",
+    "гибрид",
+    "онлайн",
+    "мир",
+    "весь мир",
+    "worldwide",
+    "екатеринбург",
+    "екб",
+    "казань",
+    "новосибирск",
+    "нск",
+    "краснодар",
+    "сочи",
+    "минск",
+    "беларусь",
+    "казахстан",
+    "алматы",
+    "астана",
+    "тбилиси",
+    "дубай",
+    "кипр",
+    "европа",
+    "сша",
+    "полный день",
+    "частичная занятость",
+    "фриланс",
+    "проектная работа",
+    "full-time",
+    "part-time",
+    "fulltime",
+    "parttime",
+}
+
+
+def _is_generic_vacancy_header(line: str) -> bool:
+    """Return True for boilerplate headers like 'Вакансия — Удалённо' or 'Вакансия — Москва / Удалённо'."""
+    m = _GENERIC_VACANCY_PREFIX_RE.match(line.strip())
+    if not m:
+        return False
+    tail = (m.group(1) or "").strip()
+    if not tail:
+        return True
+    segments = [seg.strip(" .!?,()").lower().replace("ё", "е") for seg in re.split(r"[/,|•·]+", tail)]
+    non_empty = [s for s in segments if s]
+    if not non_empty:
+        return True
+    norm_allowed = {t.replace("ё", "е") for t in _LOCATION_FORMAT_TOKENS}
+    return all(seg in norm_allowed for seg in non_empty)
 
 _RESUME_PERSON_RE = re.compile(
     r"👤\s*[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+,\s*\d{2}\s*(?:год|года|лет)\b"
@@ -58,20 +126,25 @@ _TG_REMOTE_RE = re.compile(
 
 def _extract_tg_title(text: str) -> str:
     normalized = _INVISIBLE_WS_RE.sub(" ", text or "")
+    skipped_header: Optional[str] = None
     for line in normalized.splitlines():
         cleaned = line.strip()
         if not cleaned:
             continue
-        cleaned = _LEADING_NOISE_RE.sub("", cleaned).strip()
+        cleaned = strip_leading_emojis(_LEADING_NOISE_RE.sub("", cleaned).strip())
         # Strip leading hashtag tokens (e.g. "#вакансия #удаленка Менеджер")
         cleaned = re.sub(r"^(?:#[\wа-яА-ЯёЁ]+\s*)+", "", cleaned).strip()
-        cleaned = _LEADING_NOISE_RE.sub("", cleaned).strip()
+        cleaned = strip_leading_emojis(_LEADING_NOISE_RE.sub("", cleaned).strip())
         if not cleaned or cleaned.startswith("#") or not re.search(r"[a-zA-Zа-яА-ЯёЁ0-9]", cleaned):
+            continue
+        if _is_generic_vacancy_header(cleaned):
+            if skipped_header is None:
+                skipped_header = cleaned
             continue
         if len(cleaned) > MAX_TITLE_LEN:
             return cleaned[: MAX_TITLE_LEN - 3].rstrip() + "..."
         return cleaned
-    fallback = re.sub(r"\s+", " ", normalized).strip()
+    fallback = skipped_header or strip_leading_emojis(re.sub(r"\s+", " ", normalized).strip())
     if len(fallback) > MAX_TITLE_LEN:
         return fallback[: MAX_TITLE_LEN - 3].rstrip() + "..."
     return fallback

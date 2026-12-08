@@ -15,7 +15,9 @@ from src.vacancies.models import (
     compute_vacancy_content_hash,
     detect_vacancy_categories,
     extract_ru_salary_range,
+    strip_leading_emojis,
 )
+from src.vacancies.quality import normalize_habr_skills_block
 
 logger = logging.getLogger(__name__)
 
@@ -27,20 +29,49 @@ _EMPLOYER_FROM_DESC_RE = re.compile(
     r"(?:компания|работодатель)\s*[:—\-]\s*([^\n.;,]{2,80})",
     re.IGNORECASE,
 )
-_HABR_EMPTY_SKILLS_RE = re.compile(r"(?:^|\s)Требуемые\s+навыки\s*:\s*[.,;\s]*(?=$|\n)", re.IGNORECASE)
+_HABR_EMPTY_SKILLS_RE = re.compile(
+    r"(?:^|\s)(?:Требуемые\s+)?[Нн]авыки\s*:\s*[.,;\s]*(?=$|\n)",
+    re.IGNORECASE,
+)
 _HABR_LEADING_CITY_RE = re.compile(
     r"^\s*[А-ЯЁA-Z][а-яёa-z-]+(?:\s+[А-ЯЁA-Z][а-яёa-z-]+)?\s*\((?:Россия|РФ|Беларусь|Казахстан|Удалённо|Удаленно)[^)]*\)\.?\s*",
     re.IGNORECASE,
 )
+_HABR_SALARY_PART_RE = re.compile(
+    r"(?:(?:от|до)\s+\d|\d[\d\s\u00a0\u202f]*(?:₽|руб(?:\.|лей|ля)?|р\.|\$|usd|€|eur))",
+    re.IGNORECASE,
+)
+_HABR_PAREN_RE = re.compile(r"\(([^()]+)\)")
 
 
-def _clean_habr_title(raw_title: str) -> str:
+def _strip_salary_from_habr_title(title: str) -> str:
+    """Remove salary ranges inside parentheses while keeping city names like '(Москва)'."""
+
+    def _replace_paren(match: re.Match[str]) -> str:
+        inner = match.group(1) or ""
+        if not _HABR_SALARY_PART_RE.search(inner):
+            return match.group(0)
+        kept = [
+            part.strip()
+            for part in inner.split(",")
+            if part.strip() and not _HABR_SALARY_PART_RE.search(part)
+        ]
+        return f"({', '.join(kept)})" if kept else ""
+
+    cleaned = _HABR_PAREN_RE.sub(_replace_paren, title)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _clean_habr_title(raw_title: str, *, strip_salary: bool = True) -> str:
     title = clean_html(raw_title).strip()
     m = _HABR_TITLE_WRAP_RE.match(title)
     if m:
         role = m.group(1).strip()
         rest = title[m.end() :].strip()
         title = f"{role} {rest}".strip() if rest else role
+    if strip_salary:
+        title = _strip_salary_from_habr_title(title)
+    title = strip_leading_emojis(title)
     return re.sub(r"\s+", " ", title).strip()
 
 
@@ -144,19 +175,22 @@ async def fetch_habr_remote_vacancies(
             continue
 
         raw_title = str(entry.get("title") or "")
-        title = _clean_habr_title(raw_title)
+        title_with_salary = _clean_habr_title(raw_title, strip_salary=False)
+        title = _clean_habr_title(raw_title, strip_salary=True)
         if not title:
             continue
 
         raw_desc = str(entry.get("summary") or entry.get("description") or "")
-        description_clean = clean_html(raw_desc).strip()
-        description_clean = _HABR_LEADING_CITY_RE.sub("", description_clean)
+        raw_desc_clean = clean_html(raw_desc).strip()
+        salary_from, salary_to, currency = extract_ru_salary_range(
+            f"{title_with_salary} {raw_desc_clean}"
+        )
+
+        description_clean = _HABR_LEADING_CITY_RE.sub("", raw_desc_clean)
+        description_clean = normalize_habr_skills_block(description_clean)
         description_clean = _HABR_EMPTY_SKILLS_RE.sub("", description_clean).strip()
 
         employer_name = _extract_habr_employer(entry, title, description_clean)
-        salary_from, salary_to, currency = extract_ru_salary_range(
-            f"{title} {description_clean}"
-        )
         published_at = _parse_published_at(entry)
         categories = detect_vacancy_categories(title, description_clean)
         content_hash = compute_vacancy_content_hash(employer_name, title, description_clean)

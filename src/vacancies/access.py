@@ -58,10 +58,15 @@ async def evaluate_user_access(
                 user_filter=user_filter,
             )
 
-        # Pending user: check if an invite appeared or registration opened
+        # Pending user: check if an invite/whitelist appeared or registration opened
         reg_mode = await storage.get_setting("registration_mode", "invite_only")
         has_invite = bool(norm_username and await storage.consume_invite(norm_username))
-        if has_invite or reg_mode == "open":
+        has_preapproved = bool(
+            norm_username and await storage.is_preapproved_username(norm_username)
+        )
+        if has_preapproved and norm_username:
+            await storage.remove_preapproved_username(norm_username)
+        if has_invite or has_preapproved or reg_mode == "open":
             updated = await storage.set_user_access(telegram_id, "approved")
             user_obj = updated or existing
             user_filter = await storage.ensure_default_filter(telegram_id)
@@ -81,7 +86,12 @@ async def evaluate_user_access(
     # New user
     reg_mode = await storage.get_setting("registration_mode", "invite_only")
     has_invite = bool(norm_username and await storage.consume_invite(norm_username))
-    if has_invite or reg_mode == "open":
+    has_preapproved = bool(
+        norm_username and await storage.is_preapproved_username(norm_username)
+    )
+    if has_preapproved and norm_username:
+        await storage.remove_preapproved_username(norm_username)
+    if has_invite or has_preapproved or reg_mode == "open":
         user = await storage.upsert_user(
             telegram_id=telegram_id,
             username=norm_username,

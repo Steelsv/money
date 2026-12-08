@@ -11,11 +11,12 @@ from aiogram import Bot
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters.callback_data import CallbackData
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from src.ui_icons import btn, ico, safe_send_message
 from src.vacancies.antifraud import has_explicit_no_calls_or_sales
-from src.vacancies.models import NormalizedVacancy
+from src.vacancies.models import NormalizedVacancy, strip_leading_emojis
 from src.vacancies.quality import build_clean_summary, clean_full_description
 from src.vacancies.storage import VacancyStorage
 
@@ -113,7 +114,8 @@ def build_vacancy_dm_text(vacancy: NormalizedVacancy, expanded: bool = False) ->
     """Format an ultra-compact 4-5 line alert or expanded HTML card with <blockquote expandable>."""
     cats = vacancy.categories or ["other"]
 
-    safe_title = html.escape(vacancy.title or "Удалённая вакансия")
+    cleaned_title = strip_leading_emojis(vacancy.title or "") or "Удалённая вакансия"
+    safe_title = html.escape(cleaned_title)
     salary_str = _format_dm_salary(vacancy)
 
     raw_employer = (vacancy.employer_name or "").strip()
@@ -146,14 +148,15 @@ def build_vacancy_dm_text(vacancy: NormalizedVacancy, expanded: bool = False) ->
         experience_label = "Опыт не указан"
 
     if not expanded:
+        exp_prefix = f"{ico('grad')} " if vacancy.no_experience_ok else ""
         lines = [
-            "🔔 <b>Новая вакансия</b>",
+            f"{ico('bell')} <b>Новая вакансия</b>",
             f"<b>{safe_title}</b>",
-            f"💰 ЗП: <b>{salary_str}</b> · 🏢 {employer_or_source}",
-            f"🌍 {remote_label} · {experience_short}",
+            f"{ico('money')} ЗП: <b>{salary_str}</b> · {ico('company')} {employer_or_source}",
+            f"{ico('globe')} {remote_label} · {exp_prefix}{experience_short}",
         ]
         if vacancy.quality_score >= 65:
-            lines.append(f"🔥 Топ-предложение ({int(vacancy.quality_score)}/100)")
+            lines.append(f"{ico('fire')} Топ-предложение ({int(vacancy.quality_score)}/100)")
         return "\n".join(lines)
 
     # Expanded mode
@@ -161,7 +164,7 @@ def build_vacancy_dm_text(vacancy: NormalizedVacancy, expanded: bool = False) ->
     full_clean = clean_full_description(vacancy.description_clean or "", max_len=1800)
     if not full_clean:
         full_clean = (vacancy.summary_clean or "").strip() or build_clean_summary(
-            vacancy.title or "",
+            cleaned_title,
             vacancy.description_clean or "",
             vacancy.employer_name,
         ) or "Подробное описание доступно по ссылке."
@@ -191,10 +194,10 @@ def build_vacancy_dm_text(vacancy: NormalizedVacancy, expanded: bool = False) ->
         f"<b>Описание</b>\n"
         f"<blockquote expandable>{safe_full}</blockquote>\n\n"
         f"<b>Условия и проверка:</b>\n"
-        f"<blockquote>• ЗП: {salary_str}\n"
-        f"• Компания: {employer_or_source}\n"
-        f"• Формат: {remote_label} · {experience_label}\n"
-        f"• Фильтры: {trust_and_quality_summary}</blockquote>\n\n"
+        f"<blockquote>{ico('money')} ЗП: {salary_str}\n"
+        f"{ico('company')} Компания: {employer_or_source}\n"
+        f"{ico('globe')} Формат: {remote_label} · {experience_label}\n"
+        f"{ico('shield')} Фильтры: {trust_and_quality_summary}</blockquote>\n\n"
         f"<i>{footer_note}</i>"
     )
 
@@ -206,12 +209,13 @@ def build_vacancy_dm_keyboard(
     expanded: bool = False,
     can_mute_employer: bool = True,
 ) -> InlineKeyboardMarkup:
-    """Build v2.2 inline keyboard: 1-button compact alert or 3-row expanded card."""
+    """Build v2.3 inline keyboard with monochrome custom emoji icons."""
     builder = InlineKeyboardBuilder()
     if not expanded:
         builder.row(
-            InlineKeyboardButton(
-                text="💼 Открыть вакансию",
+            btn(
+                "Открыть вакансию",
+                "briefcase",
                 callback_data=VacCardCB(
                     action="expand",
                     vacancy_id=vacancy_id,
@@ -222,27 +226,30 @@ def build_vacancy_dm_keyboard(
         return builder.as_markup()
 
     if url:
-        builder.row(InlineKeyboardButton(text="🔗 Откликнуться", url=url))
+        builder.row(btn("Откликнуться", "link", url=url))
 
     builder.row(
-        InlineKeyboardButton(
-            text="◀️ Свернуть",
+        btn(
+            "Свернуть",
+            "back",
             callback_data=VacCardCB(
                 action="collapse",
                 vacancy_id=vacancy_id,
                 delivery_id=delivery_id,
             ).pack(),
         ),
-        InlineKeyboardButton(
-            text="🚩 Пожаловаться",
+        btn(
+            "Пожаловаться",
+            "flag",
             callback_data=VacReportCB(delivery_id=delivery_id, vacancy_id=vacancy_id).pack(),
         ),
     )
 
     if can_mute_employer:
         builder.row(
-            InlineKeyboardButton(
-                text="🔕 Не уведомлять от компании",
+            btn(
+                "Скрыть компанию",
+                "mute",
                 callback_data=VacCardCB(
                     action="mute_emp",
                     vacancy_id=vacancy_id,
@@ -250,6 +257,15 @@ def build_vacancy_dm_keyboard(
                 ).pack(),
             )
         )
+    return builder.as_markup()
+
+
+def build_vacancy_channel_keyboard(url: str) -> Optional[InlineKeyboardMarkup]:
+    """Build showcase channel keyboard with a single URL apply button (no callback buttons)."""
+    if not url:
+        return None
+    builder = InlineKeyboardBuilder()
+    builder.row(btn("Откликнуться", "link", url=url))
     return builder.as_markup()
 
 
@@ -307,7 +323,8 @@ async def dispatch_pending_deliveries(
         )
 
         async def _send_once() -> None:
-            await bot.send_message(
+            await safe_send_message(
+                bot,
                 chat_id=item.user_id,
                 text=text,
                 reply_markup=kb,

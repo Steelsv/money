@@ -161,6 +161,8 @@ def test_ingest_cycle_skips_hh_without_token_and_enqueues_clean_habr():
             categories=["it", "support_chat"],
             no_calls=True,
             no_sales=True,
+            no_experience_only=False,
+            min_quality_score=0,
         )
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
@@ -281,6 +283,8 @@ def test_jobs_preview_callback_filters_clean_matching_vacancies(monkeypatch):
             no_calls=True,
             no_sales=True,
             include_no_salary=False,
+            no_experience_only=False,
+            min_quality_score=0,
         )
 
         vacancies = [
@@ -355,7 +359,8 @@ def test_jobs_preview_callback_filters_clean_matching_vacancies(monkeypatch):
         assert "Junior Python Low Salary" not in out
         assert "IT Support with Calls" not in out
         preview_kb = cb.message.edit_text.await_args.kwargs["reply_markup"]
-        assert preview_kb.inline_keyboard[0][0].text == "◀️ Главное меню"
+        assert preview_kb.inline_keyboard[0][0].text == "Главное меню"
+        assert preview_kb.inline_keyboard[0][0].icon_custom_emoji_id is not None
         assert cb.answer.await_count == 1
 
         # Empty match case (raise min_salary_rub above all vacancies)

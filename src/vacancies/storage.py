@@ -45,11 +45,31 @@ class VacUser:
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+DEFAULT_FILTER_CATEGORIES: Tuple[str, ...] = (
+    "support_chat",
+    "moderator",
+    "assistant",
+)
+
+DEFAULT_USER_FILTER_VALUES: Dict[str, Any] = {
+    "categories": list(DEFAULT_FILTER_CATEGORIES),
+    "include_keywords": [],
+    "exclude_keywords": [],
+    "min_salary_rub": 0,
+    "include_no_salary": True,
+    "strict_remote_only": True,
+    "no_calls": True,
+    "no_sales": True,
+    "no_experience_only": True,
+    "min_quality_score": 45,
+}
+
+
 @dataclass
 class VacUserFilter:
     user_id: int
     id: Optional[int] = None
-    categories: List[str] = field(default_factory=list)
+    categories: List[str] = field(default_factory=lambda: list(DEFAULT_FILTER_CATEGORIES))
     include_keywords: List[str] = field(default_factory=list)
     exclude_keywords: List[str] = field(default_factory=list)
     min_salary_rub: int = 0
@@ -57,8 +77,8 @@ class VacUserFilter:
     strict_remote_only: bool = True
     no_calls: bool = True
     no_sales: bool = True
-    no_experience_only: bool = False
-    min_quality_score: int = 0
+    no_experience_only: bool = True
+    min_quality_score: int = 45
     region_note: str = "РФ"
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -135,6 +155,10 @@ class VacancyStorage(Protocol):
     async def consume_invite(self, username: str) -> bool: ...
     async def delete_invite(self, username: str) -> bool: ...
     async def list_invites(self) -> List[Dict[str, Any]]: ...
+    async def add_preapproved_username(self, username: str, added_by: int) -> str: ...
+    async def remove_preapproved_username(self, username: str) -> bool: ...
+    async def is_preapproved_username(self, username: str) -> bool: ...
+    async def list_preapproved_usernames(self) -> List[str]: ...
     async def ensure_default_filter(self, user_id: int) -> VacUserFilter: ...
     async def get_user_filter(self, user_id: int) -> Optional[VacUserFilter]: ...
     async def get_known_external_ids(self, source: str, external_ids: List[str]) -> Set[str]: ...
@@ -433,15 +457,66 @@ class PostgresVacancyStorage:
         )
         return [dict(r) for r in rows]
 
+    async def add_preapproved_username(self, username: str, added_by: int) -> str:
+        norm = normalize_username(username)
+        if not norm:
+            raise ValueError("Username cannot be empty")
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            INSERT INTO vac_preapproved_usernames (username, added_by)
+            VALUES ($1, $2)
+            ON CONFLICT (username) DO UPDATE SET
+                added_by = EXCLUDED.added_by,
+                created_at = NOW()
+            """,
+            norm,
+            int(added_by),
+        )
+        return norm
+
+    async def remove_preapproved_username(self, username: str) -> bool:
+        norm = normalize_username(username)
+        if not norm:
+            return False
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            "DELETE FROM vac_preapproved_usernames WHERE username = $1 RETURNING username",
+            norm,
+        )
+        return row is not None
+
+    async def is_preapproved_username(self, username: str) -> bool:
+        norm = normalize_username(username)
+        if not norm:
+            return False
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            "SELECT 1 FROM vac_preapproved_usernames WHERE username = $1 LIMIT 1",
+            norm,
+        )
+        return row is not None
+
+    async def list_preapproved_usernames(self) -> List[str]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            "SELECT username FROM vac_preapproved_usernames ORDER BY created_at DESC"
+        )
+        return [str(r["username"]) for r in rows if r["username"]]
+
     async def ensure_default_filter(self, user_id: int) -> VacUserFilter:
         pool = self._require_pool()
         await pool.execute(
             """
-            INSERT INTO vac_user_filters (user_id)
-            VALUES ($1)
+            INSERT INTO vac_user_filters (
+                user_id, categories, strict_remote_only, no_calls, no_sales,
+                no_experience_only, min_quality_score
+            )
+            VALUES ($1, $2::text[], TRUE, TRUE, TRUE, TRUE, 45)
             ON CONFLICT (user_id) DO NOTHING
             """,
             user_id,
+            list(DEFAULT_FILTER_CATEGORIES),
         )
         row = await pool.fetchrow(
             "SELECT * FROM vac_user_filters WHERE user_id = $1",
@@ -1086,6 +1161,7 @@ class InMemoryVacancyStorage:
         self._settings: Dict[str, str] = {"registration_mode": "invite_only"}
         self._users: Dict[int, VacUser] = {}
         self._invites: Dict[str, Dict[str, Any]] = {}
+        self._preapproved_usernames: Dict[str, Dict[str, Any]] = {}
         self._filters: Dict[int, VacUserFilter] = {}
         self._next_filter_id: int = 1
         self._vacancies: Dict[Tuple[str, str], Tuple[NormalizedVacancy, datetime]] = {}
@@ -1202,6 +1278,37 @@ class InMemoryVacancyStorage:
 
     async def list_invites(self) -> List[Dict[str, Any]]:
         return sorted(self._invites.values(), key=lambda i: i["created_at"], reverse=True)
+
+    async def add_preapproved_username(self, username: str, added_by: int) -> str:
+        norm = normalize_username(username)
+        if not norm:
+            raise ValueError("Username cannot be empty")
+        self._preapproved_usernames[norm] = {
+            "username": norm,
+            "added_by": int(added_by),
+            "created_at": datetime.now(timezone.utc),
+        }
+        return norm
+
+    async def remove_preapproved_username(self, username: str) -> bool:
+        norm = normalize_username(username)
+        if not norm:
+            return False
+        return self._preapproved_usernames.pop(norm, None) is not None
+
+    async def is_preapproved_username(self, username: str) -> bool:
+        norm = normalize_username(username)
+        if not norm:
+            return False
+        return norm in self._preapproved_usernames
+
+    async def list_preapproved_usernames(self) -> List[str]:
+        items = sorted(
+            self._preapproved_usernames.values(),
+            key=lambda i: i["created_at"],
+            reverse=True,
+        )
+        return [str(i["username"]) for i in items]
 
     async def ensure_default_filter(self, user_id: int) -> VacUserFilter:
         existing = self._filters.get(user_id)

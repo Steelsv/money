@@ -109,8 +109,24 @@ def test_honest_course_sales_clean_but_filtered_by_no_sales():
     vac.is_courier_or_field = res.is_courier_or_field
 
     user = _make_user()
-    f_no_sales = VacUserFilter(user_id=101, no_calls=False, no_sales=True, strict_remote_only=True)
-    f_allow_sales = VacUserFilter(user_id=101, no_calls=False, no_sales=False, strict_remote_only=True)
+    f_no_sales = VacUserFilter(
+        user_id=101,
+        categories=[],
+        no_calls=False,
+        no_sales=True,
+        strict_remote_only=True,
+        no_experience_only=False,
+        min_quality_score=0,
+    )
+    f_allow_sales = VacUserFilter(
+        user_id=101,
+        categories=[],
+        no_calls=False,
+        no_sales=False,
+        strict_remote_only=True,
+        no_experience_only=False,
+        min_quality_score=0,
+    )
     assert match_vacancy_for_user(vac, user, f_no_sales) is False
     assert match_vacancy_for_user(vac, user, f_allow_sales) is True
 

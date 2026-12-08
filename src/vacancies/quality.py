@@ -95,7 +95,16 @@ _HABR_META_RE = re.compile(
     re.IGNORECASE,
 )
 _EMPTY_SKILLS_TAIL_RE = re.compile(
-    r"(?:^|\s)Требуемые\s+навыки\s*:\s*[.,;\s]*(?=$|\n)",
+    r"(?:^|\s)(?:Требуемые\s+)?[Нн]авыки\s*:\s*[.,;\s]*(?=$|\n)",
+    re.IGNORECASE,
+)
+_HABR_SKILLS_BLOCK_RE = re.compile(
+    r"(?:Требуемые\s+навыки|Навыки)\s*:\s*([^\n]+)",
+    re.IGNORECASE,
+)
+_HABR_LEADING_SALARY_RE = re.compile(
+    r"^\s*(?:от|до)\s+\d[\d\s]*(?:₽|руб(?:\.|лей|ля)?|\$|usd|€|eur)?"
+    r"(?:\s*(?:до|[-–—])\s*\d[\d\s]*)?\s*(?:₽|руб(?:\.|лей|ля)?|\$|usd|€|eur)\.?\s*",
     re.IGNORECASE,
 )
 _LEADING_CITY_COUNTRY_RE = re.compile(
@@ -186,14 +195,60 @@ def _truncate_word_boundary(text: str, max_len: int = 240) -> str:
     return cut.rstrip(" ,;:-–—") + "…"
 
 
+def normalize_habr_skills_block(text: str) -> str:
+    """Convert 'Требуемые навыки: #React.js, #1C:ERP, #CI/CD' into clean 'Навыки: React.js, 1C:ERP, CI/CD'."""
+    if not text:
+        return ""
+
+    def _replace_skills(match: re.Match[str]) -> str:
+        tail = match.group(1) or ""
+        # Stop at sentence boundary if followed by regular prose (e.g. ". Обязанности:")
+        prose_split = re.split(r"(?<=\S)\.\s+(?=[А-ЯЁA-Z])", tail, maxsplit=1)
+        skills_part = prose_split[0]
+        trailing_prose = f". {prose_split[1]}" if len(prose_split) > 1 else ""
+
+        cleaned_tokens: List[str] = []
+        seen = set()
+        for raw_tok in re.split(r"[,;]+", skills_part):
+            tok = re.sub(r"(?:^|\s)#+", " ", raw_tok).strip(" .,:;-–—\t")
+            tok = re.sub(r"\s+", " ", tok).strip()
+            if not tok or not re.search(r"[0-9a-zA-Zа-яА-ЯёЁ]", tok):
+                continue
+            key = tok.lower()
+            if key not in seen:
+                seen.add(key)
+                cleaned_tokens.append(tok)
+
+        if not cleaned_tokens:
+            return trailing_prose.lstrip(". ").strip()
+        return f"Навыки: {', '.join(cleaned_tokens)}{trailing_prose}"
+
+    return _HABR_SKILLS_BLOCK_RE.sub(_replace_skills, text)
+
+
+def _strip_leading_habr_salary(text: str) -> str:
+    """Strip duplicated leading salary sentence such as 'От 40 000 ₽ до 55 000 ₽.'."""
+    if not text:
+        return ""
+    prev = None
+    cur = text
+    while prev != cur:
+        prev = cur
+        cur = _HABR_LEADING_SALARY_RE.sub("", cur).lstrip()
+    return cur
+
+
 def clean_full_description(description_clean: str, max_len: int = 1800) -> str:
     """Clean description for expanded DM card: strip invisible chars & Habr noise, keep readable paragraphs."""
     raw = _INVISIBLE_CHARS_RE.sub(" ", description_clean or "").strip()
     if not raw:
         return ""
     raw = _HABR_INTRO_RE.sub("", raw)
+    raw = _strip_leading_habr_salary(raw)
     raw = _HABR_META_RE.sub("", raw)
     raw = _LEADING_CITY_COUNTRY_RE.sub("", raw)
+    raw = _strip_leading_habr_salary(raw)
+    raw = normalize_habr_skills_block(raw)
     raw = _EMPTY_SKILLS_TAIL_RE.sub("", raw)
 
     cleaned_lines: List[str] = []
@@ -204,6 +259,8 @@ def clean_full_description(description_clean: str, max_len: int = 1800) -> str:
                 cleaned_lines.append("")
             continue
         line_clean = _LEADING_CITY_COUNTRY_RE.sub("", line_clean).strip()
+        line_clean = _strip_leading_habr_salary(line_clean)
+        line_clean = normalize_habr_skills_block(line_clean)
         line_clean = _EMPTY_SKILLS_TAIL_RE.sub("", line_clean).strip()
         if line_clean:
             cleaned_lines.append(line_clean)
@@ -229,12 +286,15 @@ def build_clean_summary(
     if not raw:
         return ""
 
-    # Strip Habr Career RSS boilerplate & empty skills / city-country prefix
+    # Strip Habr Career RSS boilerplate, duplicated leading salary, & normalize skills BEFORE stripping hashtags
     raw = _HABR_INTRO_RE.sub("", raw)
+    raw = _strip_leading_habr_salary(raw)
     raw = _HABR_META_RE.sub("", raw)
     raw = _LEADING_CITY_COUNTRY_RE.sub("", raw)
+    raw = _strip_leading_habr_salary(raw)
+    raw = normalize_habr_skills_block(raw)
     raw = _EMPTY_SKILLS_TAIL_RE.sub("", raw)
-    # Strip raw URLs and hashtag clouds
+    # Strip raw URLs and remaining TG hashtag clouds
     raw = _URL_RE.sub(" ", raw)
     raw = _HASHTAG_RE.sub(" ", raw)
     # Strip decorative emojis

@@ -80,7 +80,10 @@ def match_vacancy_for_user(
                 return False
 
     # 7. Categories & include keywords
-    selected_categories = [c for c in (user_filter.categories or ()) if c]
+    _cat_aliases = {"moderation": "moderator"}
+    selected_categories = [
+        _cat_aliases.get(c, c) for c in (user_filter.categories or ()) if c
+    ]
     include_keywords = [
         _normalize_text(kw).strip()
         for kw in (user_filter.include_keywords or ())

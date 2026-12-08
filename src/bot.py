@@ -60,6 +60,7 @@ from src.scraper import (
 from src.vacancies import (
     PostgresVacancyStorage,
     VACANCY_STATS,
+    evaluate_user_access,
     get_vacancy_storage,
     set_vacancy_storage,
     vacancies_router,
@@ -243,6 +244,29 @@ async def handle_start(message: Message, command: CommandObject):
     user_name = html.escape(
         message.from_user.first_name if (message.from_user and message.from_user.first_name) else default_name
     )
+
+    # Auto-approve preapproved @username for the vacancies module on /start
+    vac_storage = get_vacancy_storage()
+    if (
+        settings.VACANCY_MODULE_ENABLED
+        and vac_storage is not None
+        and message.from_user
+        and getattr(message.from_user, "username", None)
+    ):
+        try:
+            if await vac_storage.is_preapproved_username(message.from_user.username):
+                full_name = getattr(message.from_user, "full_name", None) or getattr(
+                    message.from_user, "first_name", ""
+                )
+                await evaluate_user_access(
+                    storage=vac_storage,
+                    telegram_id=message.from_user.id,
+                    username=message.from_user.username,
+                    full_name=full_name,
+                    admin_user_id=settings.ADMIN_USER_ID,
+                )
+        except Exception as e:
+            logger.warning(f"[vacancies] Auto-approve on /start failed: {e}")
 
     if args and args.strip() == "vip_channel":
         if lang == "ru":

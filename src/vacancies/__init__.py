@@ -33,7 +33,13 @@ from src.vacancies.quality import (
     build_clean_summary,
     clean_full_description,
 )
-from src.vacancies.router import VacAccessCB, VacAdminModCB, VacSettingsCB, vacancies_router
+from src.vacancies.router import (
+    VacAccessCB,
+    VacAdminModCB,
+    VacAdminPanelCB,
+    VacSettingsCB,
+    vacancies_router,
+)
 from src.vacancies.storage import (
     AccessDecision,
     BlocklistRule,

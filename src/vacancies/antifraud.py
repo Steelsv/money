@@ -98,6 +98,7 @@ _COURIER_PATTERNS: Sequence[str] = (
     r"\bсклад\w*\s+(?:озон|ozon|вайлдберриз|wildberries)",
     r"\bс\s+выездами\b",
     r"\bвыезд\w*\s+на\s+(?:показы|сделки|объекты|встречи|адрес\w*)",
+    r"\bвыезж\w+\s+на\s+(?:производств\w*|объект\w*|точк\w*|съемк\w*|съёмк\w*|адрес\w*)",
 )
 
 _AVITO_SCAM_PATTERNS: Sequence[str] = (
