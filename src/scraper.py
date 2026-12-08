@@ -1049,6 +1049,8 @@ async def fetch_telegram_public_channels(
     now = datetime.now(timezone.utc)
     max_age = timedelta(hours=48)
     total_raw = 0
+    skipped_age = 0
+    skipped_filter = 0
     success_channels = 0
     last_error: Optional[str] = None
 
@@ -1081,13 +1083,14 @@ async def fetch_telegram_public_channels(
                     continue
 
                 try:
-                    post_dt = datetime.fromisoformat(dt_str)
+                    post_dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
                     if post_dt.tzinfo is None:
                         post_dt = post_dt.replace(tzinfo=timezone.utc)
                 except ValueError:
                     continue
 
                 if (now - post_dt) > max_age:
+                    skipped_age += 1
                     continue
 
                 post_url = post["url"].strip()
@@ -1101,8 +1104,10 @@ async def fetch_telegram_public_channels(
                 budget = extract_ru_budget(raw_text) or "Договорная"
 
                 if has_radar_stop_words(title, raw_text):
+                    skipped_filter += 1
                     continue
                 if not is_vibecode_gig(title, text=raw_text, budget=budget, source="tg_freelance"):
+                    skipped_filter += 1
                     continue
 
                 matched_stack = detect_stack(title, raw_text)
@@ -1129,6 +1134,11 @@ async def fetch_telegram_public_channels(
             last_error = type(e).__name__
 
     if success_channels > 0:
+        if total_raw > 0 and not leads:
+            logger.info(
+                f"[scraper] Telegram channels returned {total_raw} raw posts, 0 passed "
+                f"(expired>48h={skipped_age}, filtered={skipped_filter})."
+            )
         _set_stats(stats_out, "OK", total_raw, len(leads))
     else:
         _set_stats(stats_out, last_error or "Error", 0, 0)

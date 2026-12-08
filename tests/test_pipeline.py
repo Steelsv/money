@@ -1175,7 +1175,8 @@ def test_fl_only_radar_mode(tmp_path, monkeypatch):
             await conn.close()
 
         with patch("src.scraper.fetch_kwork", new_callable=AsyncMock, return_value=[]), \
-             patch("src.scraper.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]):
+             patch("src.scraper.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+             patch("src.scraper.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[]):
             stats = await scrape_and_update(fl_only=True)
             assert stats["fetched_total"] == 0
             assert stats["csv_path"] == ""
@@ -2668,6 +2669,139 @@ def test_reddit_arctic_shift_oauth_fallback_and_telemetry(tmp_path, monkeypatch)
             assert "Kwork: <b>OK</b> (raw: 5 → passed: 1)" in status_text
             assert "TG: <b>OK</b> (raw: 12 → passed: 0)" in status_text
             assert "Reddit: <b>HTTP 403</b> (raw: 0 → passed: 0)" in status_text
+        finally:
+            _RADAR_STATS.clear()
+            _RADAR_STATS.update(snapshot)
+
+    asyncio.run(_test())
+
+
+def test_reddit_vip_escaping_delivery_telemetry_and_peek_command(tmp_path, monkeypatch):
+    """Verify HTML escaping in build_radar_vip_text, delivery telemetry in /status, and /peek_reddit."""
+    import asyncio
+    from src.bot import _RADAR_STATS, handle_peek_reddit, handle_status, run_fl_radar_cycle
+    from src.publisher import build_radar_vip_text
+
+    # 1. HTML escaping for <script>, &, [Hiring], author, subreddit, budget
+    tricky_lead = {
+        "title": "[Hiring] Build bot <script>alert(1)</script> & API > 2",
+        "company": "r/forhire&test",
+        "author": "u/dev_<x>&y",
+        "budget": "$300 < $500 & up",
+        "source": "reddit_freelance",
+        "url": "https://www.reddit.com/r/forhire/comments/xyz/test/",
+        "raw_content": "Need <script>bad()</script> FastAPI & Playwright >= 1.40",
+    }
+    card = build_radar_vip_text(tricky_lead)
+    assert "<script>" not in card
+    assert "&lt;script&gt;" not in card or "FastAPI &amp; Playwright" in card
+    assert "[Hiring] Build bot" in card
+    assert "&amp; API &gt; 2" in card
+    assert "r/forhire&amp;test" in card
+    assert "u/dev_&lt;x&gt;&amp;y" in card
+    assert "$300 &lt; $500 &amp; up" in card
+
+    async def _test():
+        test_sent_file = tmp_path / "sent_hashes_delivery.json"
+        monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+        snapshot = dict(_RADAR_STATS)
+        try:
+            _RADAR_STATS["vip_sent"] = 0
+            _RADAR_STATS["skipped_seen"] = 0
+            _RADAR_STATS["last_publish_error"] = None
+
+            lead_new = {
+                "title": "[Hiring] Python Telegram bot",
+                "company": "r/forhire",
+                "author": "u/client1",
+                "url": "https://www.reddit.com/r/forhire/comments/n1/bot/",
+                "url_hash": compute_url_hash("https://www.reddit.com/r/forhire/comments/n1/bot/"),
+                "stack": "python",
+                "budget": "$200",
+                "source": "reddit_freelance",
+                "raw_content": "Build aiogram bot",
+                "is_vibecode_gig": 1,
+                "posted": 1,
+            }
+            lead_seen = {
+                "title": "[Hiring] Already seen bot",
+                "company": "r/forhire",
+                "author": "u/client2",
+                "url": "https://www.reddit.com/r/forhire/comments/s1/seen/",
+                "url_hash": compute_url_hash("https://www.reddit.com/r/forhire/comments/s1/seen/"),
+                "stack": "python",
+                "budget": "$100",
+                "source": "reddit_freelance",
+                "raw_content": "Old post",
+                "is_vibecode_gig": 1,
+                "posted": 1,
+            }
+
+            seen_ids = {lead_seen["url_hash"]}
+
+            # 2a. Failed VIP send records last_publish_error without incrementing vip_sent
+            fail_bot = AsyncMock()
+            fail_bot.send_message = AsyncMock(side_effect=RuntimeError("Chat not found <bad>"))
+            with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[]), \
+                 patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+                 patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[lead_new, lead_seen]), \
+                 patch("src.bot.settings.VIP_CHANNEL_ID", "-100999888777"), \
+                 patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
+                 patch("src.bot.asyncio.sleep", new=AsyncMock()):
+                sent = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=fail_bot)
+            assert sent == 0
+            assert _RADAR_STATS["vip_sent"] == 0
+            assert _RADAR_STATS["skipped_seen"] == 1
+            assert "Chat not found" in (_RADAR_STATS["last_publish_error"] or "")
+
+            # 2b. Successful VIP send increments vip_sent
+            ok_bot = AsyncMock()
+            ok_bot.send_message = AsyncMock()
+            with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[]), \
+                 patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+                 patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[lead_new, lead_seen]), \
+                 patch("src.bot.settings.VIP_CHANNEL_ID", "-100999888777"), \
+                 patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
+                 patch("src.bot.asyncio.sleep", new=AsyncMock()):
+                sent_ok = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=ok_bot)
+            assert sent_ok == 1
+            assert _RADAR_STATS["vip_sent"] == 1
+            assert _RADAR_STATS["skipped_seen"] == 2
+
+            admin_msg = AsyncMock()
+            admin_msg.from_user = MagicMock(id=123456)
+            admin_msg.answer = AsyncMock()
+            with patch("src.bot.settings.ADMIN_USER_ID", 123456):
+                await handle_status(admin_msg)
+            st_text = admin_msg.answer.call_args[0][0]
+            assert "Отправлено в VIP:</b> 1" in st_text
+            assert "Пропущено (seen):</b> 2" in st_text
+            assert "Chat not found &lt;bad&gt;" in st_text
+
+            # 3. /peek_reddit sends up to 3 cards to admin without modifying seen_ids
+            non_admin = AsyncMock()
+            non_admin.from_user = MagicMock(id=999999)
+            non_admin.answer = AsyncMock()
+
+            peek_admin = AsyncMock()
+            peek_admin.from_user = MagicMock(id=123456)
+            peek_admin.answer = AsyncMock()
+            sample_leads = [dict(lead_new, title=f"[Hiring] Python task {i}") for i in range(4)]
+
+            async def _fake_peek_fetch(c, stats_out=None):
+                if stats_out is not None:
+                    stats_out.update({"status": "OK (Mirror)", "raw": 10, "passed": 4})
+                return sample_leads
+
+            seen_before = set(seen_ids)
+            with patch("src.bot.settings.ADMIN_USER_ID", 123456), \
+                 patch("src.bot.fetch_reddit_freelance", side_effect=_fake_peek_fetch):
+                await handle_peek_reddit(non_admin)
+                non_admin.answer.assert_not_called()
+                await handle_peek_reddit(peek_admin)
+
+            assert peek_admin.answer.await_count == 4  # 1 summary + 3 cards
+            assert seen_ids == seen_before
         finally:
             _RADAR_STATS.clear()
             _RADAR_STATS.update(snapshot)

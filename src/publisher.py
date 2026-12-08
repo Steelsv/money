@@ -415,7 +415,12 @@ async def mark_lead_admin_notified(lead_id: int):
         await conn.close()
 
 
-async def _send_message_with_retry(bot: Bot, label: str, **kwargs) -> bool:
+async def _send_message_with_retry(
+    bot: Bot,
+    label: str,
+    error_out: Optional[List[str]] = None,
+    **kwargs,
+) -> bool:
     """Send Telegram message with single backoff retry on 429 Too Many Requests."""
     for attempt in range(2):
         try:
@@ -428,9 +433,13 @@ async def _send_message_with_retry(bot: Bot, label: str, **kwargs) -> bool:
                 await asyncio.sleep(delay)
                 continue
             logger.error(f"Telegram 429 persisted on {label}: {e}")
+            if error_out is not None:
+                error_out.append(f"TelegramRetryAfter: {e}"[:200])
             return False
         except Exception as e:
             logger.error(f"Failed to send {label}: {e}")
+            if error_out is not None:
+                error_out.append(f"{type(e).__name__}: {e}"[:200])
             return False
     return False
 

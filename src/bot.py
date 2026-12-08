@@ -71,6 +71,9 @@ _RADAR_STATS: Dict[str, Any] = {
     "last_run_at": None,
     "cycles": 0,
     "seen_count": 0,
+    "vip_sent": 0,
+    "skipped_seen": 0,
+    "last_publish_error": None,
     "sources": {
         "kwork": {"raw": 0, "passed": 0, "count": 0, "status": "pending"},
         "tg": {"raw": 0, "passed": 0, "count": 0, "status": "pending"},
@@ -426,18 +429,70 @@ async def handle_status(message: Message):
         passed = info.get("passed", info.get("count", 0))
         return f"• {label}: <b>{st}</b> (raw: {raw} → passed: {passed})"
 
+    last_err = _RADAR_STATS.get("last_publish_error")
+    err_line = html.escape(str(last_err)) if last_err else "нет"
+
     text = (
         f"📡 <b>Lead Radar Status</b>\n\n"
         f"⏱ <b>Аптайм:</b> {hours}h {minutes:02d}m {seconds:02d}s\n"
         f"🔄 <b>Циклов радара:</b> {_RADAR_STATS.get('cycles', 0)} (последний: {last_run_str})\n"
         f"🧠 <b>seen_ids:</b> {_RADAR_STATS.get('seen_count', 0)}\n"
-        f"⏳ <b>Отложенных постов в паблик:</b> {len(_PUBLIC_DELAYED_TASKS)}\n\n"
+        f"📨 <b>Отправлено в VIP:</b> {_RADAR_STATS.get('vip_sent', 0)}\n"
+        f"⏭ <b>Пропущено (seen):</b> {_RADAR_STATS.get('skipped_seen', 0)}\n"
+        f"⏳ <b>Отложенных постов в паблик:</b> {len(_PUBLIC_DELAYED_TASKS)}\n"
+        f"⚠️ <b>Ошибка публикации:</b> {err_line}\n\n"
         f"<b>Источники:</b>\n"
         f"{_fmt_source('kwork', 'Kwork')}\n"
         f"{_fmt_source('tg', 'TG')}\n"
         f"{_fmt_source('reddit', 'Reddit')}"
     )
     await message.answer(text, parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("peek_reddit"))
+async def handle_peek_reddit(message: Message):
+    """Admin-only command: fetch up to 3 latest filtered Reddit leads and render them to current chat."""
+    user_id = message.from_user.id if message.from_user else 0
+    if not settings.ADMIN_USER_ID or user_id != settings.ADMIN_USER_ID:
+        return
+
+    stats: Dict[str, Any] = {}
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=RADAR_HTTP_TIMEOUT) as client:
+            leads = await fetch_reddit_freelance(client, stats_out=stats)
+    except Exception as e:
+        await message.answer(f"❌ Ошибка запроса Reddit: {html.escape(str(e))}", parse_mode=ParseMode.HTML)
+        return
+
+    status_str = html.escape(str(stats.get("status", "unknown")))
+    raw_cnt = stats.get("raw", 0)
+    passed_cnt = stats.get("passed", len(leads))
+
+    if not leads:
+        await message.answer(
+            f"🔎 <b>Reddit Peek:</b> 0 лидов (status: {status_str}, raw: {raw_cnt} → passed: {passed_cnt})",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await message.answer(
+        f"🔎 <b>Reddit Peek:</b> {status_str} (raw: {raw_cnt} → passed: {passed_cnt}), показываю {min(3, len(leads))}:",
+        parse_mode=ParseMode.HTML,
+    )
+    for lead in leads[:3]:
+        try:
+            card_text = build_radar_vip_text(lead)
+            card_kb = build_radar_vip_keyboard(lead.get("url", ""))
+            kwargs: Dict[str, Any] = dict(
+                text=card_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            if card_kb is not None:
+                kwargs["reply_markup"] = card_kb
+            await message.answer(**kwargs)
+        except Exception as e:
+            await message.answer(f"❌ Ошибка отправки карточки: {e}")
 
 
 @dp.callback_query(F.data == "buy_sub")
@@ -787,6 +842,9 @@ async def run_fl_radar_cycle(
         return 0
 
     new_leads = [lead for lead in deduped_leads if lead["url_hash"] not in seen_ids]
+    skipped_seen_count = len(deduped_leads) - len(new_leads)
+    if skipped_seen_count > 0:
+        _RADAR_STATS["skipped_seen"] = _RADAR_STATS.get("skipped_seen", 0) + skipped_seen_count
     if not new_leads:
         _trim_seen_ids(seen_ids, active_hashes)
         _RADAR_STATS["seen_count"] = len(seen_ids)
@@ -805,6 +863,7 @@ async def run_fl_radar_cycle(
             seen_ids.add(lead["url_hash"])
         _trim_seen_ids(seen_ids, active_hashes)
         _RADAR_STATS["seen_count"] = len(seen_ids)
+        _RADAR_STATS["last_publish_error"] = "VIP_CHANNEL_ID and PUBLIC_CHANNEL_ID not configured"
         logger.warning("[fl_radar] Neither VIP_CHANNEL_ID nor PUBLIC_CHANNEL_ID is configured; skipping alerts.")
         return 0
 
@@ -827,14 +886,19 @@ async def run_fl_radar_cycle(
             if vip_kb is not None:
                 vip_kwargs["reply_markup"] = vip_kb
 
+            pub_errors: list[str] = []
             vip_ok = await _send_message_with_retry(
                 target_bot,
                 label=f"fl_radar VIP {url_hash[:8]} to {vip_channel_id}",
+                error_out=pub_errors,
                 **vip_kwargs,
             )
             if vip_ok:
                 delivered = True
+                _RADAR_STATS["vip_sent"] = _RADAR_STATS.get("vip_sent", 0) + 1
                 logger.info(f"[fl_radar] Published instant VIP lead {url_hash[:8]} to {vip_channel_id}.")
+            elif pub_errors:
+                _RADAR_STATS["last_publish_error"] = pub_errors[-1]
 
         # 2. Public channel — delayed teaser without links/contacts
         if public_channel_id:
@@ -870,7 +934,9 @@ async def fl_radar_loop(
     _trim_seen_ids(seen_ids, set())
     _RADAR_STATS["started_at"] = datetime.now(timezone.utc)
     _RADAR_STATS["seen_count"] = len(seen_ids)
-    first_pass = True
+    # Only run silent warmup on true cold start when seen_ids is empty;
+    # if sent_hashes.json already exists, publish genuinely new leads immediately.
+    first_pass = len(seen_ids) == 0
     consecutive_errors = 0
     target_bot = bot_instance or bot
     logger.info(f"[fl_radar] Background radar loop started (interval={interval}s, preloaded={len(seen_ids)}).")
