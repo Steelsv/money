@@ -6,6 +6,14 @@ from src.vacancies.models import NormalizedVacancy
 from src.vacancies.storage import VacUser, VacUserFilter
 
 
+_CURRENCY_TO_RUB = {
+    "RUR": 1.0,
+    "RUB": 1.0,
+    "USD": 90.0,
+    "EUR": 98.0,
+}
+
+
 def _normalize_text(text: str) -> str:
     return (text or "").lower().replace("ё", "е")
 
@@ -65,7 +73,8 @@ def match_vacancy_for_user(
             effective_salary = max(
                 v for v in (vacancy.salary_from, vacancy.salary_to) if v is not None
             )
-            if effective_salary < user_filter.min_salary_rub:
+            rate = _CURRENCY_TO_RUB.get((vacancy.currency or "RUR").upper(), 1.0)
+            if int(effective_salary * rate) < user_filter.min_salary_rub:
                 return False
 
     # 7. Categories & include keywords

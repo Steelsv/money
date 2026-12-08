@@ -125,3 +125,9 @@ ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS requires_portfolio BOOLEAN NO
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS quality_score SMALLINT NOT NULL DEFAULT 0;
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS quality_highlights JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS summary_clean TEXT NOT NULL DEFAULT '';
+
+-- Persistent freelance radar seen hashes (survives Render ephemeral disk redeploys)
+CREATE TABLE IF NOT EXISTS fl_seen_hashes (
+    url_hash TEXT PRIMARY KEY,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);

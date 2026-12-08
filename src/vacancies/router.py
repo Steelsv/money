@@ -18,7 +18,11 @@ from src.vacancies.access import evaluate_user_access
 from src.vacancies.antifraud import BaitAnalysis, evaluate_vacancy_antifraud
 from src.vacancies.dispatcher import (
     CATEGORY_LABELS_RU,
+    VacCardCB,
     VacReportCB,
+    build_vacancy_dm_keyboard,
+    build_vacancy_dm_text,
+    can_mute_employer,
     dispatch_pending_deliveries,
 )
 from src.vacancies.matcher import match_vacancy_for_user
@@ -757,7 +761,8 @@ async def handle_vac_access_callback(callback: CallbackQuery, callback_data: Vac
 def _format_salary_label(v: NormalizedVacancy) -> str:
     if v.salary_from is None and v.salary_to is None:
         return ""
-    cur = "₽" if v.currency in ("RUR", "RUB") else html.escape(v.currency)
+    cur_map = {"RUR": "₽", "RUB": "₽", "USD": "$", "EUR": "€"}
+    cur = cur_map.get((v.currency or "RUR").upper(), html.escape(v.currency or "₽"))
     if v.salary_from is not None and v.salary_to is not None:
         if v.salary_from == v.salary_to:
             return f"{v.salary_from:,} {cur}".replace(",", " ")
@@ -1355,6 +1360,76 @@ async def handle_vac_exclude(message: Message, command: Optional[CommandObject] 
             f"✅ Стоп-слова обновлены ({len(words)}): {joined}",
             parse_mode=ParseMode.HTML,
         )
+
+
+@vacancies_router.callback_query(VacCardCB.filter())
+async def handle_vac_card_callback(callback: CallbackQuery, callback_data: VacCardCB) -> None:
+    storage = get_vacancy_storage()
+    if storage is None:
+        await callback.answer("⛔ Модуль вакансий выключен", show_alert=True)
+        return
+    if not callback.from_user:
+        return
+
+    vacancy = await storage.get_vacancy_by_id(callback_data.vacancy_id)
+    if vacancy is None:
+        await callback.answer("Вакансия устарела", show_alert=True)
+        return
+
+    can_mute = can_mute_employer(vacancy)
+
+    if callback_data.action == "expand":
+        if callback.message:
+            await callback.message.edit_text(
+                build_vacancy_dm_text(vacancy, expanded=True),
+                reply_markup=build_vacancy_dm_keyboard(
+                    delivery_id=callback_data.delivery_id,
+                    vacancy_id=callback_data.vacancy_id,
+                    url=vacancy.url,
+                    expanded=True,
+                    can_mute_employer=can_mute,
+                ),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        await callback.answer()
+        return
+
+    if callback_data.action == "collapse":
+        if callback.message:
+            await callback.message.edit_text(
+                build_vacancy_dm_text(vacancy, expanded=False),
+                reply_markup=build_vacancy_dm_keyboard(
+                    delivery_id=callback_data.delivery_id,
+                    vacancy_id=callback_data.vacancy_id,
+                    url=vacancy.url,
+                    expanded=False,
+                    can_mute_employer=can_mute,
+                ),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        await callback.answer()
+        return
+
+    if callback_data.action == "mute_emp":
+        emp = (vacancy.employer_name or "").strip()
+        if not can_mute or not emp:
+            await callback.answer("Компания не указана", show_alert=False)
+            return
+        emp_kw = emp.lower().replace("ё", "е")[:64]
+        user_filter = await storage.ensure_default_filter(callback.from_user.id)
+        existing_exc = list(user_filter.exclude_keywords or [])
+        if emp_kw not in {w.lower().replace("ё", "е") for w in existing_exc}:
+            existing_exc.append(emp_kw)
+            await storage.update_user_filter(
+                callback.from_user.id,
+                exclude_keywords=existing_exc,
+            )
+        await callback.answer("Вакансии от этой компании больше не придут", show_alert=False)
+        return
+
+    await callback.answer("Неизвестное действие", show_alert=True)
 
 
 @vacancies_router.callback_query(VacReportCB.filter())

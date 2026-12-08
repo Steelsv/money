@@ -27,6 +27,11 @@ _EMPLOYER_FROM_DESC_RE = re.compile(
     r"(?:компания|работодатель)\s*[:—\-]\s*([^\n.;,]{2,80})",
     re.IGNORECASE,
 )
+_HABR_EMPTY_SKILLS_RE = re.compile(r"(?:^|\s)Требуемые\s+навыки\s*:\s*[.,;\s]*(?=$|\n)", re.IGNORECASE)
+_HABR_LEADING_CITY_RE = re.compile(
+    r"^\s*[А-ЯЁA-Z][а-яёa-z-]+(?:\s+[А-ЯЁA-Z][а-яёa-z-]+)?\s*\((?:Россия|РФ|Беларусь|Казахстан|Удалённо|Удаленно)[^)]*\)\.?\s*",
+    re.IGNORECASE,
+)
 
 
 def _clean_habr_title(raw_title: str) -> str:
@@ -145,6 +150,8 @@ async def fetch_habr_remote_vacancies(
 
         raw_desc = str(entry.get("summary") or entry.get("description") or "")
         description_clean = clean_html(raw_desc).strip()
+        description_clean = _HABR_LEADING_CITY_RE.sub("", description_clean)
+        description_clean = _HABR_EMPTY_SKILLS_RE.sub("", description_clean).strip()
 
         employer_name = _extract_habr_employer(entry, title, description_clean)
         salary_from, salary_to, currency = extract_ru_salary_range(

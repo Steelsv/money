@@ -8,6 +8,8 @@ from typing import List, Optional, Tuple
 
 MIN_VALID_SALARY_RUB = 10_000
 MAX_VALID_SALARY_RUB = 1_500_000
+MIN_VALID_SALARY_FX = 200
+MAX_VALID_SALARY_FX = 30_000
 
 
 @dataclass
@@ -104,12 +106,90 @@ _SALARY_SINGLE_RE = re.compile(
 )
 
 
+def _parse_fx_amount(num_str: str, unit_str: Optional[str]) -> Optional[int]:
+    digits = re.sub(r"\s+", "", num_str)
+    if not digits.isdigit():
+        return None
+    val = int(digits)
+    unit = (unit_str or "").lower().strip()
+    if unit.startswith(("к", "k")):
+        val *= 1000
+    if MIN_VALID_SALARY_FX <= val <= MAX_VALID_SALARY_FX:
+        return val
+    return None
+
+
+def _detect_fx_currency(unit_str: Optional[str]) -> Optional[str]:
+    u = (unit_str or "").lower().strip()
+    if not u:
+        return None
+    if "$" in u or "usd" in u or "долл" in u:
+        return "USD"
+    if "€" in u or "eur" in u or "евро" in u:
+        return "EUR"
+    return None
+
+
+_FX_CURRENCY_TOKEN = r"(?:\$|usd|€|eur)"
+_FX_RANGE_RE = re.compile(
+    rf"(?:^|(?<=[^\w]))(?:от\s+)?{_NUM_TOKEN}\s*({_FX_CURRENCY_TOKEN})?\s*(?:[-–—]|до)\s*{_NUM_TOKEN}\s*({_FX_CURRENCY_TOKEN})(?=$|[\s,.;:!?)/])",
+    re.IGNORECASE,
+)
+_FX_FROM_RE = re.compile(
+    rf"(?:^|(?<=[^\w]))от\s+{_NUM_TOKEN}\s*({_FX_CURRENCY_TOKEN})(?=$|[\s,.;:!?)/])",
+    re.IGNORECASE,
+)
+_FX_TO_RE = re.compile(
+    rf"(?:^|(?<=[^\w]))до\s+{_NUM_TOKEN}\s*({_FX_CURRENCY_TOKEN})(?=$|[\s,.;:!?)/])",
+    re.IGNORECASE,
+)
+_FX_SINGLE_RE = re.compile(
+    rf"(?:^|(?<=[^\w]))(?:(?:зп|з/п|зарплата|оклад|доход|ставка)\s*[:\-–—]?\s*)?{_NUM_TOKEN}\s*({_FX_CURRENCY_TOKEN})(?=$|[\s,.;:!?)/])",
+    re.IGNORECASE,
+)
+
+
 def extract_ru_salary_range(text: str) -> Tuple[Optional[int], Optional[int], str]:
-    """Extract RUB salary range (salary_from, salary_to, 'RUR') from free-form Russian text."""
+    """Extract RUB/USD/EUR salary range (salary_from, salary_to, currency) from free-form text."""
     if not text:
         return None, None, "RUR"
 
     normalized = text.replace("\u00a0", " ").replace("\u202f", " ")
+
+    # 0. Foreign currency (USD / EUR) ranges & bounds:
+    #    "от 4 500 до 6 000 $", "4500-6000$", "4 500$ - 6 000$", "от 3000 USD", "до 5 000 €", "4000 EUR"
+    for match in _FX_RANGE_RE.finditer(normalized):
+        num1, cur1, num2, cur2 = match.groups()
+        currency = _detect_fx_currency(cur2) or _detect_fx_currency(cur1)
+        if not currency:
+            continue
+        val1 = _parse_fx_amount(num1, None)
+        val2 = _parse_fx_amount(num2, None)
+        if val1 is not None and val2 is not None:
+            if val1 <= val2:
+                return val1, val2, currency
+            return val2, val1, currency
+
+    for match in _FX_FROM_RE.finditer(normalized):
+        num1, cur1 = match.groups()
+        currency = _detect_fx_currency(cur1)
+        val = _parse_fx_amount(num1, None)
+        if currency and val is not None:
+            return val, None, currency
+
+    for match in _FX_TO_RE.finditer(normalized):
+        num1, cur1 = match.groups()
+        currency = _detect_fx_currency(cur1)
+        val = _parse_fx_amount(num1, None)
+        if currency and val is not None:
+            return None, val, currency
+
+    for match in _FX_SINGLE_RE.finditer(normalized):
+        num1, cur1 = match.groups()
+        currency = _detect_fx_currency(cur1)
+        val = _parse_fx_amount(num1, None)
+        if currency and val is not None:
+            return val, val, currency
 
     # 1. Explicit range: "45 000 - 65 000 ₽", "50-70к", "50–70 тыс. руб", "от 50 до 70к"
     for match in _SALARY_RANGE_RE.finditer(normalized):

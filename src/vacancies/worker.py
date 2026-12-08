@@ -206,7 +206,7 @@ async def run_vacancy_ingest_cycle(
         fetched.extend(habr_new)
         fetched.extend(tg_new)
 
-        # 2. Batch-preload dedup hashes & employer counts to eliminate N+1 DB queries
+        # 2. Batch-preload dedup hashes & deduplicate inside batch + against last 72h DB hashes
         existing_hashes = (
             await storage.get_existing_content_hashes(
                 [v.content_hash for v in fetched if v.content_hash]
@@ -214,6 +214,17 @@ async def run_vacancy_ingest_cycle(
             if fetched
             else set()
         )
+        deduped_fetched: List[NormalizedVacancy] = []
+        seen_batch_hashes: set[str] = set()
+        for vac in fetched:
+            ch = (vac.content_hash or "").strip()
+            if ch:
+                if ch in seen_batch_hashes or ch in existing_hashes:
+                    continue
+                seen_batch_hashes.add(ch)
+            deduped_fetched.append(vac)
+        fetched = deduped_fetched
+
         employer_counts = (
             await storage.count_recent_by_employers(
                 [v.employer_id for v in fetched if v.employer_id]

@@ -11,9 +11,11 @@ from src.vacancies.antifraud import (
 )
 from src.vacancies.dispatcher import (
     CATEGORY_LABELS_RU,
+    VacCardCB,
     VacReportCB,
     build_vacancy_dm_keyboard,
     build_vacancy_dm_text,
+    can_mute_employer,
     dispatch_pending_deliveries,
     is_in_quiet_hours,
 )
@@ -29,6 +31,7 @@ from src.vacancies.quality import (
     assess_experience_and_portfolio,
     assess_vacancy_quality,
     build_clean_summary,
+    clean_full_description,
 )
 from src.vacancies.router import VacAccessCB, VacAdminModCB, VacSettingsCB, vacancies_router
 from src.vacancies.storage import (
@@ -64,6 +67,7 @@ __all__ = [
     "VACANCY_STATS",
     "VacAccessCB",
     "VacAdminModCB",
+    "VacCardCB",
     "VacReportCB",
     "VacSettingsCB",
     "VacUser",
@@ -74,6 +78,8 @@ __all__ = [
     "build_clean_summary",
     "build_vacancy_dm_keyboard",
     "build_vacancy_dm_text",
+    "can_mute_employer",
+    "clean_full_description",
     "compute_vacancy_content_hash",
     "detect_vacancy_categories",
     "dispatch_pending_deliveries",

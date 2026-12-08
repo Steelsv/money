@@ -94,6 +94,14 @@ _HABR_META_RE = re.compile(
     r"(?:Можно\s+удалённо|Можно\s+удаленно)\.?\s*)",
     re.IGNORECASE,
 )
+_EMPTY_SKILLS_TAIL_RE = re.compile(
+    r"(?:^|\s)Требуемые\s+навыки\s*:\s*[.,;\s]*(?=$|\n)",
+    re.IGNORECASE,
+)
+_LEADING_CITY_COUNTRY_RE = re.compile(
+    r"^\s*[А-ЯЁA-Z][а-яёa-z-]+(?:\s+[А-ЯЁA-Z][а-яёa-z-]+)?\s*\((?:Россия|РФ|Беларусь|Казахстан|Удалённо|Удаленно)[^)]*\)\.?\s*",
+    re.IGNORECASE,
+)
 _URL_RE = re.compile(r"(?:https?://\S+|www\.\S+|t\.me/\S+)", re.IGNORECASE)
 _HASHTAG_RE = re.compile(r"(?:^|\s)#[a-zA-Zа-яА-ЯёЁ0-9_]+")
 _EMOJI_RUN_RE = re.compile(
@@ -178,6 +186,38 @@ def _truncate_word_boundary(text: str, max_len: int = 240) -> str:
     return cut.rstrip(" ,;:-–—") + "…"
 
 
+def clean_full_description(description_clean: str, max_len: int = 1800) -> str:
+    """Clean description for expanded DM card: strip invisible chars & Habr noise, keep readable paragraphs."""
+    raw = _INVISIBLE_CHARS_RE.sub(" ", description_clean or "").strip()
+    if not raw:
+        return ""
+    raw = _HABR_INTRO_RE.sub("", raw)
+    raw = _HABR_META_RE.sub("", raw)
+    raw = _LEADING_CITY_COUNTRY_RE.sub("", raw)
+    raw = _EMPTY_SKILLS_TAIL_RE.sub("", raw)
+
+    cleaned_lines: List[str] = []
+    for line in raw.splitlines():
+        line_clean = re.sub(r"[ \t]+", " ", line).strip()
+        if not line_clean:
+            if cleaned_lines and cleaned_lines[-1] != "":
+                cleaned_lines.append("")
+            continue
+        line_clean = _LEADING_CITY_COUNTRY_RE.sub("", line_clean).strip()
+        line_clean = _EMPTY_SKILLS_TAIL_RE.sub("", line_clean).strip()
+        if line_clean:
+            cleaned_lines.append(line_clean)
+
+    joined = "\n".join(cleaned_lines).strip()
+    if len(joined) <= max_len:
+        return joined
+    cut = joined[: max_len - 1]
+    last_space = max(cut.rfind(" "), cut.rfind("\n"))
+    if last_space >= max_len // 2:
+        cut = cut[:last_space]
+    return cut.rstrip(" ,;:-–—\n") + "…"
+
+
 def build_clean_summary(
     title: str,
     description_clean: str,
@@ -189,9 +229,11 @@ def build_clean_summary(
     if not raw:
         return ""
 
-    # Strip Habr Career RSS boilerplate
+    # Strip Habr Career RSS boilerplate & empty skills / city-country prefix
     raw = _HABR_INTRO_RE.sub("", raw)
     raw = _HABR_META_RE.sub("", raw)
+    raw = _LEADING_CITY_COUNTRY_RE.sub("", raw)
+    raw = _EMPTY_SKILLS_TAIL_RE.sub("", raw)
     # Strip raw URLs and hashtag clouds
     raw = _URL_RE.sub(" ", raw)
     raw = _HASHTAG_RE.sub(" ", raw)

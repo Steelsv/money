@@ -779,6 +779,17 @@ def _trim_seen_ids(seen_ids: Set[str], active_hashes: Set[str], max_size: int = 
     seen_ids.difference_update(removable)
 
 
+async def _sync_fl_seen_hashes_to_db(seen_ids: Set[str]) -> None:
+    """Persist freelance radar seen hashes to Supabase if vacancy storage is active."""
+    v_storage = get_vacancy_storage()
+    if v_storage is None or not seen_ids:
+        return
+    try:
+        await v_storage.save_fl_seen_hashes(seen_ids, max_keep=MAX_SEEN_IDS)
+    except Exception as exc:
+        logger.warning(f"[fl_radar] Failed to save fl_seen_hashes to DB: {exc}")
+
+
 async def run_fl_radar_cycle(
     seen_ids: Set[str],
     silent: bool = False,
@@ -853,6 +864,7 @@ async def run_fl_radar_cycle(
         _RADAR_STATS["seen_count"] = len(seen_ids)
         if deduped_leads:
             save_sent_hashes(seen_ids)
+            await _sync_fl_seen_hashes_to_db(seen_ids)
         logger.info(
             f"[fl_radar] Silent warmup pass complete: indexed {len(deduped_leads)} orders "
             f"(seen_ids={len(seen_ids)})."
@@ -938,6 +950,7 @@ async def run_fl_radar_cycle(
     _RADAR_STATS["seen_count"] = len(seen_ids)
     if sent_count > 0:
         save_sent_hashes(seen_ids)
+        await _sync_fl_seen_hashes_to_db(seen_ids)
         logger.info(f"[fl_radar] Processed {sent_count} new radar lead(s).")
     return sent_count
 
@@ -949,6 +962,15 @@ async def fl_radar_loop(
     """Background asyncio task polling Kwork & TG channels every 180s without crashing the bot."""
     interval = interval_seconds if interval_seconds is not None else settings.FL_RADAR_INTERVAL_SECONDS
     seen_ids: Set[str] = load_sent_hashes()
+    v_storage = get_vacancy_storage()
+    if v_storage is not None:
+        try:
+            db_hashes = await v_storage.load_fl_seen_hashes(limit=MAX_SEEN_IDS)
+            if db_hashes:
+                seen_ids.update(db_hashes)
+                logger.info(f"[fl_radar] Loaded {len(db_hashes)} seen hashes from Supabase.")
+        except Exception as exc:
+            logger.warning(f"[fl_radar] Failed to load fl_seen_hashes from DB: {exc}")
     _trim_seen_ids(seen_ids, set())
     _RADAR_STATS["started_at"] = datetime.now(timezone.utc)
     _RADAR_STATS["seen_count"] = len(seen_ids)
@@ -1030,12 +1052,6 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("Skipping Telegram set_webhook in test mode.")
 
-    radar_task: Optional[asyncio.Task] = None
-    if settings.ENABLE_BACKGROUND_RADAR and settings.BOT_TOKEN != "dummy_token_for_tests":
-        radar_task = asyncio.create_task(fl_radar_loop())
-    else:
-        logger.info("[fl_radar] Background radar loop disabled (test mode or ENABLE_BACKGROUND_RADAR=False).")
-
     vacancy_storage: Optional[PostgresVacancyStorage] = None
     vacancy_ingest_task: Optional[asyncio.Task] = None
     vacancy_dispatch_task: Optional[asyncio.Task] = None
@@ -1055,6 +1071,12 @@ async def lifespan(app: FastAPI):
             logger.exception("[vacancies] Failed to initialize PostgreSQL storage; module degraded.")
             vacancy_storage = None
             set_vacancy_storage(None)
+
+    radar_task: Optional[asyncio.Task] = None
+    if settings.ENABLE_BACKGROUND_RADAR and settings.BOT_TOKEN != "dummy_token_for_tests":
+        radar_task = asyncio.create_task(fl_radar_loop())
+    else:
+        logger.info("[fl_radar] Background radar loop disabled (test mode or ENABLE_BACKGROUND_RADAR=False).")
 
     yield
 

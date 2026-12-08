@@ -189,6 +189,8 @@ class VacancyStorage(Protocol):
     ) -> Optional[PendingDelivery]: ...
     async def cleanup_old_vacancies(self, retention_days: int = 30) -> int: ...
     async def purge_vacancies(self) -> int: ...
+    async def load_fl_seen_hashes(self, limit: int = 5000) -> Set[str]: ...
+    async def save_fl_seen_hashes(self, hashes: Set[str], max_keep: int = 5000) -> None: ...
 
 
 class PostgresVacancyStorage:
@@ -1013,6 +1015,44 @@ class PostgresVacancyStorage:
         rows = await pool.fetch("DELETE FROM vac_vacancies RETURNING id")
         return len(rows)
 
+    async def load_fl_seen_hashes(self, limit: int = 5000) -> Set[str]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT url_hash FROM fl_seen_hashes
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            int(limit),
+        )
+        return {str(r["url_hash"]) for r in rows if r["url_hash"]}
+
+    async def save_fl_seen_hashes(self, hashes: Set[str], max_keep: int = 5000) -> None:
+        cleaned = [str(h) for h in hashes if h]
+        if not cleaned:
+            return
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO fl_seen_hashes (url_hash)
+                SELECT u FROM unnest($1::text[]) AS u
+                ON CONFLICT (url_hash) DO NOTHING
+                """,
+                cleaned,
+            )
+            await conn.execute(
+                """
+                DELETE FROM fl_seen_hashes
+                WHERE url_hash NOT IN (
+                    SELECT url_hash FROM fl_seen_hashes
+                    ORDER BY created_at DESC
+                    LIMIT $1
+                )
+                """,
+                int(max_keep),
+            )
+
 
 class InMemoryVacancyStorage:
     """In-memory implementation of VacancyStorage for fast, isolated unit tests."""
@@ -1031,6 +1071,7 @@ class InMemoryVacancyStorage:
         self._delivery_keys: Set[Tuple[int, int]] = set()
         self._next_delivery_id: int = 1
         self._blocklist: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._fl_seen_hashes: Dict[str, datetime] = {}
 
     async def init(self) -> None:
         self._settings.setdefault("registration_mode", "invite_only")
@@ -1442,6 +1483,19 @@ class InMemoryVacancyStorage:
         self._deliveries.clear()
         self._delivery_keys.clear()
         return deleted
+
+    async def load_fl_seen_hashes(self, limit: int = 5000) -> Set[str]:
+        items = sorted(self._fl_seen_hashes.items(), key=lambda kv: kv[1], reverse=True)
+        return {h for h, _ in items[: int(limit)]}
+
+    async def save_fl_seen_hashes(self, hashes: Set[str], max_keep: int = 5000) -> None:
+        now = datetime.now(timezone.utc)
+        for h in hashes:
+            if h and h not in self._fl_seen_hashes:
+                self._fl_seen_hashes[str(h)] = now
+        if len(self._fl_seen_hashes) > int(max_keep):
+            items = sorted(self._fl_seen_hashes.items(), key=lambda kv: kv[1], reverse=True)
+            self._fl_seen_hashes = dict(items[: int(max_keep)])
 
 
 _VACANCY_STORAGE: Optional[VacancyStorage] = None
