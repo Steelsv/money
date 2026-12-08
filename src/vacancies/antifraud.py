@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 import json
 import logging
 import re
@@ -8,10 +9,47 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import httpx
 
+from src.config import settings
 from src.vacancies.models import NormalizedVacancy
 from src.vacancies.storage import BlocklistRule, VacancyStorage
 
 logger = logging.getLogger(__name__)
+
+
+class LLMDailyQuota:
+    """UTC-day LLM call quota counter to protect free-tier API limits."""
+
+    def __init__(self) -> None:
+        self._utc_day: date = datetime.now(timezone.utc).date()
+        self._count: int = 0
+
+    def _sync_day(self, now_utc: Optional[datetime] = None) -> None:
+        today = (now_utc or datetime.now(timezone.utc)).date()
+        if today != self._utc_day:
+            self._utc_day = today
+            self._count = 0
+
+    def can_consume(self, limit: int, now_utc: Optional[datetime] = None) -> bool:
+        self._sync_day(now_utc)
+        if limit <= 0:
+            return False
+        return self._count < limit
+
+    def consume(self, now_utc: Optional[datetime] = None) -> int:
+        self._sync_day(now_utc)
+        self._count += 1
+        return self._count
+
+    def current_count(self, now_utc: Optional[datetime] = None) -> int:
+        self._sync_day(now_utc)
+        return self._count
+
+    def reset(self) -> None:
+        self._utc_day = datetime.now(timezone.utc).date()
+        self._count = 0
+
+
+LLM_DAILY_QUOTA = LLMDailyQuota()
 
 
 @dataclass
@@ -161,10 +199,12 @@ _VAGUE_MESSENGER_RE = re.compile(
 _LLM_SYSTEM_PROMPT = (
     "Ты эксперт по проверке русскоязычных удалённых вакансий на скрытый развод "
     "(bait-and-switch: обещан чат/удалёнка, но по факту требуются звонки, активные продажи, "
-    "курьерская доставка, выезды, офис или скам). "
+    "курьерская доставка, выезды, офис или скам), а также оценке пригодности для новичков. "
     "Ответь СТРОГО валидным JSON без пояснений вне JSON со следующими полями:\n"
     '{"is_real_remote": bool, "requires_voice_calls": bool, "requires_sales": bool, '
-    '"is_courier_or_field": bool, "is_bait_and_switch": bool, "short_reason": "кратко до 80 символов"}'
+    '"is_courier_or_field": bool, "is_bait_and_switch": bool, "short_reason": "кратко до 80 символов", '
+    '"no_experience_ok": bool, "requires_portfolio": bool, '
+    '"quality_bonus": int от -20 до 20, "one_line_summary": "суть вакансии в 1 предложение до 180 символов"}'
 )
 
 
@@ -380,6 +420,33 @@ def _strip_markdown_json_fence(raw: str) -> str:
     return text.strip()
 
 
+def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:
+    """Safely extract a JSON dict from LLM content (handles markdown fences and reasoning prose)."""
+    if not raw:
+        return None
+    cleaned = _strip_markdown_json_fence(raw)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = cleaned.find("{", idx)
+        if pos == -1:
+            return None
+        try:
+            obj, _ = decoder.raw_decode(cleaned[pos:])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+        idx = pos + 1
+
+
 async def evaluate_gray_zone_with_llm(
     vacancy: NormalizedVacancy,
     client: httpx.AsyncClient,
@@ -410,6 +477,7 @@ async def evaluate_gray_zone_with_llm(
     payload = {
         "model": model,
         "temperature": 0,
+        "max_tokens": 500,
         "messages": [
             {"role": "system", "content": _LLM_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
@@ -430,12 +498,12 @@ async def evaluate_gray_zone_with_llm(
             logger.warning(f"[antifraud] LLM HTTP {resp.status_code} for {vacancy.external_id}")
             return None
         data = resp.json()
-        content = data["choices"][0]["message"]["content"]
-        cleaned = _strip_markdown_json_fence(str(content))
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, dict):
+        choices = data.get("choices") or []
+        if not choices:
             return None
-        return parsed
+        message = choices[0].get("message") or {}
+        content = message.get("content") or ""
+        return _extract_json_object(str(content))
     except Exception as e:
         logger.warning(f"[antifraud] LLM arbitration failed for {vacancy.external_id}: {e}")
         return None
@@ -449,43 +517,75 @@ async def evaluate_vacancy_antifraud(
     llm_base_url: str = "",
     llm_model: str = "",
     use_llm: bool = True,
+    *,
+    blocklist_rules: Optional[Sequence[BlocklistRule]] = None,
+    recent_employer_count: Optional[int] = None,
+    is_duplicate_hash: Optional[bool] = None,
+    max_llm_calls_per_day: Optional[int] = None,
 ) -> BaitAnalysis:
-    """Full 3-layer anti-bait pipeline; mutates vacancy fields in place and returns BaitAnalysis."""
-    blocklist_rules: List[BlocklistRule] = []
-    recent_employer_count = 0
-    is_duplicate_hash = False
+    """Full 3-layer anti-bait + quality pipeline; mutates vacancy fields in place and returns BaitAnalysis."""
+    from src.vacancies.quality import assess_vacancy_quality
+
+    resolved_rules: Sequence[BlocklistRule] = blocklist_rules if blocklist_rules is not None else []
+    resolved_emp_count: int = recent_employer_count if recent_employer_count is not None else 0
+    resolved_dup_hash: bool = is_duplicate_hash if is_duplicate_hash is not None else False
 
     if storage is not None:
-        try:
-            blocklist_rules = await storage.list_blocklist_rules()
-        except Exception as e:
-            logger.warning(f"[antifraud] Failed to load blocklist rules: {e}")
-        if vacancy.employer_id:
+        if blocklist_rules is None:
             try:
-                recent_employer_count = await storage.count_recent_by_employer(vacancy.employer_id)
+                resolved_rules = await storage.list_blocklist_rules()
+            except Exception as e:
+                logger.warning(f"[antifraud] Failed to load blocklist rules: {e}")
+        if recent_employer_count is None and vacancy.employer_id:
+            try:
+                resolved_emp_count = await storage.count_recent_by_employer(vacancy.employer_id)
             except Exception as e:
                 logger.warning(f"[antifraud] Failed to count employer vacancies: {e}")
-        if vacancy.content_hash:
+        if is_duplicate_hash is None and vacancy.content_hash:
             try:
-                is_duplicate_hash = await storage.exists_content_hash(vacancy.content_hash)
+                resolved_dup_hash = await storage.exists_content_hash(vacancy.content_hash)
             except Exception as e:
                 logger.warning(f"[antifraud] Failed to check content_hash: {e}")
 
     analysis = analyze_vacancy_heuristics(
         vacancy=vacancy,
-        blocklist_rules=blocklist_rules,
-        recent_employer_count=recent_employer_count,
-        is_duplicate_hash=is_duplicate_hash,
+        blocklist_rules=resolved_rules,
+        recent_employer_count=resolved_emp_count,
+        is_duplicate_hash=resolved_dup_hash,
     )
 
-    if (
-        analysis.bait_verdict == "suspect"
-        and use_llm
+    # Apply heuristic fields before quality assessment
+    vacancy.bait_score = analysis.bait_score
+    vacancy.bait_verdict = analysis.bait_verdict
+    vacancy.bait_reasons = list(analysis.bait_reasons)
+    vacancy.has_calls = analysis.has_calls
+    vacancy.has_sales = analysis.has_sales
+    vacancy.is_courier_or_field = analysis.is_courier_or_field
+
+    quality = assess_vacancy_quality(vacancy)
+
+    daily_limit = (
+        int(max_llm_calls_per_day)
+        if max_llm_calls_per_day is not None
+        else int(settings.LLM_MAX_CALLS_PER_DAY)
+    )
+    should_call_llm = (
+        use_llm
         and client is not None
-        and llm_api_key
-        and llm_base_url
-        and llm_model
-    ):
+        and bool(llm_api_key and llm_base_url and llm_model)
+        and (
+            analysis.bait_verdict == "suspect"
+            or (
+                analysis.bait_verdict == "clean"
+                and quality.no_experience_ok
+                and quality.quality_score >= 45
+            )
+        )
+        and LLM_DAILY_QUOTA.can_consume(daily_limit)
+    )
+
+    if should_call_llm:
+        LLM_DAILY_QUOTA.consume()
         llm_res = await evaluate_gray_zone_with_llm(
             vacancy=vacancy,
             client=client,
@@ -516,6 +616,23 @@ async def evaluate_vacancy_antifraud(
                     f"llm_ok:{short_reason}" if short_reason else "llm_ok"
                 )
 
+            # Optional quality fields from LLM
+            if isinstance(llm_res.get("no_experience_ok"), bool):
+                quality.no_experience_ok = llm_res["no_experience_ok"]
+                if not quality.no_experience_ok and quality.experience_level == "no_exp":
+                    quality.experience_level = "unknown"
+            if isinstance(llm_res.get("requires_portfolio"), bool):
+                quality.requires_portfolio = llm_res["requires_portfolio"]
+            bonus_raw = llm_res.get("quality_bonus")
+            if isinstance(bonus_raw, (int, float)) and not isinstance(bonus_raw, bool):
+                bonus = max(-20, min(20, int(bonus_raw)))
+                quality.quality_score = max(0, min(100, quality.quality_score + bonus))
+            one_line = str(llm_res.get("one_line_summary") or "").strip()
+            if len(one_line) >= 20:
+                if len(one_line) > 240:
+                    one_line = one_line[:239].rstrip() + "…"
+                quality.summary_clean = one_line
+
     vacancy.bait_score = analysis.bait_score
     vacancy.bait_verdict = analysis.bait_verdict
     vacancy.bait_reasons = list(analysis.bait_reasons)
@@ -523,5 +640,11 @@ async def evaluate_vacancy_antifraud(
     vacancy.has_sales = analysis.has_sales
     vacancy.is_courier_or_field = analysis.is_courier_or_field
     vacancy.llm_checked = analysis.llm_checked
+    vacancy.experience_level = quality.experience_level
+    vacancy.no_experience_ok = quality.no_experience_ok
+    vacancy.requires_portfolio = quality.requires_portfolio
+    vacancy.quality_score = quality.quality_score
+    vacancy.quality_highlights = list(quality.quality_highlights)
+    vacancy.summary_clean = quality.summary_clean
 
     return analysis

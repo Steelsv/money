@@ -57,6 +57,8 @@ class VacUserFilter:
     strict_remote_only: bool = True
     no_calls: bool = True
     no_sales: bool = True
+    no_experience_only: bool = False
+    min_quality_score: int = 0
     region_note: str = "РФ"
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -88,6 +90,8 @@ _ALLOWED_FILTER_FIELDS: Set[str] = {
     "strict_remote_only",
     "no_calls",
     "no_sales",
+    "no_experience_only",
+    "min_quality_score",
     "region_note",
 }
 
@@ -149,7 +153,9 @@ class VacancyStorage(Protocol):
     async def remove_blocklist_rule(self, rule_type: str, pattern: str) -> bool: ...
     async def save_vacancies(self, vacancies: List[NormalizedVacancy]) -> int: ...
     async def exists_content_hash(self, content_hash: str, hours: int = 72) -> bool: ...
+    async def get_existing_content_hashes(self, content_hashes: List[str], hours: int = 72) -> Set[str]: ...
     async def count_recent_by_employer(self, employer_id: str, hours: int = 48) -> int: ...
+    async def count_recent_by_employers(self, employer_ids: List[str], hours: int = 48) -> Dict[str, int]: ...
     async def list_recent_vacancies(
         self,
         limit: int = 10,
@@ -182,6 +188,7 @@ class VacancyStorage(Protocol):
         feedback: str,
     ) -> Optional[PendingDelivery]: ...
     async def cleanup_old_vacancies(self, retention_days: int = 30) -> int: ...
+    async def purge_vacancies(self) -> int: ...
 
 
 class PostgresVacancyStorage:
@@ -227,6 +234,8 @@ class PostgresVacancyStorage:
             strict_remote_only=bool(row["strict_remote_only"]),
             no_calls=bool(row["no_calls"]),
             no_sales=bool(row["no_sales"]),
+            no_experience_only=bool(row["no_experience_only"]) if "no_experience_only" in row else False,
+            min_quality_score=int(row["min_quality_score"]) if "min_quality_score" in row else 0,
             region_note=str(row["region_note"]),
             updated_at=row["updated_at"],
         )
@@ -442,18 +451,25 @@ class PostgresVacancyStorage:
         return self._row_to_filter(row) if row else None
 
     @staticmethod
-    def _row_to_vacancy(row: Any) -> NormalizedVacancy:
-        raw_reasons = row["bait_reasons"]
-        if isinstance(raw_reasons, str):
+    def _parse_json_str_list(raw: Any) -> List[str]:
+        if isinstance(raw, str):
             try:
-                parsed = json.loads(raw_reasons)
-                reasons = parsed if isinstance(parsed, list) else []
+                parsed = json.loads(raw)
+                return [str(x) for x in parsed] if isinstance(parsed, list) else []
             except Exception:
-                reasons = []
-        elif isinstance(raw_reasons, list):
-            reasons = raw_reasons
-        else:
-            reasons = []
+                return []
+        if isinstance(raw, list):
+            return [str(x) for x in raw]
+        return []
+
+    @classmethod
+    def _row_to_vacancy(cls, row: Any) -> NormalizedVacancy:
+        reasons = cls._parse_json_str_list(row["bait_reasons"])
+        highlights = (
+            cls._parse_json_str_list(row["quality_highlights"])
+            if "quality_highlights" in row
+            else []
+        )
 
         return NormalizedVacancy(
             source=str(row["source"]),
@@ -475,8 +491,14 @@ class PostgresVacancyStorage:
             is_courier_or_field=bool(row["is_courier_or_field"]),
             bait_score=int(row["bait_score"]),
             bait_verdict=str(row["bait_verdict"]),
-            bait_reasons=[str(r) for r in reasons],
+            bait_reasons=reasons,
             llm_checked=bool(row["llm_checked"]),
+            experience_level=str(row["experience_level"] or "unknown") if "experience_level" in row else "unknown",
+            no_experience_ok=bool(row["no_experience_ok"]) if "no_experience_ok" in row else False,
+            requires_portfolio=bool(row["requires_portfolio"]) if "requires_portfolio" in row else False,
+            quality_score=int(row["quality_score"] or 0) if "quality_score" in row else 0,
+            quality_highlights=highlights,
+            summary_clean=str(row["summary_clean"] or "") if "summary_clean" in row else "",
         )
 
     async def get_known_external_ids(self, source: str, external_ids: List[str]) -> Set[str]:
@@ -589,13 +611,19 @@ class PostgresVacancyStorage:
                         employer_id, employer_name, salary_from, salary_to, currency,
                         city_or_region, url, description_clean, categories,
                         has_calls, has_sales, is_courier_or_field,
-                        bait_score, bait_verdict, bait_reasons, llm_checked, published_at
+                        bait_score, bait_verdict, bait_reasons, llm_checked,
+                        experience_level, no_experience_ok, requires_portfolio,
+                        quality_score, quality_highlights, summary_clean,
+                        published_at
                     ) VALUES (
                         $1, $2, $3, $4,
                         $5, $6, $7, $8, $9,
                         $10, $11, $12, $13,
                         $14, $15, $16,
-                        $17, $18, $19::jsonb, $20, $21
+                        $17, $18, $19::jsonb, $20,
+                        $21, $22, $23,
+                        $24, $25::jsonb, $26,
+                        $27
                     )
                     ON CONFLICT (source, external_id) DO NOTHING
                     RETURNING id
@@ -620,6 +648,12 @@ class PostgresVacancyStorage:
                     v.bait_verdict,
                     json.dumps(list(v.bait_reasons or []), ensure_ascii=False),
                     bool(v.llm_checked),
+                    str(v.experience_level or "unknown"),
+                    bool(v.no_experience_ok),
+                    bool(v.requires_portfolio),
+                    int(v.quality_score),
+                    json.dumps(list(v.quality_highlights or []), ensure_ascii=False),
+                    str(v.summary_clean or ""),
                     _ensure_utc(v.published_at),
                 )
                 if row is not None:
@@ -640,6 +674,26 @@ class PostgresVacancyStorage:
         )
         return row is not None
 
+    async def get_existing_content_hashes(
+        self,
+        content_hashes: List[str],
+        hours: int = 72,
+    ) -> Set[str]:
+        unique = list({h for h in content_hashes if h})
+        if not unique:
+            return set()
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT DISTINCT content_hash FROM vac_vacancies
+            WHERE content_hash = ANY($1::text[])
+              AND created_at >= NOW() - make_interval(hours => $2::int)
+            """,
+            unique,
+            int(hours),
+        )
+        return {str(r["content_hash"]) for r in rows if r["content_hash"]}
+
     async def count_recent_by_employer(self, employer_id: str, hours: int = 48) -> int:
         if not employer_id:
             return 0
@@ -654,6 +708,27 @@ class PostgresVacancyStorage:
             int(hours),
         )
         return int(val or 0)
+
+    async def count_recent_by_employers(
+        self,
+        employer_ids: List[str],
+        hours: int = 48,
+    ) -> Dict[str, int]:
+        unique = list({eid for eid in employer_ids if eid})
+        if not unique:
+            return {}
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT employer_id, COUNT(*) AS cnt FROM vac_vacancies
+            WHERE employer_id = ANY($1::text[])
+              AND created_at >= NOW() - make_interval(hours => $2::int)
+            GROUP BY employer_id
+            """,
+            unique,
+            int(hours),
+        )
+        return {str(r["employer_id"]): int(r["cnt"]) for r in rows if r["employer_id"]}
 
     async def list_recent_vacancies(
         self,
@@ -746,19 +821,51 @@ class PostgresVacancyStorage:
 
     async def list_active_approved_users_with_filters(self) -> List[Tuple[VacUser, VacUserFilter]]:
         pool = self._require_pool()
-        user_rows = await pool.fetch(
-            """
-            SELECT * FROM vac_users
-            WHERE access_status = 'approved' AND is_active = TRUE
-            ORDER BY telegram_id ASC
-            """
-        )
-        if not user_rows:
-            return []
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO vac_user_filters (user_id)
+                SELECT telegram_id FROM vac_users
+                WHERE access_status = 'approved' AND is_active = TRUE
+                ON CONFLICT (user_id) DO NOTHING
+                """
+            )
+            rows = await conn.fetch(
+                """
+                SELECT
+                    u.telegram_id, u.username, u.full_name, u.role, u.access_status,
+                    u.is_active, u.tz_offset_hours, u.quiet_start_hour, u.quiet_end_hour,
+                    u.plan, u.plan_expires_at, u.admin_notified, u.created_at,
+                    f.id AS filter_id, f.user_id AS filter_user_id,
+                    f.categories, f.include_keywords, f.exclude_keywords,
+                    f.min_salary_rub, f.include_no_salary, f.strict_remote_only,
+                    f.no_calls, f.no_sales, f.no_experience_only, f.min_quality_score,
+                    f.region_note, f.updated_at AS filter_updated_at
+                FROM vac_users u
+                JOIN vac_user_filters f ON f.user_id = u.telegram_id
+                WHERE u.access_status = 'approved' AND u.is_active = TRUE
+                ORDER BY u.telegram_id ASC
+                """
+            )
         result: List[Tuple[VacUser, VacUserFilter]] = []
-        for u_row in user_rows:
-            user = self._row_to_user(u_row)
-            user_filter = await self.ensure_default_filter(user.telegram_id)
+        for row in rows:
+            user = self._row_to_user(row)
+            user_filter = VacUserFilter(
+                id=int(row["filter_id"]),
+                user_id=int(row["filter_user_id"]),
+                categories=list(row["categories"] or []),
+                include_keywords=list(row["include_keywords"] or []),
+                exclude_keywords=list(row["exclude_keywords"] or []),
+                min_salary_rub=int(row["min_salary_rub"]),
+                include_no_salary=bool(row["include_no_salary"]),
+                strict_remote_only=bool(row["strict_remote_only"]),
+                no_calls=bool(row["no_calls"]),
+                no_sales=bool(row["no_sales"]),
+                no_experience_only=bool(row["no_experience_only"]),
+                min_quality_score=int(row["min_quality_score"]),
+                region_note=str(row["region_note"]),
+                updated_at=row["filter_updated_at"],
+            )
             result.append((user, user_filter))
         return result
 
@@ -774,22 +881,20 @@ class PostgresVacancyStorage:
         if not pairs:
             return 0
         pool = self._require_pool()
-        enqueued = 0
-        async with pool.acquire() as conn:
-            for user_id, vacancy_id in pairs:
-                row = await conn.fetchrow(
-                    """
-                    INSERT INTO vac_deliveries (user_id, vacancy_id, status)
-                    VALUES ($1, $2, 'pending')
-                    ON CONFLICT (user_id, vacancy_id) DO NOTHING
-                    RETURNING id
-                    """,
-                    int(user_id),
-                    int(vacancy_id),
-                )
-                if row is not None:
-                    enqueued += 1
-        return enqueued
+        user_ids = [int(uid) for uid, _ in pairs]
+        vacancy_ids = [int(vid) for _, vid in pairs]
+        rows = await pool.fetch(
+            """
+            INSERT INTO vac_deliveries (user_id, vacancy_id, status)
+            SELECT u, v, 'pending'
+            FROM unnest($1::bigint[], $2::bigint[]) AS t(u, v)
+            ON CONFLICT (user_id, vacancy_id) DO NOTHING
+            RETURNING id
+            """,
+            user_ids,
+            vacancy_ids,
+        )
+        return len(rows)
 
     @classmethod
     def _row_to_pending_delivery(cls, row: Any) -> PendingDelivery:
@@ -901,6 +1006,11 @@ class PostgresVacancyStorage:
             """,
             int(retention_days),
         )
+        return len(rows)
+
+    async def purge_vacancies(self) -> int:
+        pool = self._require_pool()
+        rows = await pool.fetch("DELETE FROM vac_vacancies RETURNING id")
         return len(rows)
 
 
@@ -1126,6 +1236,21 @@ class InMemoryVacancyStorage:
                 return True
         return False
 
+    async def get_existing_content_hashes(
+        self,
+        content_hashes: List[str],
+        hours: int = 72,
+    ) -> Set[str]:
+        wanted = {h for h in content_hashes if h}
+        if not wanted:
+            return set()
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        return {
+            v.content_hash
+            for v, created_at in self._vacancies.values()
+            if v.content_hash in wanted and created_at >= cutoff
+        }
+
     async def count_recent_by_employer(self, employer_id: str, hours: int = 48) -> int:
         if not employer_id:
             return 0
@@ -1135,6 +1260,21 @@ class InMemoryVacancyStorage:
             for v, created_at in self._vacancies.values()
             if v.employer_id == employer_id and created_at >= cutoff
         )
+
+    async def count_recent_by_employers(
+        self,
+        employer_ids: List[str],
+        hours: int = 48,
+    ) -> Dict[str, int]:
+        wanted = {eid for eid in employer_ids if eid}
+        if not wanted:
+            return {}
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        counts: Dict[str, int] = {}
+        for v, created_at in self._vacancies.values():
+            if v.employer_id in wanted and created_at >= cutoff:
+                counts[v.employer_id] = counts.get(v.employer_id, 0) + 1
+        return counts
 
     async def list_recent_vacancies(
         self,
@@ -1293,6 +1433,15 @@ class InMemoryVacancyStorage:
                     self._deliveries.pop(did, None)
                     self._delivery_keys.discard((rec["user_id"], rec["vacancy_id"]))
         return len(expired_ids)
+
+    async def purge_vacancies(self) -> int:
+        deleted = len(self._vacancies_by_id)
+        self._vacancies.clear()
+        self._vacancies_by_id.clear()
+        self._vacancy_id_by_key.clear()
+        self._deliveries.clear()
+        self._delivery_keys.clear()
+        return deleted
 
 
 _VACANCY_STORAGE: Optional[VacancyStorage] = None

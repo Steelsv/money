@@ -1,6 +1,8 @@
 from src.vacancies.access import evaluate_user_access
 from src.vacancies.antifraud import (
+    LLM_DAILY_QUOTA,
     BaitAnalysis,
+    LLMDailyQuota,
     analyze_vacancy_heuristics,
     evaluate_gray_zone_with_llm,
     evaluate_vacancy_antifraud,
@@ -21,6 +23,12 @@ from src.vacancies.models import (
     compute_vacancy_content_hash,
     detect_vacancy_categories,
     extract_ru_salary_range,
+)
+from src.vacancies.quality import (
+    QualityAssessment,
+    assess_experience_and_portfolio,
+    assess_vacancy_quality,
+    build_clean_summary,
 )
 from src.vacancies.router import VacAccessCB, VacAdminModCB, VacSettingsCB, vacancies_router
 from src.vacancies.storage import (
@@ -47,9 +55,12 @@ __all__ = [
     "BlocklistRule",
     "CATEGORY_LABELS_RU",
     "InMemoryVacancyStorage",
+    "LLM_DAILY_QUOTA",
+    "LLMDailyQuota",
     "NormalizedVacancy",
     "PendingDelivery",
     "PostgresVacancyStorage",
+    "QualityAssessment",
     "VACANCY_STATS",
     "VacAccessCB",
     "VacAdminModCB",
@@ -58,6 +69,9 @@ __all__ = [
     "VacUser",
     "VacUserFilter",
     "analyze_vacancy_heuristics",
+    "assess_experience_and_portfolio",
+    "assess_vacancy_quality",
+    "build_clean_summary",
     "build_vacancy_dm_keyboard",
     "build_vacancy_dm_text",
     "compute_vacancy_content_hash",

@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_BASE_URL: str = ""
     LLM_MODEL: str = ""
+    LLM_MAX_CALLS_PER_DAY: int = 150
 
     @field_validator("ADMIN_USER_ID", mode="before")
     @classmethod

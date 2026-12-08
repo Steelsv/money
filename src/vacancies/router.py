@@ -92,6 +92,13 @@ _ANTI_TOGGLES: List[tuple[str, str]] = [
     ("no_sales", "Без продаж"),
     ("strict_remote_only", "Строго удалёнка"),
     ("include_no_salary", "Показывать без ЗП"),
+    ("no_experience_only", "🎓 Без опыта и портфолио"),
+]
+
+_QUALITY_PRESETS: List[tuple[str, int]] = [
+    ("Все чистые (0+)", 0),
+    ("Хорошие (45+)", 45),
+    ("Только топ (65+)", 65),
 ]
 
 _MAX_KEYWORDS = 20
@@ -144,6 +151,9 @@ def _format_approved_summary(user: VacUser, user_filter: Optional[VacUserFilter]
     strict_remote = "строго удалёнка" if (not user_filter or user_filter.strict_remote_only) else "удалёнка/гибрид"
     no_calls = "без звонков" if (not user_filter or user_filter.no_calls) else "со звонками"
     no_sales = "без продаж" if (not user_filter or user_filter.no_sales) else "с продажами"
+    no_exp_only = bool(user_filter and user_filter.no_experience_only)
+    min_q = int(user_filter.min_quality_score) if user_filter else 0
+    q_label = next((lbl for lbl, val in _QUALITY_PRESETS if val == min_q), f"{min_q}+")
     no_sal = "да" if (not user_filter or user_filter.include_no_salary) else "нет"
     min_sal = user_filter.min_salary_rub if user_filter else 0
     sal_label = f"от {min_sal:,} ₽".replace(",", " ") if min_sal > 0 else "Любая"
@@ -151,11 +161,15 @@ def _format_approved_summary(user: VacUser, user_filter: Optional[VacUserFilter]
     quiet_label = _format_quiet_hours(user.quiet_start_hour, user.quiet_end_hour)
     inc_cnt = len(user_filter.include_keywords) if user_filter else 0
     exc_cnt = len(user_filter.exclude_keywords) if user_filter else 0
+    anti_parts = [strict_remote, no_calls, no_sales]
+    if no_exp_only:
+        anti_parts.append("только без опыта и портфолио")
     return (
         f"{status_line}\n\n"
         f"<b>Персональные фильтры:</b>\n"
         f"• Направления: {cats_label}\n"
-        f"• Анти-фильтр: {strict_remote}, {no_calls}, {no_sales}\n"
+        f"• Анти-фильтр: {', '.join(anti_parts)}\n"
+        f"• Уровень отбора: {q_label}\n"
         f"• Мин. зарплата: {sal_label} (без ЗП: {no_sal})\n"
         f"• Часовой пояс: {tz_label} · Тихие часы: {quiet_label}\n"
         f"• Ключевые / стоп-слова: {inc_cnt} / {exc_cnt}"
@@ -187,15 +201,19 @@ def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
             callback_data=VacSettingsCB(action="menu", value="salary").pack(),
         ),
         InlineKeyboardButton(
-            text="🕒 Часовой пояс и тишина",
-            callback_data=VacSettingsCB(action="menu", value="tz").pack(),
+            text="⭐ Уровень отбора",
+            callback_data=VacSettingsCB(action="menu", value="quality").pack(),
         ),
     )
     builder.row(
         InlineKeyboardButton(
+            text="🕒 Часовой пояс и тишина",
+            callback_data=VacSettingsCB(action="menu", value="tz").pack(),
+        ),
+        InlineKeyboardButton(
             text="🔑 Ключевые и стоп-слова",
             callback_data=VacSettingsCB(action="menu", value="kw").pack(),
-        )
+        ),
     )
     builder.row(
         InlineKeyboardButton(
@@ -309,6 +327,32 @@ def _build_tz_menu(user: VacUser) -> tuple[str, InlineKeyboardMarkup]:
             callback_data=VacSettingsCB(action="cycle_quiet").pack(),
         )
     )
+    builder.row(
+        InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data=VacSettingsCB(action="menu", value="main").pack(),
+        )
+    )
+    return text, builder.as_markup()
+
+
+def _build_quality_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboardMarkup]:
+    cur = int(user_filter.min_quality_score)
+    cur_label = next((lbl for lbl, val in _QUALITY_PRESETS if val == cur), f"{cur}+")
+    text = (
+        "⭐ <b>Уровень отбора вакансий</b>\n\n"
+        f"Текущий порог качества: <b>{cur_label}</b>\n\n"
+        "Скоринг оценивает обучение с нуля, фикс/оформление, график, ЗП и отсутствие «воды»."
+    )
+    builder = InlineKeyboardBuilder()
+    for label, threshold in _QUALITY_PRESETS:
+        prefix = "✅ " if cur == threshold else ""
+        builder.row(
+            InlineKeyboardButton(
+                text=f"{prefix}{label}",
+                callback_data=VacSettingsCB(action="set_quality", value=str(threshold)).pack(),
+            )
+        )
     builder.row(
         InlineKeyboardButton(
             text="⬅️ Назад",
@@ -1181,6 +1225,8 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
             text, kb = _build_anti_menu(user_filter)
         elif val == "salary":
             text, kb = _build_salary_menu(user_filter)
+        elif val == "quality":
+            text, kb = _build_quality_menu(user_filter)
         elif val == "tz":
             text, kb = _build_tz_menu(user)
         elif val == "kw":
@@ -1196,13 +1242,22 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
             cats.append(val)
         user_filter = await storage.update_user_filter(user_id, categories=cats)
         text, kb = _build_categories_menu(user_filter)
-    elif action == "toggle_anti" and val in ("no_calls", "no_sales", "strict_remote_only", "include_no_salary"):
+    elif action == "toggle_anti" and val in (
+        "no_calls",
+        "no_sales",
+        "strict_remote_only",
+        "include_no_salary",
+        "no_experience_only",
+    ):
         new_val = not bool(getattr(user_filter, val, False))
         user_filter = await storage.update_user_filter(user_id, **{val: new_val})
         text, kb = _build_anti_menu(user_filter)
     elif action == "set_salary" and val.isdigit():
         user_filter = await storage.update_user_filter(user_id, min_salary_rub=int(val))
         text, kb = _build_salary_menu(user_filter)
+    elif action == "set_quality" and val.isdigit():
+        user_filter = await storage.update_user_filter(user_id, min_quality_score=int(val))
+        text, kb = _build_quality_menu(user_filter)
     elif action == "set_tz":
         try:
             offset = int(val)
@@ -1523,5 +1578,22 @@ async def handle_vac_run_now(message: Message) -> None:
         f"enqueued: <b>{ingest_res['enqueued']}</b>\n"
         f"• sent: <b>{dispatch_res['sent']}</b> | quiet_deferred: <b>{dispatch_res['quiet_deferred']}</b> | "
         f"failed: <b>{dispatch_res['failed']}</b>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@vacancies_router.message(Command("vac_purge_old"))
+async def handle_vac_purge_old(message: Message) -> None:
+    if not _is_admin(message.from_user):
+        return
+
+    storage = get_vacancy_storage()
+    if storage is None:
+        await message.answer("⛔ Хранилище модуля вакансий не инициализировано.")
+        return
+
+    deleted = await storage.purge_vacancies()
+    await message.answer(
+        f"🧹 Очищено старых вакансий: <b>{deleted}</b> (пользователи, фильтры и блок-лист сохранены).",
         parse_mode=ParseMode.HTML,
     )

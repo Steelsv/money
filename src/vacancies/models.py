@@ -34,6 +34,12 @@ class NormalizedVacancy:
     bait_verdict: str = "raw"
     bait_reasons: List[str] = field(default_factory=list)
     llm_checked: bool = False
+    experience_level: str = "unknown"  # "no_exp" | "junior" | "middle_plus" | "unknown"
+    no_experience_ok: bool = False
+    requires_portfolio: bool = False
+    quality_score: int = 0
+    quality_highlights: List[str] = field(default_factory=list)
+    summary_clean: str = ""
 
 
 def _normalize_hash_part(text: Optional[str]) -> str:

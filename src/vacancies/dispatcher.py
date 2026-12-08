@@ -16,6 +16,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from src.vacancies.antifraud import has_explicit_no_calls_or_sales
 from src.vacancies.models import NormalizedVacancy
+from src.vacancies.quality import build_clean_summary
 from src.vacancies.storage import VacancyStorage
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,22 @@ CATEGORY_LABELS_RU: Dict[str, str] = {
     "design_marketing": "Дизайн / Маркетинг",
     "sales": "Продажи",
     "other": "Другое",
+}
+
+CATEGORY_EMOJIS: Dict[str, str] = {
+    "support_chat": "💬",
+    "moderator": "🛡",
+    "assistant": "📋",
+    "it": "💻",
+    "design_marketing": "🎨",
+    "sales": "📈",
+    "other": "💼",
+}
+
+_SOURCE_NAMES: Dict[str, str] = {
+    "hh": "HeadHunter",
+    "habr": "Habr Career",
+    "tg": "Telegram",
 }
 
 
@@ -68,40 +85,77 @@ def _format_dm_salary(v: NormalizedVacancy) -> str:
 
 
 def build_vacancy_dm_text(vacancy: NormalizedVacancy) -> str:
-    """Format a safe HTML card for direct-message vacancy delivery."""
-    safe_title = html.escape(vacancy.title or "Удалённая вакансия")
-    safe_employer = html.escape(vacancy.employer_name or "Работодатель не указан")
-    salary_str = _format_dm_salary(vacancy)
-    safe_region = html.escape(vacancy.city_or_region or "РФ / Удалённо")
-
+    """Format a clean, scannable HTML card with <blockquote> for direct-message delivery."""
     cats = vacancy.categories or ["other"]
-    cat_labels = [html.escape(CATEGORY_LABELS_RU.get(c, c)) for c in cats]
-    cats_line = ", ".join(cat_labels)
+    primary_cat = cats[0]
+    cat_emoji = CATEGORY_EMOJIS.get(primary_cat, "💼")
 
-    raw_desc = (vacancy.description_clean or "").strip()
-    if len(raw_desc) > 280:
-        snippet = raw_desc[:277].rstrip() + "…"
+    safe_title = html.escape(vacancy.title or "Удалённая вакансия")
+    salary_str = _format_dm_salary(vacancy)
+
+    raw_employer = (vacancy.employer_name or "").strip()
+    employer_or_source = (
+        html.escape(raw_employer)
+        if raw_employer
+        else html.escape(_SOURCE_NAMES.get(vacancy.source, "Работодатель не указан"))
+    )
+
+    wf_set = {w.upper() for w in (vacancy.work_format_ids or []) if w}
+    if "REMOTE" in wf_set:
+        remote_label = "Удалённо"
     else:
-        snippet = raw_desc
-    safe_snippet = html.escape(snippet)
+        remote_label = html.escape(vacancy.city_or_region or "РФ / Удалённо")
+
+    if vacancy.no_experience_ok and not vacancy.requires_portfolio:
+        experience_label = "🎓 Без опыта и портфолио"
+    elif vacancy.no_experience_ok:
+        experience_label = "🎓 Без опыта (портфолио)"
+    elif vacancy.experience_level == "junior":
+        experience_label = "🌱 Junior"
+    elif vacancy.experience_level == "middle_plus":
+        experience_label = "📈 С опытом"
+    else:
+        experience_label = "📌 Опыт не указан"
+
+    quality_line = ""
+    if vacancy.quality_score >= 65:
+        hl_part = " · ".join(html.escape(h) for h in (vacancy.quality_highlights or [])[:3])
+        quality_line = f"⭐ <b>Отличное предложение ({vacancy.quality_score}/100)</b>"
+        if hl_part:
+            quality_line += f" · {hl_part}"
+    elif vacancy.quality_score >= 45 and vacancy.quality_highlights:
+        hl_part = " · ".join(html.escape(h) for h in (vacancy.quality_highlights or [])[:3])
+        quality_line = f"✨ {hl_part}"
+
+    summary = (vacancy.summary_clean or "").strip()
+    if not summary:
+        summary = build_clean_summary(
+            vacancy.title or "",
+            vacancy.description_clean or "",
+            vacancy.employer_name,
+        )
+    safe_summary = html.escape(summary)
 
     if vacancy.has_calls:
-        badge_line = "🛡 Анти-развод: чисто · 📞 Возможны звонки"
+        trust_badge = "Анти-развод: чисто · 📞 Возможны звонки"
     elif has_explicit_no_calls_or_sales(vacancy.description_clean):
-        badge_line = "🛡 Анти-развод: чисто · 💬 Подтверждено без звонков"
+        trust_badge = "Анти-развод: чисто · 💬 Подтверждено без звонков"
     else:
-        badge_line = "🛡 Анти-развод: чисто"
+        trust_badge = "Анти-развод: чисто"
+    if vacancy.llm_checked:
+        trust_badge += " · 🤖 LLM"
 
     lines = [
-        f"<b>{safe_title}</b>",
-        f"🏢 {safe_employer}",
-        f"💰 {salary_str}",
-        f"📍 {safe_region}",
-        f"🏷 {cats_line}",
+        f"<b>{cat_emoji} {safe_title}</b>",
+        "",
+        f"💰 <b>{salary_str}</b> · 🏢 {employer_or_source}",
+        f"🌍 {remote_label} · {experience_label}",
     ]
-    if safe_snippet:
-        lines.append(f"\n{safe_snippet}")
-    lines.append(f"\n{badge_line}")
+    if quality_line:
+        lines.append(quality_line)
+    if safe_summary:
+        lines.append(f"\n<blockquote>{safe_summary}</blockquote>")
+    lines.append(f"\n🛡 {trust_badge}")
     return "\n".join(lines)
 
 

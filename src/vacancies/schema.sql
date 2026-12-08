@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS vac_user_filters (
     strict_remote_only BOOLEAN NOT NULL DEFAULT TRUE,
     no_calls BOOLEAN NOT NULL DEFAULT TRUE,
     no_sales BOOLEAN NOT NULL DEFAULT TRUE,
+    no_experience_only BOOLEAN NOT NULL DEFAULT FALSE,
+    min_quality_score SMALLINT NOT NULL DEFAULT 0,
     region_note TEXT NOT NULL DEFAULT 'РФ',
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -70,6 +72,12 @@ CREATE TABLE IF NOT EXISTS vac_vacancies (
     bait_verdict TEXT NOT NULL,
     bait_reasons JSONB NOT NULL DEFAULT '[]',
     llm_checked BOOLEAN NOT NULL DEFAULT FALSE,
+    experience_level TEXT NOT NULL DEFAULT 'unknown',
+    no_experience_ok BOOLEAN NOT NULL DEFAULT FALSE,
+    requires_portfolio BOOLEAN NOT NULL DEFAULT FALSE,
+    quality_score SMALLINT NOT NULL DEFAULT 0,
+    quality_highlights JSONB NOT NULL DEFAULT '[]',
+    summary_clean TEXT NOT NULL DEFAULT '',
     published_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE(source, external_id)
@@ -106,3 +114,14 @@ CREATE TABLE IF NOT EXISTS vac_global_blocklist (
     created_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE(rule_type, pattern)
 );
+
+-- Idempotent v2.0 schema migrations (preserve existing users, filters, and blocklist)
+ALTER TABLE vac_user_filters ADD COLUMN IF NOT EXISTS no_experience_only BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE vac_user_filters ADD COLUMN IF NOT EXISTS min_quality_score SMALLINT NOT NULL DEFAULT 0;
+
+ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS experience_level TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS no_experience_ok BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS requires_portfolio BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS quality_score SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS quality_highlights JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS summary_clean TEXT NOT NULL DEFAULT '';

@@ -37,6 +37,16 @@ def match_vacancy_for_user(
     if user_filter.no_sales and vacancy.has_sales:
         return False
 
+    # 4.1. No-experience & no-portfolio filter
+    if user_filter.no_experience_only:
+        if not vacancy.no_experience_ok or vacancy.requires_portfolio:
+            return False
+
+    # 4.2. Minimum quality score gate
+    if user_filter.min_quality_score > 0:
+        if vacancy.quality_score < user_filter.min_quality_score:
+            return False
+
     # 5. Personal exclude keywords
     haystack = _normalize_text(
         f"{vacancy.title} {vacancy.description_clean} {vacancy.employer_name or ''}"
