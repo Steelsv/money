@@ -250,7 +250,7 @@ def test_six_parsing_and_layout_fixes():
 
     # Fix 5: compact mobile button "Скрыть компанию" on its own row
     kb_exp = build_vacancy_dm_keyboard(1, 2, "https://example.com", expanded=True, can_mute_employer=True)
-    assert [b.text for b in kb_exp.inline_keyboard[-1]] == ["Скрыть компанию"]
+    assert [b.text for b in kb_exp.inline_keyboard[-1]] == ["⊘ Скрыть компанию"]
 
     # Fix 6: field work leak ("выезжать на производство")
     vac_field = NormalizedVacancy(

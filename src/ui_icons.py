@@ -13,44 +13,44 @@ from src.config import settings
 logger = logging.getLogger(__name__)
 
 # Verified monochrome iOS icons from https://emoji.wivvi.net (pack: tgiosicons)
-# Mapping: role_key -> (custom_emoji_id, fallback_unicode_emoji)
+# Mapping: role_key -> (custom_emoji_id, fallback_monochrome_unicode)
 ICONS: Dict[str, Tuple[str, str]] = {
     # Core 20 roles
-    "bell": ("6039486778597970865", "🔔"),
-    "briefcase": ("5938492039971737551", "💼"),
-    "money": ("5904462880941545555", "🪙"),
-    "company": ("5920332557466997677", "🏪"),
-    "globe": ("5776233299424843260", "🌐"),
-    "grad": ("5938195768832692153", "🎓"),
-    "fire": ("5884428842780594914", "⚡"),
-    "shield": ("6030445631921721471", "🛡"),
-    "link": ("6028171274939797252", "🔗"),
-    "back": ("5960671702059848143", "⬅️"),
-    "flag": ("6041923781696426657", "🏳️"),
-    "mute": ("6039569594157371705", "🔕"),
+    "bell": ("6039486778597970865", "◆"),
+    "briefcase": ("5938492039971737551", "›"),
+    "money": ("5904462880941545555", "₽"),
+    "company": ("5920332557466997677", "▪"),
+    "globe": ("5776233299424843260", "○"),
+    "grad": ("5938195768832692153", "◈"),
+    "fire": ("5884428842780594914", "★"),
+    "shield": ("6030445631921721471", "◇"),
+    "link": ("6028171274939797252", "↗"),
+    "back": ("5960671702059848143", "‹"),
+    "flag": ("6041923781696426657", "⚑"),
+    "mute": ("6039569594157371705", "⊘"),
     "settings": ("6032742198179532882", "⚙"),
-    "search": ("6032850693348399258", "🔎"),
-    "users": ("6032609071373226027", "👥"),
-    "ban": ("5938215362473496448", "🚫"),
-    "play": ("5773626993010546707", "▶️"),
-    "pause": ("5891184096192763888", "✋️"),
-    "check": ("5774022692642492953", "✅"),
-    "cross": ("5774077015388852135", "❌"),
+    "search": ("6032850693348399258", "⌕"),
+    "users": ("6032609071373226027", "≡"),
+    "ban": ("5938215362473496448", "⊘"),
+    "play": ("5773626993010546707", "▶"),
+    "pause": ("5891184096192763888", "⏸"),
+    "check": ("5774022692642492953", "✓"),
+    "cross": ("5774077015388852135", "×"),
     # Additional UI roles from the same tgiosicons pack
-    "collapse": ("5893316448670978477", "↔️"),
-    "folder": ("6039630677182254664", "📂"),
-    "star": ("6034923938486684992", "⭐️"),
-    "clock": ("5983150113483134607", "⏰️"),
-    "moon": ("5769143090103193926", "🌙"),
-    "tag": ("5886285355279193209", "🏷"),
-    "stats": ("5936143551854285132", "📊"),
-    "trash": ("6039522349517115015", "🗑"),
-    "refresh": ("6030657343744644592", "🔁"),
-    "plus": ("5882207227997066107", "➕"),
-    "lock": ("6037249452824072506", "🔒"),
-    "warn": ("6030563507299160824", "❗️"),
-    "empty_box": ("5884089033558070257", "⬜️"),
-    "channel": ("6021418126061605425", "📢"),
+    "collapse": ("5893316448670978477", "‹"),
+    "folder": ("6039630677182254664", "≡"),
+    "star": ("6034923938486684992", "★"),
+    "clock": ("5983150113483134607", "◷"),
+    "moon": ("5769143090103193926", "☾"),
+    "tag": ("5886285355279193209", "•"),
+    "stats": ("5936143551854285132", "≡"),
+    "trash": ("6039522349517115015", "×"),
+    "refresh": ("6030657343744644592", "↻"),
+    "plus": ("5882207227997066107", "+"),
+    "lock": ("6037249452824072506", "◇"),
+    "warn": ("6030563507299160824", "!"),
+    "empty_box": ("5884089033558070257", "○"),
+    "channel": ("6021418126061605425", "↗"),
 }
 
 _EMOJI_ID_TO_FALLBACK: Dict[str, str] = {
@@ -68,7 +68,7 @@ _CUSTOM_EMOJI_ERR_TOKENS = (
 def _custom_enabled(use_custom: Optional[bool] = None) -> bool:
     if use_custom is not None:
         return bool(use_custom)
-    return bool(getattr(settings, "CUSTOM_EMOJI_ENABLED", True))
+    return bool(getattr(settings, "CUSTOM_EMOJI_ENABLED", False))
 
 
 def ico(key: str, *, use_custom: Optional[bool] = None) -> str:
@@ -100,7 +100,8 @@ def btn(
                 **kwargs,
             )
         if fallback:
-            return InlineKeyboardButton(text=f"{fallback} {text}", **kwargs)
+            label = text if text.startswith(fallback) else f"{fallback} {text}"
+            return InlineKeyboardButton(text=label, **kwargs)
     return InlineKeyboardButton(text=text, **kwargs)
 
 

@@ -26,6 +26,7 @@ from src.icons import (
     ICON_TARGET,
     ICON_VIP,
 )
+from src.ui_icons import btn, ico, safe_send_message
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -89,17 +90,21 @@ def _format_radar_source(lead: Dict[str, Any]) -> str:
     return html.escape(source_raw)
 
 
-def _get_radar_source_badge(lead: Dict[str, Any]) -> str:
-    """Return human-readable channel badge for freelance radar source."""
+def _get_radar_source_name(lead: Dict[str, Any]) -> str:
+    """Return clean human-readable source name without emojis (e.g. Kwork, Reddit, Telegram)."""
     source_raw = str(lead.get("source") or "").strip().lower()
     if source_raw == "kwork":
-        return "⚡ Новый заказ · Kwork"
+        return "Kwork"
     if "reddit" in source_raw:
-        return "⚡ Новый заказ · Reddit"
+        return "Reddit"
     if source_raw == "tg_freelance" or "telegram" in source_raw or source_raw.startswith("tg_"):
-        return "⚡ Новый заказ · Telegram"
-    label = html.escape(source_raw.title()) if source_raw else "Фриланс"
-    return f"⚡ Новый заказ · {label}"
+        return "Telegram"
+    return html.escape(source_raw.title()) if source_raw else "Фриланс"
+
+
+def _get_radar_source_badge(lead: Dict[str, Any]) -> str:
+    """Return human-readable channel badge for freelance radar source."""
+    return f"⚡ Новый заказ · {_get_radar_source_name(lead)}"
 
 
 def _format_channel_budget(lead: Dict[str, Any]) -> str:
@@ -164,12 +169,46 @@ def _format_reddit_meta_line(lead: Dict[str, Any]) -> str:
     return f"\n📌 <b>Источник:</b> {' · '.join(parts)}"
 
 
-def build_radar_vip_text(lead: Dict[str, Any]) -> str:
-    """Format instant VIP channel card for a freelance radar lead (HTML-escaped)."""
-    badge = _get_radar_source_badge(lead)
+def build_radar_vip_text(lead: Dict[str, Any], ai_result: Optional[Any] = None) -> str:
+    """Format instant VIP channel card for a freelance radar lead (HTML-escaped).
+
+    When ai_result is provided (v2.4 smart radar), renders the strict monochrome card
+    with AI verdict and blockquote summary. When omitted, preserves legacy formatting
+    for backwards compatibility.
+    """
     title_clean = _clean_short_text(str(lead.get("title") or "Новый заказ"), max_len=140)
     title = html.escape(title_clean or "Новый заказ")
     budget = _format_channel_budget(lead)
+
+    if ai_result is not None:
+        source_name = _get_radar_source_name(lead)
+        verdict_raw = re.sub(r"\s+", " ", str(getattr(ai_result, "ai_verdict", "") or "Ручная оценка")).strip()[:60]
+        verdict = html.escape(verdict_raw or "Ручная оценка")
+        summary_src = getattr(ai_result, "summary_ru", "")
+        if summary_src:
+            summary_clean = re.sub(r"\s+", " ", str(summary_src)).strip()
+            if len(summary_clean) > 260:
+                summary_clean = summary_clean[:259].rstrip() + "…"
+        else:
+            summary_clean = _clean_short_text(str(lead.get("raw_content") or ""), max_len=240)
+        summary = html.escape(summary_clean)
+
+        lines = [
+            f'{ico("bell")} <b>Новый заказ · {source_name}</b>',
+            f"<b>{title}</b>",
+            f'{ico("money")} Бюджет: <b>{budget}</b>',
+            f'{ico("grad")} {verdict}',
+        ]
+        if str(lead.get("source") or "").strip().lower() == "kwork":
+            hr = "?" if lead.get("hire_rate") is None else html.escape(str(lead.get("hire_rate")))
+            pc = "?" if lead.get("projects_count") is None else html.escape(str(lead.get("projects_count")))
+            oc = "?" if lead.get("offers_count") is None else html.escape(str(lead.get("offers_count")))
+            lines.append(f'{ico("stats")} Нанято: {hr}% (проектов: {pc}) · Откликов: {oc}')
+        if summary:
+            lines.append(f"\n<blockquote>{summary}</blockquote>")
+        return "\n".join(lines)
+
+    badge = _get_radar_source_badge(lead)
     metrics_line = _format_kwork_metrics_line(lead) or _format_reddit_meta_line(lead)
     desc_clean = _clean_short_text(str(lead.get("raw_content") or ""), max_len=200)
     desc_block = f"\n\n{html.escape(desc_clean)}" if desc_clean else ""
@@ -183,13 +222,20 @@ def build_radar_vip_text(lead: Dict[str, Any]) -> str:
     )
 
 
-def build_radar_vip_keyboard(url: str) -> Optional[InlineKeyboardMarkup]:
+def build_radar_vip_keyboard(
+    url: str,
+    *,
+    use_ui_icons: bool = False,
+) -> Optional[InlineKeyboardMarkup]:
     """Build inline keyboard with direct order link for VIP channel."""
     clean_url = (url or "").strip()
     if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
         return None
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text="🔗 Открыть заказ", url=clean_url))
+    if use_ui_icons:
+        builder.row(btn("Открыть заказ", icon_key="link", url=clean_url))
+    else:
+        builder.row(InlineKeyboardButton(text="🔗 Открыть заказ", url=clean_url))
     return builder.as_markup()
 
 
@@ -424,7 +470,7 @@ async def _send_message_with_retry(
     """Send Telegram message with single backoff retry on 429 Too Many Requests."""
     for attempt in range(2):
         try:
-            await bot.send_message(**kwargs)
+            await safe_send_message(bot, **kwargs)
             return True
         except TelegramRetryAfter as e:
             if attempt == 0:

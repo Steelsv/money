@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     LLM_BASE_URL: str = ""
     LLM_MODEL: str = ""
     LLM_MAX_CALLS_PER_DAY: int = 150
-    CUSTOM_EMOJI_ENABLED: bool = True
+    CUSTOM_EMOJI_ENABLED: bool = False
     VACANCY_CHANNEL_ID: str = ""
 
     @field_validator("ADMIN_USER_ID", mode="before")

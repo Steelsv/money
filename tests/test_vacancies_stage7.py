@@ -100,8 +100,8 @@ def test_dm_card_compact_vs_expanded_and_keyboards():
         can_mute_employer=can_mute_employer(vac),
     )
     assert len(kb_compact.inline_keyboard) == 1
-    assert [b.text for b in kb_compact.inline_keyboard[0]] == ["Открыть вакансию"]
-    assert kb_compact.inline_keyboard[0][0].icon_custom_emoji_id is not None
+    assert [b.text for b in kb_compact.inline_keyboard[0]] == ["› Открыть вакансию"]
+    assert kb_compact.inline_keyboard[0][0].icon_custom_emoji_id is None
 
     kb_expanded = build_vacancy_dm_keyboard(
         delivery_id=10,
@@ -111,9 +111,9 @@ def test_dm_card_compact_vs_expanded_and_keyboards():
         can_mute_employer=True,
     )
     assert len(kb_expanded.inline_keyboard) == 3
-    assert [b.text for b in kb_expanded.inline_keyboard[0]] == ["Откликнуться"]
-    assert [b.text for b in kb_expanded.inline_keyboard[1]] == ["Свернуть", "Пожаловаться"]
-    assert [b.text for b in kb_expanded.inline_keyboard[2]] == ["Скрыть компанию"]
+    assert [b.text for b in kb_expanded.inline_keyboard[0]] == ["↗ Откликнуться"]
+    assert [b.text for b in kb_expanded.inline_keyboard[1]] == ["‹ Свернуть", "⚑ Пожаловаться"]
+    assert [b.text for b in kb_expanded.inline_keyboard[2]] == ["⊘ Скрыть компанию"]
 
     # @channel employer cannot be muted via company button
     tg_vac = _make_sample_vacancy(source="tg", employer_name="@remote_jobs")
@@ -126,7 +126,7 @@ def test_dm_card_compact_vs_expanded_and_keyboards():
         can_mute_employer=can_mute_employer(tg_vac),
     )
     assert len(kb_no_mute.inline_keyboard) == 2
-    assert [b.text for b in kb_no_mute.inline_keyboard[1]] == ["Свернуть", "Пожаловаться"]
+    assert [b.text for b in kb_no_mute.inline_keyboard[1]] == ["‹ Свернуть", "⚑ Пожаловаться"]
 
 
 def test_vac_card_callbacks_expand_collapse_and_mute_emp():
@@ -157,8 +157,8 @@ def test_vac_card_callbacks_expand_collapse_and_mute_emp():
             assert "<b>Описание</b>" in expanded_text
             assert "<blockquote expandable>" in expanded_text
             exp_kb = msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
-            assert exp_kb[0][0].text == "Откликнуться"
-            assert exp_kb[1][0].text == "Свернуть"
+            assert exp_kb[0][0].text == "↗ Откликнуться"
+            assert exp_kb[1][0].text == "‹ Свернуть"
 
             # 2. collapse
             msg.edit_text.reset_mock()
@@ -169,7 +169,7 @@ def test_vac_card_callbacks_expand_collapse_and_mute_emp():
             compact_text = msg.edit_text.call_args.args[0]
             assert "<b>Описание</b>" not in compact_text
             assert "<b>Новая вакансия</b>" in compact_text
-            assert msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "Открыть вакансию"
+            assert msg.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "› Открыть вакансию"
 
             # 3. mute_emp
             cb.answer.reset_mock()
@@ -522,10 +522,10 @@ def test_jobs_grid_menus_and_blockquote_summary():
     kb = _build_settings_main_keyboard(user)
     assert len(kb.inline_keyboard) == 6
     assert [len(row) for row in kb.inline_keyboard] == [2, 2, 2, 1, 1, 1]
-    assert kb.inline_keyboard[3][0].text == "Свежие подходящие"
-    assert kb.inline_keyboard[4][0].text == "Пауза рассылки"
-    assert kb.inline_keyboard[5][0].text == "Сбросить к дефолту"
+    assert kb.inline_keyboard[3][0].text == "⌕ Свежие подходящие"
+    assert kb.inline_keyboard[4][0].text == "⏸ Пауза рассылки"
+    assert kb.inline_keyboard[5][0].text == "↻ Сбросить к дефолту"
 
     _, cats_kb = _build_categories_menu(uf)
     assert all(len(row) <= 2 for row in cats_kb.inline_keyboard[:-1])
-    assert [b.text for b in cats_kb.inline_keyboard[-1]] == ["Главное меню"]
+    assert [b.text for b in cats_kb.inline_keyboard[-1]] == ["‹ Главное меню"]

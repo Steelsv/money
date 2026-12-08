@@ -1,0 +1,346 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from src.bot import run_fl_radar_cycle
+from src.config import settings
+from src.fl_ai import (
+    FL_AI_STATS,
+    FreelanceAIResult,
+    analyze_freelance_lead,
+    is_obvious_fl_junk,
+)
+from src.publisher import build_radar_vip_keyboard, build_radar_vip_text
+from src.scraper import compute_url_hash
+from src.ui_icons import ICONS, btn, ico
+from src.vacancies.antifraud import LLM_DAILY_QUOTA
+from src.vacancies.router import (
+    VacAdminPanelCB,
+    _ADMIN_PENDING_INPUT,
+    handle_admin_panel,
+    handle_admin_panel_callback,
+    handle_admin_pending_input,
+)
+from src.vacancies.storage import InMemoryVacancyStorage, set_vacancy_storage
+
+
+def _make_user(uid: int, username: str | None = None, full_name: str = "User"):
+    return SimpleNamespace(
+        id=uid,
+        username=username,
+        full_name=full_name,
+        first_name=full_name.split()[0],
+        last_name=None,
+    )
+
+
+def _make_message(user, text: str = "", bot=None):
+    return SimpleNamespace(
+        from_user=user,
+        text=text,
+        bot=bot or SimpleNamespace(send_message=AsyncMock()),
+        answer=AsyncMock(),
+        edit_text=AsyncMock(),
+    )
+
+
+def _make_callback(user, bot=None):
+    return SimpleNamespace(
+        from_user=user,
+        bot=bot or SimpleNamespace(send_message=AsyncMock()),
+        message=SimpleNamespace(
+            text="panel",
+            html_text="panel",
+            edit_text=AsyncMock(),
+            edit_reply_markup=AsyncMock(),
+            answer=AsyncMock(),
+        ),
+        answer=AsyncMock(),
+    )
+
+
+def test_is_obvious_fl_junk_blocks_verification_and_microtasks():
+    assert is_obvious_fl_junk(
+        "[HIRING] 5 min task, paying 10 bucks / verify my Google account",
+        "Need quick SMS phone verification",
+        "$10",
+    ) is True
+    assert is_obvious_fl_junk(
+        "Help me verify my Google Account for Antigravity - $6",
+        "Quick verification needed, paying 6 bucks",
+        "$6",
+    ) is True
+    assert is_obvious_fl_junk(
+        "[HIRING] Need Python Telegram bot for parsing ($150)",
+        "Looking for developer to build aiogram + playwright scraper",
+        "$150",
+    ) is False
+    assert is_obvious_fl_junk(
+        "Нужен парсер и Telegram-бот на Python",
+        "Бюджет 15 000 ₽, срок 3 дня",
+        "15 000 ₽",
+    ) is False
+
+
+def test_analyze_freelance_lead_groq_json_quota_and_fallback(monkeypatch):
+    async def _run():
+        LLM_DAILY_QUOTA.reset()
+        stats_snap = dict(FL_AI_STATS)
+        for k in FL_AI_STATS:
+            FL_AI_STATS[k] = 0
+
+        try:
+            monkeypatch.setattr(settings, "LLM_API_KEY", "test_key_123")
+            monkeypatch.setattr(settings, "LLM_BASE_URL", "https://api.groq.com/openai/v1")
+            monkeypatch.setattr(settings, "LLM_MODEL", "openai/gpt-oss-120b")
+            monkeypatch.setattr(settings, "LLM_MAX_CALLS_PER_DAY", 150)
+
+            # 1. Pre-filter junk: zero HTTP calls, zero quota consumed
+            called = {"count": 0}
+
+            def _handler_ok(req: httpx.Request) -> httpx.Response:
+                called["count"] += 1
+                body = json.loads(req.content.decode("utf-8"))
+                assert body["max_tokens"] == 1200
+                assert body["model"] == "openai/gpt-oss-120b"
+                payload = {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "is_junk": False,
+                                        "ai_solvable": True,
+                                        "ai_verdict": "Закрывается с ИИ · скрипт/бот",
+                                        "summary_ru": "Нужен Telegram-бот на Python для парсинга каталога. На выходе рабочий скрипт с выгрузкой в CSV. Бюджет $150.",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            },
+                        }
+                    ]
+                }
+                return httpx.Response(200, json=payload)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_ok)) as client:
+                junk_res = await analyze_freelance_lead(
+                    title="Help me verify my Google Account for Antigravity - $6",
+                    body="Quick verify",
+                    source="reddit_freelance",
+                    budget="$6",
+                    client=client,
+                )
+                assert junk_res.is_junk is True
+                assert junk_res.used_llm is False
+                assert called["count"] == 0
+                assert LLM_DAILY_QUOTA.current_count() == 0
+
+                # 2. Valid Groq HTTP 200 -> parses JSON and consumes quota
+                good_res = await analyze_freelance_lead(
+                    title="[HIRING] Need Python Telegram bot for parsing ($150)",
+                    body="Build aiogram bot + scraper, export to CSV.",
+                    source="reddit_freelance",
+                    budget="$150",
+                    client=client,
+                )
+                assert good_res.is_junk is False
+                assert good_res.ai_solvable is True
+                assert good_res.used_llm is True
+                assert "Закрывается с ИИ" in good_res.ai_verdict
+                assert "Telegram-бот" in good_res.summary_ru
+                assert called["count"] == 1
+                assert LLM_DAILY_QUOTA.current_count() == 1
+
+            # 3. HTTP 500 -> graceful fallback, quota NOT consumed
+            def _handler_500(req: httpx.Request) -> httpx.Response:
+                return httpx.Response(500, text="Internal Server Error")
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_500)) as client_err:
+                fb_500 = await analyze_freelance_lead(
+                    title="[HIRING] FastAPI webhook backend",
+                    body="Need simple FastAPI webhook service for Stripe events.",
+                    source="reddit_freelance",
+                    budget="$200",
+                    client=client_err,
+                )
+                assert fb_500.is_junk is False
+                assert fb_500.used_llm is False
+                assert "FastAPI webhook" in fb_500.summary_ru
+                assert LLM_DAILY_QUOTA.current_count() == 1
+
+            # 4. Missing API key -> graceful fallback, quota NOT consumed
+            monkeypatch.setattr(settings, "LLM_API_KEY", "")
+            fb_nokey = await analyze_freelance_lead(
+                title="Скрипт автоматизации таблиц",
+                body="Нужен Python-скрипт для обработки Excel отчётов.",
+                source="kwork",
+                budget="12000 ₽",
+            )
+            assert fb_nokey.is_junk is False
+            assert fb_nokey.used_llm is False
+            assert "Python-скрипт" in fb_nokey.summary_ru
+            assert LLM_DAILY_QUOTA.current_count() == 1
+        finally:
+            LLM_DAILY_QUOTA.reset()
+            FL_AI_STATS.clear()
+            FL_AI_STATS.update(stats_snap)
+
+    asyncio.run(_run())
+
+
+def test_ui_icons_monochrome_default_and_smart_vip_card(monkeypatch):
+    # Default config is False (no Premium)
+    monkeypatch.setattr(settings, "CUSTOM_EMOJI_ENABLED", False)
+
+    for role in ("bell", "money", "grad", "link", "settings", "stats", "play", "ban", "back"):
+        sym = ico(role)
+        assert "<tg-emoji" not in sym
+        assert sym == ICONS[role][1]
+        assert sym
+
+    button = btn("Открыть заказ", icon_key="link", url="https://example.com/order/1")
+    assert button.icon_custom_emoji_id is None
+    assert button.text == f"{ICONS['link'][1]} Открыть заказ"
+
+    # No duplicate prefix when text already starts with fallback '+'
+    plus_btn = btn("+ Добавить @username", icon_key="plus", callback_data="x")
+    assert plus_btn.icon_custom_emoji_id is None
+    assert plus_btn.text == "+ Добавить @username"
+
+    # Smart VIP card formatting with HTML escaping
+    lead = {
+        "title": "[HIRING] Bot <script>alert(1)</script> & Parser",
+        "budget": "$150",
+        "source": "reddit_freelance",
+        "url": "https://www.reddit.com/r/forhire/comments/abc/bot/",
+        "raw_content": "Build aiogram bot",
+    }
+    ai_res = FreelanceAIResult(
+        is_junk=False,
+        ai_solvable=True,
+        ai_verdict="Закрывается с ИИ · скрипт/бот",
+        summary_ru="Нужен Telegram-бот <test> для парсинга & выгрузки.",
+        used_llm=True,
+    )
+    text = build_radar_vip_text(lead, ai_result=ai_res)
+    assert f"{ico('bell')} <b>Новый заказ · Reddit</b>" in text
+    assert f"{ico('money')} Бюджет: <b>$150</b>" in text
+    assert f"{ico('grad')} Закрывается с ИИ · скрипт/бот" in text
+    assert "<blockquote>Нужен Telegram-бот &lt;test&gt; для парсинга &amp; выгрузки.</blockquote>" in text
+    assert "<script>" not in text
+
+    kb = build_radar_vip_keyboard(lead["url"], use_ui_icons=True)
+    assert kb is not None
+    kb_btn = kb.inline_keyboard[0][0]
+    assert kb_btn.icon_custom_emoji_id is None
+    assert kb_btn.text == f"{ICONS['link'][1]} Открыть заказ"
+
+
+def test_fl_radar_cycle_skips_junk_and_persists_seen(tmp_path, monkeypatch):
+    test_sent_file = tmp_path / "sent_hashes_junk.json"
+    monkeypatch.setattr("src.publisher.SENT_HASHES_PATH", test_sent_file)
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+
+    junk_lead = {
+        "title": "[HIRING] 5 min task, paying 10 bucks / verify my Google account",
+        "url": "https://www.reddit.com/r/slavelabour/comments/j1/verify/",
+        "url_hash": compute_url_hash("https://www.reddit.com/r/slavelabour/comments/j1/verify/"),
+        "stack": "python",
+        "budget": "$10",
+        "source": "reddit_freelance",
+        "raw_content": "Verify Google account for $10",
+    }
+    good_lead = {
+        "title": "[HIRING] Need Python Telegram bot for parsing ($150)",
+        "url": "https://www.reddit.com/r/forhire/comments/g1/bot/",
+        "url_hash": compute_url_hash("https://www.reddit.com/r/forhire/comments/g1/bot/"),
+        "stack": "python",
+        "budget": "$150",
+        "source": "reddit_freelance",
+        "raw_content": "Build aiogram bot and Playwright scraper.",
+    }
+
+    async def _run():
+        seen_ids = set()
+        mock_bot = AsyncMock()
+        mock_bot.send_message = AsyncMock()
+
+        with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
+             patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[junk_lead, good_lead]), \
+             patch("src.bot.settings.VIP_CHANNEL_ID", "-100999888777"), \
+             patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
+             patch("src.bot.asyncio.sleep", new=AsyncMock()):
+            sent = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=mock_bot)
+
+        assert sent == 1
+        assert mock_bot.send_message.await_count == 1
+        assert junk_lead["url_hash"] in seen_ids
+        assert good_lead["url_hash"] in seen_ids
+        sent_text = mock_bot.send_message.await_args.kwargs["text"]
+        assert "Python Telegram bot" in sent_text
+        assert "<blockquote>" in sent_text
+
+    asyncio.run(_run())
+
+
+def test_admin_panel_strict_acl_and_fl_ai_status_line(monkeypatch):
+    async def _run():
+        storage = InMemoryVacancyStorage()
+        await storage.init()
+        set_vacancy_storage(storage)
+        _ADMIN_PENDING_INPUT.clear()
+        monkeypatch.setattr(settings, "ADMIN_USER_ID", 1001)
+        monkeypatch.setattr(settings, "VACANCY_MODULE_ENABLED", True)
+
+        try:
+            intruder = _make_user(9999, username="intruder")
+            msg_intruder = _make_message(intruder, text="/admin")
+            await handle_admin_panel(msg_intruder)
+            assert msg_intruder.answer.await_count == 0
+
+            # Every admin panel callback action must reject non-admin with alert
+            for action, val in (
+                ("main", ""),
+                ("status", ""),
+                ("run_now", ""),
+                ("peek", "tg"),
+                ("access", ""),
+                ("blocklist", ""),
+                ("purge", ""),
+                ("ask_whitelist", ""),
+                ("ask_ban_company", ""),
+                ("ask_ban_word", ""),
+                ("revoke_uid", "42"),
+            ):
+                cb = _make_callback(intruder)
+                await handle_admin_panel_callback(cb, VacAdminPanelCB(action=action, value=val))
+                assert cb.answer.await_args.kwargs.get("show_alert") is True
+                assert cb.message.edit_text.await_count == 0
+
+            # Pending text input handler must also reject non-admin
+            _ADMIN_PENDING_INPUT[9999] = {"mode": "add_whitelist"}
+            msg_inject = _make_message(intruder, text="@hacked")
+            await handle_admin_pending_input(msg_inject)
+            assert msg_inject.answer.await_count == 0
+            assert await storage.is_preapproved_username("hacked") is False
+
+            # Admin status screen shows Freelance AI telemetry line
+            admin = _make_user(1001, username="boss")
+            cb_admin = _make_callback(admin)
+            await handle_admin_panel_callback(cb_admin, VacAdminPanelCB(action="status"))
+            status_text = cb_admin.message.edit_text.await_args.args[0]
+            assert "Фриланс ИИ: проверено" in status_text
+            assert "отсеяно мусора" in status_text
+            assert "с ИИ" in status_text
+        finally:
+            _ADMIN_PENDING_INPUT.clear()
+            set_vacancy_storage(None)
+
+    asyncio.run(_run())

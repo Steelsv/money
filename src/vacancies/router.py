@@ -1669,6 +1669,8 @@ async def handle_vac_admin_mod_callback(callback: CallbackQuery, callback_data: 
 
 
 async def _build_vac_status_text(storage: Any) -> str:
+    from src.fl_ai import FL_AI_STATS
+
     counts = await storage.count_users_by_status()
     rules = await storage.list_blocklist_rules()
     preapproved = await storage.list_preapproved_usernames()
@@ -1691,6 +1693,7 @@ async def _build_vac_status_text(storage: Any) -> str:
         f"• Сохранено новых: <b>{VACANCY_STATS.get('saved_new', 0)}</b> "
         f"(✅ {VACANCY_STATS.get('clean', 0)} / ⚠️ {VACANCY_STATS.get('suspect', 0)} / 🚫 {VACANCY_STATS.get('rejected', 0)})",
         f"• LLM проверок: <b>{VACANCY_STATS.get('llm_checked', 0)}</b> (Groq сегодня: <b>{llm_today}/{llm_limit}</b>)",
+        f"• Фриланс ИИ: проверено <b>{FL_AI_STATS.get('checked', 0)}</b> | отсеяно мусора <b>{FL_AI_STATS.get('junk_filtered', 0)}</b> | с ИИ <b>{FL_AI_STATS.get('ai_solvable', 0)}</b>",
         f"• В очереди / Отправлено DM: <b>{VACANCY_STATS.get('enqueued', 0)}</b> / <b>{VACANCY_STATS.get('dm_sent_total', 0)}</b>",
         f"• Ошибки DM / Блокировки / Тишина: <b>{VACANCY_STATS.get('dm_failed_total', 0)}</b> / "
         f"<b>{VACANCY_STATS.get('dm_blocked_total', 0)}</b> / <b>{VACANCY_STATS.get('dm_quiet_deferred', 0)}</b>",
@@ -2028,6 +2031,9 @@ async def handle_admin_panel_callback(
 
     if action == "revoke_uid" and val.isdigit():
         target_id = int(val)
+        if settings.ADMIN_USER_ID and target_id == settings.ADMIN_USER_ID:
+            await callback.answer("Нельзя отозвать доступ администратора", show_alert=True)
+            return
         await storage.set_user_access(target_id, "banned")
         text, kb = await _build_admin_access_screen(storage)
         if callback.message:

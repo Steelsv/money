@@ -26,6 +26,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 
 from src.config import settings
 from src.db import get_connection, init_db
+from src.fl_ai import analyze_freelance_lead
 from src.icons import (
     ICON_BOT,
     ICON_BRIEFCASE,
@@ -37,6 +38,7 @@ from src.icons import (
     ICON_MONEY,
     ICON_SUB,
 )
+from src.ui_icons import btn, ico, safe_answer
 from src.publisher import (
     _send_message_with_retry,
     build_admin_alert_keyboard,
@@ -109,19 +111,20 @@ def get_user_lang(from_user) -> str:
 def get_main_menu_keyboard(lang: str = "ru") -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     if lang == "ru":
-        sub_text = f"⭐ Подписка VIP ({settings.STARS_PRICE_SUB} Stars)"
-        csv_text = f"📁 Полная база CSV ({settings.STARS_PRICE_CSV} Stars)"
-        channel_text = "📢 Публичный радар"
+        sub_text = f"Подписка VIP ({settings.STARS_PRICE_SUB} Stars)"
+        csv_text = f"Полная база CSV ({settings.STARS_PRICE_CSV} Stars)"
+        channel_text = "Публичный радар"
     else:
-        sub_text = f"⭐ VIP Subscription ({settings.STARS_PRICE_SUB} Stars)"
-        csv_text = f"📁 Full CSV Database ({settings.STARS_PRICE_CSV} Stars)"
-        channel_text = "📢 Public Radar"
+        sub_text = f"VIP Subscription ({settings.STARS_PRICE_SUB} Stars)"
+        csv_text = f"Full CSV Database ({settings.STARS_PRICE_CSV} Stars)"
+        channel_text = "Public Radar"
 
-    builder.row(InlineKeyboardButton(text=sub_text, callback_data="buy_sub"))
-    builder.row(InlineKeyboardButton(text=csv_text, callback_data="buy_csv"))
+    builder.row(btn(sub_text, "star", callback_data="buy_sub"))
+    builder.row(btn(csv_text, "folder", callback_data="buy_csv"))
     builder.row(
-        InlineKeyboardButton(
-            text=channel_text,
+        btn(
+            channel_text,
+            "channel",
             url=f"https://t.me/{settings.PUBLIC_CHANNEL_ID.lstrip('@')}",
         )
     )
@@ -201,21 +204,21 @@ def _build_welcome_text(user_name: str, lang: str = "ru") -> str:
     """Build standard /start welcome message in RU or EN."""
     if lang == "ru":
         return (
-            f"{ICON_BOT} Привет, {user_name}!\n\n"
+            f"{ico('bell')} Привет, {user_name}!\n\n"
             f"Это <b>Lead Radar</b> — радар высокооплачиваемых удаленных B2B-контрактов, грантов и IT-заказов.\n\n"
             f"Мы парсим и фильтруем вакансии и прямые лиды из закрытых источников, Hacker News, Remotive и агрегаторов.\n\n"
             f"<b>Что доступно:</b>\n"
-            f"{ICON_SUB} <b>VIP-канал (30 дней)</b> — моментальные уведомления о новых заказах с прямыми контактами ({settings.STARS_PRICE_SUB} Stars).\n"
-            f"{ICON_FILE} <b>Полная база CSV</b> — выгрузка актуальных лидов за последние 30 дней ({settings.STARS_PRICE_CSV} Stars).\n\n"
+            f"{ico('star')} <b>VIP-канал (30 дней)</b> — моментальные уведомления о новых заказах с прямыми контактами ({settings.STARS_PRICE_SUB} Stars).\n"
+            f"{ico('folder')} <b>Полная база CSV</b> — выгрузка актуальных лидов за последние 30 дней ({settings.STARS_PRICE_CSV} Stars).\n\n"
             f"Выберите действие ниже:"
         )
     return (
-        f"{ICON_BOT} Hello, {user_name}!\n\n"
+        f"{ico('bell')} Hello, {user_name}!\n\n"
         f"This is <b>Lead Radar</b> — high-paying remote B2B contracts, freelance gigs, and tech projects.\n\n"
         f"We aggregate and filter direct leads from Hacker News, Remotive, Reddit, and global tech boards.\n\n"
         f"<b>Available options:</b>\n"
-        f"{ICON_SUB} <b>VIP Channel (30 days)</b> — instant alerts for new gigs with direct client contacts ({settings.STARS_PRICE_SUB} Stars).\n"
-        f"{ICON_FILE} <b>Full CSV Database</b> — export of verified leads for the last 30 days ({settings.STARS_PRICE_CSV} Stars).\n\n"
+        f"{ico('star')} <b>VIP Channel (30 days)</b> — instant alerts for new gigs with direct client contacts ({settings.STARS_PRICE_SUB} Stars).\n"
+        f"{ico('folder')} <b>Full CSV Database</b> — export of verified leads for the last 30 days ({settings.STARS_PRICE_CSV} Stars).\n\n"
         f"Select an option below:"
     )
 
@@ -224,13 +227,13 @@ def get_vip_offer_keyboard(lang: str = "ru") -> InlineKeyboardMarkup:
     """Inline keyboard for /start vip_channel offer screen."""
     builder = InlineKeyboardBuilder()
     if lang == "ru":
-        pay_text = f"⭐ Оплатить VIP ({settings.STARS_PRICE_SUB} Stars)"
-        back_text = "⬅️ В главное меню"
+        pay_text = f"Оплатить VIP ({settings.STARS_PRICE_SUB} Stars)"
+        back_text = "В главное меню"
     else:
-        pay_text = f"⭐ Subscribe VIP ({settings.STARS_PRICE_SUB} Stars)"
-        back_text = "⬅️ Main Menu"
-    builder.row(InlineKeyboardButton(text=pay_text, callback_data="buy_sub"))
-    builder.row(InlineKeyboardButton(text=back_text, callback_data="main_menu"))
+        pay_text = f"Subscribe VIP ({settings.STARS_PRICE_SUB} Stars)"
+        back_text = "Main Menu"
+    builder.row(btn(pay_text, "star", callback_data="buy_sub"))
+    builder.row(btn(back_text, "back", callback_data="main_menu"))
     return builder.as_markup()
 
 
@@ -271,19 +274,19 @@ async def handle_start(message: Message, command: CommandObject):
     if args and args.strip() == "vip_channel":
         if lang == "ru":
             vip_text = (
-                f"{ICON_SUB} <b>VIP-доступ Lead Radar (30 дней)</b>\n\n"
+                f"{ico('star')} <b>VIP-доступ Lead Radar (30 дней)</b>\n\n"
                 f"Заказы с <b>Kwork</b> (фильтр по % найма и откликам), <b>Reddit</b> и <b>ТГ-каналов</b> "
                 f"приходят в VIP <b>мгновенно и с прямыми ссылками</b> — на 20 минут раньше паблика.\n\n"
                 f"Оформите подписку за <b>{settings.STARS_PRICE_SUB} Stars</b> и забирайте заказы первыми:"
             )
         else:
             vip_text = (
-                f"{ICON_SUB} <b>Lead Radar VIP Access (30 days)</b>\n\n"
+                f"{ico('star')} <b>Lead Radar VIP Access (30 days)</b>\n\n"
                 f"Orders from <b>Kwork</b> (filtered by hire rate &amp; bids), <b>Reddit</b>, and <b>TG channels</b> "
                 f"arrive in VIP <b>instantly with direct links</b> — 20 minutes before the public channel.\n\n"
                 f"Subscribe for <b>{settings.STARS_PRICE_SUB} Stars</b> to catch leads first:"
             )
-        await message.answer(vip_text, parse_mode=ParseMode.HTML, reply_markup=get_vip_offer_keyboard(lang))
+        await safe_answer(message, vip_text, parse_mode=ParseMode.HTML, reply_markup=get_vip_offer_keyboard(lang))
         return
 
     if args and args.startswith("lead_"):
@@ -339,7 +342,7 @@ async def handle_start(message: Message, command: CommandObject):
             logger.warning(f"Error handling deep link {args}: {e}")
 
     welcome_text = _build_welcome_text(user_name, lang)
-    await message.answer(welcome_text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard(lang))
+    await safe_answer(message, welcome_text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard(lang))
 
 
 @dp.message(Command("terms"))
@@ -923,59 +926,79 @@ async def run_fl_radar_cycle(
 
     target_bot = bot_instance or bot
     sent_count = 0
-    for lead in new_leads:
-        url_hash = lead["url_hash"]
-        delivered = False
+    junk_count = 0
+    async with httpx.AsyncClient(follow_redirects=True, timeout=RADAR_HTTP_TIMEOUT) as ai_client:
+        for lead in new_leads:
+            url_hash = lead["url_hash"]
 
-        # 1. VIP channel — instant post with direct order button
-        if vip_channel_id:
-            vip_text = build_radar_vip_text(lead)
-            vip_kb = build_radar_vip_keyboard(lead.get("url", ""))
-            vip_kwargs: Dict[str, Any] = dict(
-                chat_id=vip_channel_id,
-                text=vip_text,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
+            ai_result = await analyze_freelance_lead(
+                title=str(lead.get("title") or ""),
+                body=str(lead.get("raw_content") or ""),
+                source=str(lead.get("source") or ""),
+                budget=str(lead.get("budget") or ""),
+                client=ai_client,
             )
-            if vip_kb is not None:
-                vip_kwargs["reply_markup"] = vip_kb
+            if ai_result.is_junk:
+                seen_ids.add(url_hash)
+                junk_count += 1
+                logger.info(
+                    f"[fl_radar] Filtered junk lead {url_hash[:8]} ({lead.get('source')}): "
+                    f"{str(lead.get('title') or '')[:60]}"
+                )
+                continue
 
-            pub_errors: list[str] = []
-            vip_ok = await _send_message_with_retry(
-                target_bot,
-                label=f"fl_radar VIP {url_hash[:8]} to {vip_channel_id}",
-                error_out=pub_errors,
-                **vip_kwargs,
-            )
-            if vip_ok:
+            delivered = False
+
+            # 1. VIP channel — instant post with direct order button
+            if vip_channel_id:
+                vip_text = build_radar_vip_text(lead, ai_result=ai_result)
+                vip_kb = build_radar_vip_keyboard(lead.get("url", ""), use_ui_icons=True)
+                vip_kwargs: Dict[str, Any] = dict(
+                    chat_id=vip_channel_id,
+                    text=vip_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                if vip_kb is not None:
+                    vip_kwargs["reply_markup"] = vip_kb
+
+                pub_errors: list[str] = []
+                vip_ok = await _send_message_with_retry(
+                    target_bot,
+                    label=f"fl_radar VIP {url_hash[:8]} to {vip_channel_id}",
+                    error_out=pub_errors,
+                    **vip_kwargs,
+                )
+                if vip_ok:
+                    delivered = True
+                    _RADAR_STATS["vip_sent"] = _RADAR_STATS.get("vip_sent", 0) + 1
+                    logger.info(f"[fl_radar] Published instant VIP lead {url_hash[:8]} to {vip_channel_id}.")
+                elif pub_errors:
+                    _RADAR_STATS["last_publish_error"] = pub_errors[-1]
+
+            # 2. Public channel — delayed teaser without links/contacts
+            if public_channel_id:
+                schedule_public_teaser(
+                    target_bot=target_bot,
+                    channel_id=public_channel_id,
+                    lead=lead,
+                    delay_sec=public_delay_sec,
+                    tasks_registry=delayed_tasks,
+                )
                 delivered = True
-                _RADAR_STATS["vip_sent"] = _RADAR_STATS.get("vip_sent", 0) + 1
-                logger.info(f"[fl_radar] Published instant VIP lead {url_hash[:8]} to {vip_channel_id}.")
-            elif pub_errors:
-                _RADAR_STATS["last_publish_error"] = pub_errors[-1]
 
-        # 2. Public channel — delayed teaser without links/contacts
-        if public_channel_id:
-            schedule_public_teaser(
-                target_bot=target_bot,
-                channel_id=public_channel_id,
-                lead=lead,
-                delay_sec=public_delay_sec,
-                tasks_registry=delayed_tasks,
-            )
-            delivered = True
-
-        if delivered:
-            seen_ids.add(url_hash)
-            sent_count += 1
-            await asyncio.sleep(1)
+            if delivered:
+                seen_ids.add(url_hash)
+                sent_count += 1
+                await asyncio.sleep(1)
 
     _trim_seen_ids(seen_ids, active_hashes)
     _RADAR_STATS["seen_count"] = len(seen_ids)
-    if sent_count > 0:
+    if sent_count > 0 or junk_count > 0:
         save_sent_hashes(seen_ids)
         await _sync_fl_seen_hashes_to_db(seen_ids)
-        logger.info(f"[fl_radar] Processed {sent_count} new radar lead(s).")
+        if sent_count > 0:
+            logger.info(f"[fl_radar] Processed {sent_count} new radar lead(s) (junk filtered: {junk_count}).")
     return sent_count
 
 

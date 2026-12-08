@@ -1794,7 +1794,7 @@ def test_bot_background_fl_radar_silent_first_pass_and_alert_on_second(tmp_path,
         assert mock_bot.send_message.call_args.kwargs["chat_id"] == "-100999888777"
         sent_text = mock_bot.send_message.call_args.kwargs["text"]
         assert "Новый парсер на Python" in sent_text
-        assert "📊 Нанято: 100% (проектов: 2) · Откликов: 1" in sent_text
+        assert "Нанято: 100% (проектов: 2) · Откликов: 1" in sent_text
         assert lead_2["url_hash"] in seen_ids
 
     asyncio.run(_test())
@@ -2352,7 +2352,7 @@ def test_fl_radar_silent_pass_and_channel_routing_with_delayed_public(tmp_path, 
 
         vip_call = calls_by_chat["-100999888777"]
         assert vip_call["disable_web_page_preview"] is True
-        assert "⚡ Новый заказ · Kwork" in vip_call["text"]
+        assert "Новый заказ · Kwork" in vip_call["text"]
         assert vip_call["reply_markup"].inline_keyboard[0][0].url == lead_2["url"]
 
         pub_call = calls_by_chat["@dopetrovichmoney"]

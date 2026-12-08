@@ -359,8 +359,8 @@ def test_jobs_preview_callback_filters_clean_matching_vacancies(monkeypatch):
         assert "Junior Python Low Salary" not in out
         assert "IT Support with Calls" not in out
         preview_kb = cb.message.edit_text.await_args.kwargs["reply_markup"]
-        assert preview_kb.inline_keyboard[0][0].text == "Главное меню"
-        assert preview_kb.inline_keyboard[0][0].icon_custom_emoji_id is not None
+        assert preview_kb.inline_keyboard[0][0].text == "‹ Главное меню"
+        assert preview_kb.inline_keyboard[0][0].icon_custom_emoji_id is None
         assert cb.answer.await_count == 1
 
         # Empty match case (raise min_salary_rub above all vacancies)

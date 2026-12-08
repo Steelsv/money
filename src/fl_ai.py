@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+import html
+import logging
+import re
+from dataclasses import dataclass
+from typing import Dict, Optional, Sequence
+
+import httpx
+
+from src.config import settings
+from src.vacancies.antifraud import LLM_DAILY_QUOTA, _extract_json_object
+
+logger = logging.getLogger(__name__)
+
+FL_AI_STATS: Dict[str, int] = {
+    "checked": 0,
+    "llm_calls": 0,
+    "junk_filtered": 0,
+    "ai_solvable": 0,
+}
+
+_FL_LLM_SYSTEM_PROMPT = (
+    "Ты строгий аналитик фриланс-заказов для IT-исполнителя, работающего с ИИ-инструментами. "
+    "Оцени заказ и верни СТРОГО валидный JSON без пояснений вне JSON:\n"
+    '{"is_junk": bool, "ai_solvable": bool, '
+    '"ai_verdict": "краткая метка до 50 символов, например: Закрывается с ИИ · скрипт/бот или Нужна ручная работа", '
+    '"summary_ru": "2-3 сухих предложения на русском: суть задачи, что нужно на выходе, бюджет/дедлайн; без воды, до 260 символов"}\n'
+    "Правила:\n"
+    "- is_junk=true для спама, микрозадач дешевле $15 (или 1500 ₽), верификации/регистрации аккаунтов, KYC, отзывов, лайков, казино, серого трафика и мусора.\n"
+    "- is_junk=false для реальных задач (Telegram-боты, Python-скрипты, парсеры, автоматизации, промпты, лендинги/вёрстка, API, таблицы/тексты).\n"
+    "- ai_solvable=true если задачу можно быстро закрыть с помощью нейросети (код, скрипт, бот, парсер, лендинг, промпты, текст)."
+)
+
+_ACCOUNT_VERIFY_PATTERNS: Sequence[str] = (
+    r"\bverify\s+(?:my\s+|a\s+|an\s+|this\s+)?(?:google|gmail|apple|aws|azure|cloud|antigravity|phone|sms|id|account)\b",
+    r"\bphone\s+verif\w*",
+    r"\bsms\s+verif\w*",
+    r"\baccount\s+verif\w*",
+    r"\bkyc\b",
+    r"\bsign\s*up\s+for\s+\$?\d",
+    r"\bcreate\s+(?:a\s+)?(?:google|gmail|upwork|fiverr|stripe|paypal)\s+account\b",
+    r"\brent\s+(?:your\s+)?(?:upwork|linkedin|freelancer|account)\b",
+    r"\bверификац\w*\s+(?:аккаунт|google|гугл|телефон|sms|смс|kyc)",
+    r"\bпройти\s+(?:верификац|kyc)\w*",
+    r"\bаренд\w*\s+аккаунт\w*",
+)
+
+_MICROTASK_PATTERNS: Sequence[str] = (
+    r"\b5\s*[-]?\s*min(?:ute)?s?\s+task\b",
+    r"\bquick\s+(?:5|10)\s*[-]?\s*min(?:ute)?s?\s+task\b",
+    r"\bpaying\s+\$?\s*(?:[1-9]|1[0-4])\b(?!\s*(?:[0-9,.]|[kK]|/h|/hr|\s*per\s+hour))",
+    r"\bpay\s+\$?\s*(?:[1-9]|1[0-4])\s*(?:bucks|usd|dollars?)\b",
+    r"\b(?:[1-9]|1[0-4])\s+bucks\b",
+    r"(?<!\d)\$\s*(?:[1-9]|1[0-4])(?:\.00)?\b(?!\s*(?:[0-9,]|[kK]|/h|/hr|\s*per\s+hour|\s*[-–—]\s*\$?\s*(?:1[5-9]|[2-9]\d|\d{3,})))",
+)
+
+
+@dataclass
+class FreelanceAIResult:
+    is_junk: bool
+    ai_solvable: bool
+    ai_verdict: str
+    summary_ru: str
+    used_llm: bool
+
+
+def _clean_plain_text(raw: str, max_len: int = 240) -> str:
+    if not raw:
+        return ""
+    text = re.sub(r"</?[a-zA-Z][^>]*>", " ", str(raw))
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def _is_micro_usd_budget(budget: str) -> bool:
+    """Return True if explicit single USD budget is strictly below $15 (excluding hourly rates & k-suffix)."""
+    b = (budget or "").strip()
+    if not b:
+        return False
+    low = b.lower()
+    if any(tok in low for tok in ("/h", "/hr", "per hour", "hourly", "k")):
+        return False
+    # Extract all USD amounts in budget string; if max amount < 15, treat as microtask
+    amounts: list[float] = []
+    for m in re.finditer(r"(?:\$\s*([0-9]+(?:\.[0-9]+)?)|([0-9]+(?:\.[0-9]+)?)\s*(?:\$|usd|bucks))", low):
+        num_str = m.group(1) or m.group(2)
+        if num_str:
+            try:
+                amounts.append(float(num_str))
+            except ValueError:
+                pass
+    if amounts and max(amounts) < 15.0:
+        return True
+    return False
+
+
+def is_obvious_fl_junk(title: str, body: str, budget: str = "") -> bool:
+    """Deterministic zero-cost pre-filter blocking account verification, KYC, and <$15 microtasks."""
+    combined = f"{title or ''}\n{body or ''}\n{budget or ''}".lower()
+    for pat in _ACCOUNT_VERIFY_PATTERNS:
+        if re.search(pat, combined, re.IGNORECASE):
+            return True
+    for pat in _MICROTASK_PATTERNS:
+        if re.search(pat, combined, re.IGNORECASE):
+            return True
+    if _is_micro_usd_budget(budget):
+        return True
+    return False
+
+
+def _truncate(text: str, max_len: int) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rstrip() + "…"
+
+
+def _fallback_result(title: str, body: str) -> FreelanceAIResult:
+    summary = _clean_plain_text(body, max_len=240) or _clean_plain_text(title, max_len=240)
+    return FreelanceAIResult(
+        is_junk=False,
+        ai_solvable=False,
+        ai_verdict="Ручная оценка",
+        summary_ru=summary,
+        used_llm=False,
+    )
+
+
+async def analyze_freelance_lead(
+    title: str,
+    body: str,
+    source: str,
+    budget: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> FreelanceAIResult:
+    """Analyze a freelance order via deterministic junk filter + Groq LLM with graceful fallback."""
+    FL_AI_STATS["checked"] += 1
+
+    if is_obvious_fl_junk(title, body, budget):
+        FL_AI_STATS["junk_filtered"] += 1
+        return FreelanceAIResult(
+            is_junk=True,
+            ai_solvable=False,
+            ai_verdict="Отсеяно пре-фильтром",
+            summary_ru="",
+            used_llm=False,
+        )
+
+    api_key = (settings.LLM_API_KEY or "").strip()
+    base_url = (settings.LLM_BASE_URL or "").strip()
+    model = (settings.LLM_MODEL or "").strip()
+    daily_limit = int(getattr(settings, "LLM_MAX_CALLS_PER_DAY", 150))
+
+    if not (api_key and base_url and model) or not LLM_DAILY_QUOTA.can_consume(daily_limit):
+        return _fallback_result(title, body)
+
+    endpoint = f"{base_url.rstrip('/')}/chat/completions"
+    user_content = (
+        f"Источник: {source or 'freelance'}\n"
+        f"Заголовок: {_clean_plain_text(title, max_len=240)}\n"
+        f"Бюджет: {_clean_plain_text(budget, max_len=100) or 'не указан'}\n"
+        f"Описание:\n{_clean_plain_text(body, max_len=1500)}"
+    )
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "max_tokens": 1200,
+        "messages": [
+            {"role": "system", "content": _FL_LLM_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+    }
+
+    owns_client = client is None
+    http_client = client or httpx.AsyncClient(timeout=15.0)
+    try:
+        resp = await http_client.post(
+            endpoint,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            timeout=15.0,
+        )
+        if resp.status_code != 200:
+            logger.warning(f"[fl_ai] LLM HTTP {resp.status_code} for lead '{(title or '')[:60]}'")
+            return _fallback_result(title, body)
+
+        # Consume daily quota strictly after HTTP 200
+        LLM_DAILY_QUOTA.consume()
+        FL_AI_STATS["llm_calls"] += 1
+
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return _fallback_result(title, body)
+
+        content = (choices[0].get("message") or {}).get("content") or ""
+        parsed = _extract_json_object(str(content))
+        if not parsed:
+            logger.warning(f"[fl_ai] Unparseable JSON from LLM for lead '{(title or '')[:60]}'")
+            return _fallback_result(title, body)
+
+        is_junk = bool(parsed.get("is_junk", False))
+        ai_solvable = bool(parsed.get("ai_solvable", False))
+        default_verdict = "Закрывается с ИИ" if ai_solvable else "Нужна ручная работа"
+        ai_verdict = _truncate(str(parsed.get("ai_verdict") or default_verdict), 50) or default_verdict
+        raw_summary = str(parsed.get("summary_ru") or "").strip()
+        summary_ru = _truncate(raw_summary, 260) if raw_summary else _clean_plain_text(body or title, max_len=240)
+
+        if is_junk:
+            FL_AI_STATS["junk_filtered"] += 1
+        elif ai_solvable:
+            FL_AI_STATS["ai_solvable"] += 1
+
+        return FreelanceAIResult(
+            is_junk=is_junk,
+            ai_solvable=ai_solvable,
+            ai_verdict=ai_verdict,
+            summary_ru=summary_ru,
+            used_llm=True,
+        )
+    except Exception as exc:
+        logger.warning(f"[fl_ai] LLM analysis failed: {exc}")
+        return _fallback_result(title, body)
+    finally:
+        if owns_client:
+            await http_client.aclose()
