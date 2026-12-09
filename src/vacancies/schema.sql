@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS vac_user_filters (
     no_calls BOOLEAN NOT NULL DEFAULT TRUE,
     no_sales BOOLEAN NOT NULL DEFAULT TRUE,
     no_experience_only BOOLEAN NOT NULL DEFAULT TRUE,
-    min_quality_score SMALLINT NOT NULL DEFAULT 45,
+    min_quality_score SMALLINT NOT NULL DEFAULT 35,
     region_note TEXT NOT NULL DEFAULT 'РФ',
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -124,12 +124,12 @@ CREATE TABLE IF NOT EXISTS vac_global_blocklist (
 
 -- Idempotent v2.0 schema migrations (preserve existing users, filters, and blocklist)
 ALTER TABLE vac_user_filters ADD COLUMN IF NOT EXISTS no_experience_only BOOLEAN NOT NULL DEFAULT TRUE;
-ALTER TABLE vac_user_filters ADD COLUMN IF NOT EXISTS min_quality_score SMALLINT NOT NULL DEFAULT 45;
+ALTER TABLE vac_user_filters ADD COLUMN IF NOT EXISTS min_quality_score SMALLINT NOT NULL DEFAULT 35;
 
--- Idempotent v2.3 default profile migration for newly created filters
+-- Idempotent v2.3/v2.6 default profile migration for newly created filters
 ALTER TABLE vac_user_filters ALTER COLUMN categories SET DEFAULT ARRAY['support_chat', 'moderator', 'assistant']::TEXT[];
 ALTER TABLE vac_user_filters ALTER COLUMN no_experience_only SET DEFAULT TRUE;
-ALTER TABLE vac_user_filters ALTER COLUMN min_quality_score SET DEFAULT 45;
+ALTER TABLE vac_user_filters ALTER COLUMN min_quality_score SET DEFAULT 35;
 
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS experience_level TEXT NOT NULL DEFAULT 'unknown';
 ALTER TABLE vac_vacancies ADD COLUMN IF NOT EXISTS no_experience_ok BOOLEAN NOT NULL DEFAULT FALSE;

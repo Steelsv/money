@@ -437,7 +437,7 @@ def assess_vacancy_quality(vacancy: NormalizedVacancy) -> QualityAssessment:
                     _add_hl("достойная ЗП")
                 else:
                     score += 15
-    elif not (is_tg and has_soft_salary_cat):
+    elif not (is_tg and (has_soft_salary_cat or (no_exp_ok and vacancy.bait_score == 0))):
         score -= 10
 
     # Confirmed remote
@@ -469,9 +469,12 @@ def assess_vacancy_quality(vacancy: NormalizedVacancy) -> QualityAssessment:
     if emp and not emp.startswith("@") and emp.lower() not in ("не указан", "работодатель не указан"):
         score += 10
 
-    # Penalties
-    if len((vacancy.description_clean or "").strip()) < 160:
-        score -= 15
+    # Penalties (short TG posts without bait use a softer threshold so concise no-exp remote posts stay >= 35)
+    if desc_len < 160:
+        if is_tg and no_exp_ok and "REMOTE" in wf_set and vacancy.bait_score == 0 and desc_len >= 80:
+            score -= 5
+        else:
+            score -= 15
 
     if _PERCENT_ONLY_RE.search(combined_norm):
         score -= 30

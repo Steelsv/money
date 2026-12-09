@@ -290,6 +290,17 @@ def test_fl_radar_cycle_skips_junk_and_persists_seen(tmp_path, monkeypatch):
     asyncio.run(_run())
 
 
+def test_v26_kwork_autofill_not_junk_and_no_slavelabour():
+    from src.scraper import REDDIT_FREELANCE_SUBREDDITS
+
+    assert is_obvious_fl_junk(
+        "Добавить автонаполнение на сайт",
+        "Нужно настроить скрипт парсинга новостей и автонаполнение сайта на WordPress/Python.",
+        "2 000 ₽",
+    ) is False
+    assert "slavelabour" not in REDDIT_FREELANCE_SUBREDDITS
+
+
 def test_admin_panel_strict_acl_and_fl_ai_status_line(monkeypatch):
     async def _run():
         storage = InMemoryVacancyStorage()

@@ -123,7 +123,7 @@ _ANTI_TOGGLES: List[tuple[str, str]] = [
 
 _QUALITY_PRESETS: List[tuple[str, int]] = [
     ("Все чистые (0+)", 0),
-    ("Хорошие (45+)", 45),
+    ("Хорошие (35+)", 35),
     ("Только топ (65+)", 65),
 ]
 

@@ -61,7 +61,7 @@ DEFAULT_USER_FILTER_VALUES: Dict[str, Any] = {
     "no_calls": True,
     "no_sales": True,
     "no_experience_only": True,
-    "min_quality_score": 45,
+    "min_quality_score": 35,
 }
 
 
@@ -78,7 +78,7 @@ class VacUserFilter:
     no_calls: bool = True
     no_sales: bool = True
     no_experience_only: bool = True
-    min_quality_score: int = 45
+    min_quality_score: int = 35
     region_note: str = "РФ"
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -512,7 +512,7 @@ class PostgresVacancyStorage:
                 user_id, categories, strict_remote_only, no_calls, no_sales,
                 no_experience_only, min_quality_score
             )
-            VALUES ($1, $2::text[], TRUE, TRUE, TRUE, TRUE, 45)
+            VALUES ($1, $2::text[], TRUE, TRUE, TRUE, TRUE, 35)
             ON CONFLICT (user_id) DO NOTHING
             """,
             user_id,

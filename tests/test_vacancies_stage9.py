@@ -141,3 +141,31 @@ def test_ui_icons_forbids_desktop_colored_emoji_fallbacks():
     assert btn("Откликнуться", icon_key="link", url="https://example.com", use_custom=False).text == "→ Откликнуться"
     assert btn("Настройки", icon_key="settings", callback_data="x", use_custom=False).text == "◈ Настройки"
     assert btn("Запустить", icon_key="play", callback_data="x", use_custom=False).text == "▷ Запустить"
+
+
+def test_v26_default_quality_35_and_short_no_exp_tg_without_salary():
+    uf = VacUserFilter(user_id=777)
+    assert uf.min_quality_score == 35
+
+    short_vac = _make_tg_vac(
+        employer_name="@rabota_doma",
+        external_id="rabota_doma/9001",
+        title="Модератор чата без опыта",
+        categories=["moderator"],
+        salary_from=None,
+        salary_to=None,
+        description_clean=(
+            "Ищем модератора в Telegram-чат, можно без опыта. Полностью удаленно, "
+            "отвечать на вопросы участников и следить за порядком."
+        ),
+    )
+    qa = assess_vacancy_quality(short_vac)
+    assert qa.no_experience_ok is True
+    assert qa.quality_score >= 35
+
+    short_vac.experience_level = qa.experience_level
+    short_vac.no_experience_ok = qa.no_experience_ok
+    short_vac.requires_portfolio = qa.requires_portfolio
+    short_vac.quality_score = qa.quality_score
+    user = VacUser(telegram_id=777, access_status="approved", is_active=True)
+    assert match_vacancy_for_user(short_vac, user, uf) is True

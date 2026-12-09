@@ -145,7 +145,7 @@ def test_default_user_filter_profile_and_reset_callback(monkeypatch):
     assert uf.no_calls is True
     assert uf.no_sales is True
     assert uf.no_experience_only is True
-    assert uf.min_quality_score == 45
+    assert uf.min_quality_score == 35
 
     async def _run():
         storage = InMemoryVacancyStorage()
@@ -170,7 +170,7 @@ def test_default_user_filter_profile_and_reset_callback(monkeypatch):
             assert reset_f.no_calls is True
             assert reset_f.no_sales is True
             assert reset_f.no_experience_only is True
-            assert reset_f.min_quality_score == 45
+            assert reset_f.min_quality_score == 35
             assert reset_f.min_salary_rub == 0
         finally:
             set_vacancy_storage(None)
@@ -288,7 +288,7 @@ def test_preapproved_username_whitelist_and_channel_showcase(monkeypatch):
         assert decision.should_notify_admin is False
         assert decision.user_filter is not None
         assert decision.user_filter.no_experience_only is True
-        assert decision.user_filter.min_quality_score == 45
+        assert decision.user_filter.min_quality_score == 35
         # Consumed after approval
         assert await storage.is_preapproved_username("testuser") is False
 

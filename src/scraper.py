@@ -103,7 +103,6 @@ RU_FREELANCE_SOURCES = {"fl_ru", "habr_freelance", "weblancer", "kwork", "tg_fre
 
 REDDIT_FREELANCE_SUBREDDITS = (
     "forhire",
-    "slavelabour",
     "DoneDirtCheap",
     "PythonJobs",
     "freelance_forhire",
@@ -1430,8 +1429,14 @@ async def fetch_reddit_freelance(
     mirror_raw = 0
     mirror_success = 0
     mirror_error: Optional[str] = None
-    for sub_clean in subs:
-        url = f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub_clean}&limit=20&sort=desc"
+    after_ts = int(time.time()) - 7 * 86400
+    for idx, sub_clean in enumerate(subs):
+        if idx > 0 and len(subs) > 2:
+            await asyncio.sleep(0.8)
+        url = (
+            f"https://arctic-shift.photon-reddit.com/api/posts/search"
+            f"?subreddit={sub_clean}&limit=15&sort=desc&after={after_ts}"
+        )
         try:
             resp = await client.get(
                 url,
@@ -1439,6 +1444,14 @@ async def fetch_reddit_freelance(
                 timeout=15.0,
                 follow_redirects=True,
             )
+            if resp.status_code == 422:
+                await asyncio.sleep(1.5)
+                resp = await client.get(
+                    url,
+                    headers={"User-Agent": user_agent},
+                    timeout=15.0,
+                    follow_redirects=True,
+                )
             if resp.status_code != 200:
                 mirror_error = f"HTTP {resp.status_code}"
                 logger.warning(f"[scraper] Arctic Shift r/{sub_clean} returned HTTP {resp.status_code}. Skipping.")
