@@ -67,6 +67,9 @@ def _normalize_hash_part(text: Optional[str]) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+_TRAILING_GEO_PARENS_RE = re.compile(r"\s*\([^)]{2,40}\)\s*$")
+
+
 def compute_vacancy_content_hash(
     employer_name: Optional[str],
     title: str,
@@ -74,7 +77,8 @@ def compute_vacancy_content_hash(
 ) -> str:
     """Compute deterministic sha256 hash for vacancy deduplication across sources."""
     emp = _normalize_hash_part(employer_name)
-    norm_title = _normalize_hash_part(title)
+    title_no_geo = _TRAILING_GEO_PARENS_RE.sub("", title or "").strip()
+    norm_title = _normalize_hash_part(title_no_geo)
     desc300 = _normalize_hash_part(description_clean)[:300]
     payload = f"{emp}|{norm_title}|{desc300}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()

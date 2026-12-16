@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import json
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional, Sequence
+import weakref
 
 import httpx
 
 from src.config import settings
 from src.vacancies.models import NormalizedVacancy
-from src.vacancies.storage import BlocklistRule, VacancyStorage
+from src.vacancies.storage import BlocklistRule, VacancyStorage, get_vacancy_storage
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +51,117 @@ class LLMDailyQuota:
         self._utc_day = datetime.now(timezone.utc).date()
         self._count = 0
 
+    def set_count(self, count: int, utc_day: Optional[date] = None) -> None:
+        self._utc_day = utc_day or datetime.now(timezone.utc).date()
+        self._count = max(0, int(count))
+
+    async def sync_from_storage(
+        self,
+        storage: Optional[Any],
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        today = (now_utc or datetime.now(timezone.utc)).date()
+        self._sync_day(now_utc)
+        if storage is None:
+            return self._count
+        try:
+            count = await storage.get_llm_daily_usage(today)
+            self.set_count(count, today)
+        except Exception as exc:
+            logger.warning(f"[antifraud] Failed to load llm_daily_usage from DB: {exc}")
+        return self._count
+
+    async def consume_persistent(
+        self,
+        storage: Optional[Any] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        today = (now_utc or datetime.now(timezone.utc)).date()
+        new_count = self.consume(now_utc)
+        target_storage = storage if storage is not None else get_vacancy_storage()
+        if target_storage is not None:
+            try:
+                db_count = await target_storage.increment_llm_daily_usage(today)
+                if db_count > self._count:
+                    self._count = int(db_count)
+                return self._count
+            except Exception as exc:
+                logger.warning(f"[antifraud] Failed to persist llm_daily_usage to DB: {exc}")
+        return new_count
+
 
 LLM_DAILY_QUOTA = LLMDailyQuota()
+
+GROQ_MIN_INTERVAL_SEC = 1.5
+_GROQ_RATE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+_GROQ_LAST_CALL_MONOTONIC: float = 0.0
+
+
+def _get_groq_rate_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _GROQ_RATE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _GROQ_RATE_LOCKS[loop] = lock
+    return lock
+
+
+def _parse_retry_after_seconds(headers: Any, default_sec: float = 4.0, max_sec: float = 10.0) -> float:
+    raw = None
+    if headers is not None:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is not None:
+        try:
+            val = float(str(raw).strip())
+            if val > 0:
+                return min(val, max_sec)
+        except (ValueError, TypeError):
+            pass
+    return min(default_sec, max_sec)
+
+
+async def groq_chat_completion_with_retry(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    payload: Dict[str, Any],
+    api_key: str,
+    timeout: float = 15.0,
+    min_interval_sec: float = GROQ_MIN_INTERVAL_SEC,
+) -> httpx.Response:
+    """Send POST to Groq chat/completions with inter-request throttling and 1 retry on HTTP 429."""
+    global _GROQ_LAST_CALL_MONOTONIC
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    async def _throttled_post() -> httpx.Response:
+        global _GROQ_LAST_CALL_MONOTONIC
+        lock = _get_groq_rate_lock()
+        async with lock:
+            now = time.monotonic()
+            if _GROQ_LAST_CALL_MONOTONIC > 0.0 and min_interval_sec > 0.0:
+                elapsed = now - _GROQ_LAST_CALL_MONOTONIC
+                if elapsed < min_interval_sec:
+                    await asyncio.sleep(min_interval_sec - elapsed)
+            _GROQ_LAST_CALL_MONOTONIC = time.monotonic()
+        return await client.post(
+            endpoint,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        )
+
+    resp = await _throttled_post()
+    if resp.status_code == 429:
+        wait_sec = _parse_retry_after_seconds(resp.headers, default_sec=4.0, max_sec=10.0)
+        logger.warning(f"[groq] HTTP 429 rate limit hit; retrying once after {wait_sec:.1f}s")
+        await asyncio.sleep(wait_sec)
+        resp = await _throttled_post()
+    return resp
 
 
 @dataclass
@@ -490,19 +602,17 @@ async def evaluate_gray_zone_with_llm(
     }
 
     try:
-        resp = await client.post(
-            endpoint,
-            json=payload,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
+        resp = await groq_chat_completion_with_retry(
+            client=client,
+            endpoint=endpoint,
+            payload=payload,
+            api_key=api_key,
             timeout=timeout,
         )
         if resp.status_code != 200:
             logger.warning(f"[antifraud] LLM HTTP {resp.status_code} for {vacancy.external_id}")
             return None
-        LLM_DAILY_QUOTA.consume()
+        await LLM_DAILY_QUOTA.consume_persistent()
         data = resp.json()
         choices = data.get("choices") or []
         if not choices:

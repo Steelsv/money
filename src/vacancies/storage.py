@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
@@ -42,6 +42,17 @@ class VacUser:
     plan: str = "free"
     plan_expires_at: Optional[datetime] = None
     admin_notified: bool = False
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+@dataclass
+class PendingTeaser:
+    id: int
+    url_hash: str
+    payload_json: str
+    publish_at: datetime
+    status: str = "pending"
+    attempts: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -219,7 +230,27 @@ class VacancyStorage(Protocol):
     async def cleanup_old_vacancies(self, retention_days: int = 30) -> int: ...
     async def purge_vacancies(self) -> int: ...
     async def load_fl_seen_hashes(self, limit: int = 5000) -> Set[str]: ...
-    async def save_fl_seen_hashes(self, hashes: Set[str], max_keep: int = 5000) -> None: ...
+    async def save_fl_seen_hashes(
+        self,
+        hashes: Set[str],
+        max_keep: int = 5000,
+        sources_by_hash: Optional[Dict[str, str]] = None,
+    ) -> None: ...
+    async def enqueue_pending_teaser(
+        self,
+        url_hash: str,
+        payload_json: str,
+        publish_at: datetime,
+    ) -> None: ...
+    async def fetch_due_pending_teasers(
+        self,
+        now_utc: Optional[datetime] = None,
+        limit: int = 20,
+    ) -> List[PendingTeaser]: ...
+    async def mark_pending_teaser_sent(self, teaser_id: int) -> None: ...
+    async def mark_pending_teaser_failed(self, teaser_id: int, max_attempts: int = 3) -> int: ...
+    async def get_llm_daily_usage(self, day_utc: date) -> int: ...
+    async def increment_llm_daily_usage(self, day_utc: date) -> int: ...
 
 
 class PostgresVacancyStorage:
@@ -1127,19 +1158,33 @@ class PostgresVacancyStorage:
         )
         return {str(r["url_hash"]) for r in rows if r["url_hash"]}
 
-    async def save_fl_seen_hashes(self, hashes: Set[str], max_keep: int = 5000) -> None:
+    async def save_fl_seen_hashes(
+        self,
+        hashes: Set[str],
+        max_keep: int = 5000,
+        sources_by_hash: Optional[Dict[str, str]] = None,
+    ) -> None:
         cleaned = [str(h) for h in hashes if h]
         if not cleaned:
             return
+        src_map = sources_by_hash or {}
+        sources = [str(src_map.get(h) or "unknown")[:120] for h in cleaned]
         pool = self._require_pool()
         async with pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO fl_seen_hashes (url_hash)
-                SELECT u FROM unnest($1::text[]) AS u
-                ON CONFLICT (url_hash) DO NOTHING
+                INSERT INTO fl_seen_hashes (url_hash, source)
+                SELECT u, s FROM unnest($1::text[], $2::text[]) AS t(u, s)
+                ON CONFLICT (url_hash) DO UPDATE SET
+                    source = CASE
+                        WHEN (fl_seen_hashes.source IS NULL OR fl_seen_hashes.source = 'unknown')
+                             AND EXCLUDED.source <> 'unknown'
+                        THEN EXCLUDED.source
+                        ELSE fl_seen_hashes.source
+                    END
                 """,
                 cleaned,
+                sources,
             )
             await conn.execute(
                 """
@@ -1152,6 +1197,101 @@ class PostgresVacancyStorage:
                 """,
                 int(max_keep),
             )
+
+    async def enqueue_pending_teaser(
+        self,
+        url_hash: str,
+        payload_json: str,
+        publish_at: datetime,
+    ) -> None:
+        if not url_hash:
+            return
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            INSERT INTO fl_pending_teasers (url_hash, payload_json, publish_at, status, attempts)
+            VALUES ($1, $2, $3, 'pending', 0)
+            ON CONFLICT (url_hash) DO NOTHING
+            """,
+            str(url_hash),
+            str(payload_json),
+            _ensure_utc(publish_at),
+        )
+
+    async def fetch_due_pending_teasers(
+        self,
+        now_utc: Optional[datetime] = None,
+        limit: int = 20,
+    ) -> List[PendingTeaser]:
+        pool = self._require_pool()
+        cutoff = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        rows = await pool.fetch(
+            """
+            SELECT id, url_hash, payload_json, publish_at, status, attempts, created_at
+            FROM fl_pending_teasers
+            WHERE status = 'pending' AND publish_at <= $1
+            ORDER BY publish_at ASC, id ASC
+            LIMIT $2
+            """,
+            cutoff,
+            int(limit),
+        )
+        return [
+            PendingTeaser(
+                id=int(r["id"]),
+                url_hash=str(r["url_hash"]),
+                payload_json=str(r["payload_json"]),
+                publish_at=r["publish_at"],
+                status=str(r["status"]),
+                attempts=int(r["attempts"]),
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    async def mark_pending_teaser_sent(self, teaser_id: int) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            "UPDATE fl_pending_teasers SET status = 'sent' WHERE id = $1",
+            int(teaser_id),
+        )
+
+    async def mark_pending_teaser_failed(self, teaser_id: int, max_attempts: int = 3) -> int:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            UPDATE fl_pending_teasers
+            SET attempts = attempts + 1,
+                status = CASE WHEN attempts + 1 >= $2 THEN 'failed' ELSE 'pending' END
+            WHERE id = $1
+            RETURNING attempts
+            """,
+            int(teaser_id),
+            int(max_attempts),
+        )
+        return int(row["attempts"]) if row else 0
+
+    async def get_llm_daily_usage(self, day_utc: date) -> int:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            "SELECT calls_count FROM llm_daily_usage WHERE day_utc = $1",
+            day_utc,
+        )
+        return int(row["calls_count"]) if row else 0
+
+    async def increment_llm_daily_usage(self, day_utc: date) -> int:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            INSERT INTO llm_daily_usage (day_utc, calls_count)
+            VALUES ($1, 1)
+            ON CONFLICT (day_utc) DO UPDATE SET
+                calls_count = llm_daily_usage.calls_count + 1
+            RETURNING calls_count
+            """,
+            day_utc,
+        )
+        return int(row["calls_count"]) if row else 1
 
 
 class InMemoryVacancyStorage:
@@ -1173,6 +1313,10 @@ class InMemoryVacancyStorage:
         self._next_delivery_id: int = 1
         self._blocklist: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._fl_seen_hashes: Dict[str, datetime] = {}
+        self._fl_seen_sources: Dict[str, str] = {}
+        self._pending_teasers: List[PendingTeaser] = []
+        self._next_teaser_id: int = 1
+        self._llm_daily_usage: Dict[date, int] = {}
 
     async def init(self) -> None:
         self._settings.setdefault("registration_mode", "invite_only")
@@ -1633,14 +1777,88 @@ class InMemoryVacancyStorage:
         items = sorted(self._fl_seen_hashes.items(), key=lambda kv: kv[1], reverse=True)
         return {h for h, _ in items[: int(limit)]}
 
-    async def save_fl_seen_hashes(self, hashes: Set[str], max_keep: int = 5000) -> None:
+    async def save_fl_seen_hashes(
+        self,
+        hashes: Set[str],
+        max_keep: int = 5000,
+        sources_by_hash: Optional[Dict[str, str]] = None,
+    ) -> None:
         now = datetime.now(timezone.utc)
+        src_map = sources_by_hash or {}
         for h in hashes:
-            if h and h not in self._fl_seen_hashes:
-                self._fl_seen_hashes[str(h)] = now
+            if not h:
+                continue
+            key = str(h)
+            if key not in self._fl_seen_hashes:
+                self._fl_seen_hashes[key] = now
+            new_src = str(src_map.get(key) or "unknown")[:120]
+            if key not in self._fl_seen_sources or (
+                self._fl_seen_sources[key] == "unknown" and new_src != "unknown"
+            ):
+                self._fl_seen_sources[key] = new_src
         if len(self._fl_seen_hashes) > int(max_keep):
             items = sorted(self._fl_seen_hashes.items(), key=lambda kv: kv[1], reverse=True)
-            self._fl_seen_hashes = dict(items[: int(max_keep)])
+            kept = dict(items[: int(max_keep)])
+            self._fl_seen_hashes = kept
+            self._fl_seen_sources = {k: v for k, v in self._fl_seen_sources.items() if k in kept}
+
+    async def enqueue_pending_teaser(
+        self,
+        url_hash: str,
+        payload_json: str,
+        publish_at: datetime,
+    ) -> None:
+        if not url_hash:
+            return
+        if any(t.url_hash == url_hash for t in self._pending_teasers):
+            return
+        teaser = PendingTeaser(
+            id=self._next_teaser_id,
+            url_hash=str(url_hash),
+            payload_json=str(payload_json),
+            publish_at=_ensure_utc(publish_at) or datetime.now(timezone.utc),
+            status="pending",
+            attempts=0,
+        )
+        self._next_teaser_id += 1
+        self._pending_teasers.append(teaser)
+
+    async def fetch_due_pending_teasers(
+        self,
+        now_utc: Optional[datetime] = None,
+        limit: int = 20,
+    ) -> List[PendingTeaser]:
+        cutoff = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        due = [
+            t
+            for t in self._pending_teasers
+            if t.status == "pending" and t.publish_at <= cutoff
+        ]
+        due.sort(key=lambda t: (t.publish_at, t.id))
+        return due[: int(limit)]
+
+    async def mark_pending_teaser_sent(self, teaser_id: int) -> None:
+        for t in self._pending_teasers:
+            if t.id == int(teaser_id):
+                t.status = "sent"
+                break
+
+    async def mark_pending_teaser_failed(self, teaser_id: int, max_attempts: int = 3) -> int:
+        for t in self._pending_teasers:
+            if t.id == int(teaser_id):
+                t.attempts += 1
+                if t.attempts >= int(max_attempts):
+                    t.status = "failed"
+                return t.attempts
+        return 0
+
+    async def get_llm_daily_usage(self, day_utc: date) -> int:
+        return int(self._llm_daily_usage.get(day_utc, 0))
+
+    async def increment_llm_daily_usage(self, day_utc: date) -> int:
+        next_val = int(self._llm_daily_usage.get(day_utc, 0)) + 1
+        self._llm_daily_usage[day_utc] = next_val
+        return next_val
 
 
 _VACANCY_STORAGE: Optional[VacancyStorage] = None

@@ -9,7 +9,11 @@ from typing import Dict, Optional, Sequence
 import httpx
 
 from src.config import settings
-from src.vacancies.antifraud import LLM_DAILY_QUOTA, _extract_json_object
+from src.vacancies.antifraud import (
+    LLM_DAILY_QUOTA,
+    _extract_json_object,
+    groq_chat_completion_with_retry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -247,13 +251,11 @@ async def analyze_freelance_lead(
     owns_client = client is None
     http_client = client or httpx.AsyncClient(timeout=15.0)
     try:
-        resp = await http_client.post(
-            endpoint,
-            json=payload,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
+        resp = await groq_chat_completion_with_retry(
+            client=http_client,
+            endpoint=endpoint,
+            payload=payload,
+            api_key=api_key,
             timeout=15.0,
         )
         if resp.status_code != 200:
@@ -261,7 +263,7 @@ async def analyze_freelance_lead(
             return _fallback_result(title, body, reason=f"http_{resp.status_code}")
 
         # Consume daily quota strictly after HTTP 200
-        LLM_DAILY_QUOTA.consume()
+        await LLM_DAILY_QUOTA.consume_persistent()
         FL_AI_STATS["llm_calls"] += 1
 
         data = resp.json()

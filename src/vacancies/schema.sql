@@ -144,3 +144,26 @@ CREATE TABLE IF NOT EXISTS fl_seen_hashes (
     url_hash TEXT PRIMARY KEY,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE fl_seen_hashes
+    ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'unknown';
+
+-- Persistent delayed public teasers queue (survives Render restarts/redeploys)
+CREATE TABLE IF NOT EXISTS fl_pending_teasers (
+    id BIGSERIAL PRIMARY KEY,
+    url_hash TEXT UNIQUE NOT NULL,
+    payload_json TEXT NOT NULL,
+    publish_at TIMESTAMPTZ NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_fl_pending_teasers_status_publish
+    ON fl_pending_teasers(status, publish_at);
+
+-- Persistent UTC-day LLM call usage counter
+CREATE TABLE IF NOT EXISTS llm_daily_usage (
+    day_utc DATE PRIMARY KEY,
+    calls_count INT NOT NULL DEFAULT 0
+);

@@ -550,3 +550,189 @@ def test_tg_lead_fail_closed_on_llm_fallback(monkeypatch):
     assert len(sent_msgs2) == 1
     assert "hash_tg_fail_1" not in seen_ids2
     assert "hash_kw_fail_2" in seen_ids2
+
+
+def test_content_hash_ignores_trailing_geo_parens():
+    from src.vacancies.models import compute_vacancy_content_hash
+
+    desc = "Проверка и модерация карточек адресов в системе, удалённый формат работы, смены 2/2."
+    h_msk = compute_vacancy_content_hash("Яндекс", "Модератор адресных баз (Москва)", desc)
+    h_spb = compute_vacancy_content_hash("Яндекс", "Модератор адресных баз (Санкт-Петербург)", desc)
+    h_base = compute_vacancy_content_hash("Яндекс", "Модератор адресных баз", desc)
+    assert h_msk == h_spb == h_base
+
+    # Different role must produce a different hash
+    h_other = compute_vacancy_content_hash("Яндекс", "Оператор чата (Москва)", desc)
+    assert h_other != h_msk
+
+
+def test_groq_429_retry_and_quota_not_consumed_on_failure(monkeypatch):
+    from unittest.mock import MagicMock
+    import src.vacancies.antifraud as antifraud_mod
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setattr(settings, "LLM_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(settings, "LLM_MAX_CALLS_PER_DAY", 150)
+
+    sleep_calls = []
+
+    async def _fast_sleep(sec):
+        sleep_calls.append(sec)
+
+    monkeypatch.setattr(antifraud_mod.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(antifraud_mod, "_GROQ_LAST_CALL_MONOTONIC", 0.0)
+
+    async def _run_case(responses):
+        LLM_DAILY_QUOTA.reset()
+        idx = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal idx
+            resp = responses[min(idx, len(responses) - 1)]
+            idx += 1
+            return resp
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            res = await analyze_freelance_lead(
+                title="Нужен Python-скрипт для парсинга каталога",
+                body="Собрать товары и цены в CSV, бюджет 5000 руб.",
+                source="Kwork",
+                budget="5000 ₽",
+                client=client,
+            )
+        return res, idx
+
+    # Case 1: 429 with Retry-After -> 1 retry -> 200 OK -> quota consumed once
+    ok_body = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "is_junk": False,
+                            "ai_solvable": True,
+                            "ai_verdict": "Закрывается с ИИ",
+                            "summary_ru": "Парсер каталога на Python.",
+                        }
+                    )
+                }
+            }
+        ]
+    }
+    res_ok, attempts_ok = asyncio.run(
+        _run_case(
+            [
+                httpx.Response(429, headers={"Retry-After": "2"}, json={"error": "rate_limit"}),
+                httpx.Response(200, json=ok_body),
+            ]
+        )
+    )
+    assert attempts_ok == 2
+    assert res_ok.used_llm is True
+    assert LLM_DAILY_QUOTA.current_count() == 1
+    assert 2.0 in sleep_calls
+
+    # Case 2: 429 twice -> gives up after 1 retry -> quota NOT consumed
+    res_fail, attempts_fail = asyncio.run(
+        _run_case(
+            [
+                httpx.Response(429, json={"error": "rate_limit"}),
+                httpx.Response(429, json={"error": "rate_limit"}),
+            ]
+        )
+    )
+    assert attempts_fail == 2
+    assert res_fail.used_llm is False
+    assert res_fail.fallback_reason == "http_429"
+    assert LLM_DAILY_QUOTA.current_count() == 0
+    LLM_DAILY_QUOTA.reset()
+
+
+def test_persistent_pending_teasers_and_seen_source(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+    from src.bot import enqueue_public_teaser_to_db, process_pending_teasers
+
+    storage = InMemoryVacancyStorage()
+
+    async def _run():
+        await storage.init()
+
+        # 1. Test source persistence in fl_seen_hashes
+        await storage.save_fl_seen_hashes(
+            {"h_kwork", "h_tg"},
+            max_keep=100,
+            sources_by_hash={"h_kwork": "Kwork", "h_tg": "TG @freelancetaverna"},
+        )
+        assert storage._fl_seen_sources["h_kwork"] == "Kwork"
+        assert storage._fl_seen_sources["h_tg"] == "TG @freelancetaverna"
+
+        # 2. Test persistent llm_daily_usage sync
+        LLM_DAILY_QUOTA.reset()
+        await LLM_DAILY_QUOTA.consume_persistent(storage)
+        await LLM_DAILY_QUOTA.consume_persistent(storage)
+        LLM_DAILY_QUOTA.reset()
+        synced = await LLM_DAILY_QUOTA.sync_from_storage(storage)
+        assert synced == 2
+        assert LLM_DAILY_QUOTA.current_count() == 2
+
+        # 3. Test fl_pending_teasers: enqueue due & future, send due, fail after 3 attempts
+        lead_due = {
+            "url_hash": "hash_due_1",
+            "title": "Сделать бота для заявок",
+            "source": "Kwork",
+            "budget": "10 000 ₽",
+            "url": "https://kwork.ru/projects/1",
+        }
+        lead_fail = {
+            "url_hash": "hash_fail_2",
+            "title": "Сверстать лендинг",
+            "source": "Kwork",
+            "budget": "8 000 ₽",
+            "url": "https://kwork.ru/projects/2",
+        }
+        await enqueue_public_teaser_to_db(storage, "-100999", lead_due, delay_sec=0)
+        await enqueue_public_teaser_to_db(storage, "-100999", lead_fail, delay_sec=0)
+        # Enqueue a future teaser (should not be fetched yet)
+        await storage.enqueue_pending_teaser(
+            "hash_future_3",
+            json.dumps({"channel_id": "-100999", "text": "future"}),
+            datetime.now(timezone.utc) + timedelta(minutes=20),
+        )
+
+        sent_labels = []
+        fail_send = False
+
+        async def _fake_send(bot_obj, label="", **kwargs):
+            if lead_fail["url_hash"][:8] in label or fail_send:
+                return False
+            sent_labels.append(label)
+            return True
+
+        monkeypatch.setattr("src.bot._send_message_with_retry", _fake_send)
+
+        # Pass 1: hash_due_1 -> sent; hash_fail_2 -> attempts=1 (still pending)
+        processed = await process_pending_teasers(MagicMock(), storage=storage)
+        assert processed == 1
+        assert len(sent_labels) == 1
+        t_due = next(t for t in storage._pending_teasers if t.url_hash == "hash_due_1")
+        t_fail = next(t for t in storage._pending_teasers if t.url_hash == "hash_fail_2")
+        t_fut = next(t for t in storage._pending_teasers if t.url_hash == "hash_future_3")
+        assert t_due.status == "sent"
+        assert t_fail.status == "pending" and t_fail.attempts == 1
+        assert t_fut.status == "pending"
+
+        # Pass 2 & 3: hash_fail_2 fails 2 more times -> status='failed' at attempts=3
+        await process_pending_teasers(MagicMock(), storage=storage)
+        assert t_fail.status == "pending" and t_fail.attempts == 2
+        await process_pending_teasers(MagicMock(), storage=storage)
+        assert t_fail.status == "failed" and t_fail.attempts == 3
+
+        # Pass 4: no more due pending teasers
+        due_after = await storage.fetch_due_pending_teasers()
+        assert due_after == []
+
+    asyncio.run(_run())
+    LLM_DAILY_QUOTA.reset()

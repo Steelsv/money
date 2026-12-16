@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import html
+import json
 import logging
 import os
 from contextlib import asynccontextmanager, suppress
@@ -60,6 +61,7 @@ from src.scraper import (
     save_leads_to_db,
 )
 from src.vacancies import (
+    LLM_DAILY_QUOTA,
     PostgresVacancyStorage,
     VACANCY_STATS,
     evaluate_user_access,
@@ -797,6 +799,120 @@ def schedule_public_teaser(
     return task
 
 
+async def enqueue_public_teaser_to_db(
+    storage: Any,
+    channel_id: str,
+    lead: Dict[str, Any],
+    delay_sec: float = PUBLIC_DELAY_SEC,
+) -> None:
+    """Persist a delayed public channel teaser in PostgreSQL."""
+    url_hash = str(lead.get("url_hash") or "").strip()
+    if not url_hash:
+        return
+    publish_at = datetime.now(timezone.utc) + timedelta(seconds=max(0.0, float(delay_sec)))
+    payload = {
+        "channel_id": str(channel_id),
+        "url_hash": url_hash,
+        "text": build_radar_public_teaser_text(lead),
+    }
+    await storage.enqueue_pending_teaser(
+        url_hash=url_hash,
+        payload_json=json.dumps(payload, ensure_ascii=False),
+        publish_at=publish_at,
+    )
+
+
+async def process_pending_teasers(
+    target_bot: Bot,
+    storage: Optional[Any] = None,
+    limit: int = 20,
+    max_attempts: int = 3,
+) -> int:
+    """Fetch due persistent public teasers and publish them to Telegram."""
+    v_storage = storage if storage is not None else get_vacancy_storage()
+    if v_storage is None:
+        return 0
+
+    due_teasers = await v_storage.fetch_due_pending_teasers(
+        now_utc=datetime.now(timezone.utc),
+        limit=limit,
+    )
+    if not due_teasers:
+        return 0
+
+    sent_count = 0
+    teaser_kb = build_radar_public_teaser_keyboard()
+    fallback_channel_id = _resolve_channel_id(settings.PUBLIC_CHANNEL_ID, "PUBLIC_CHANNEL_ID")
+
+    for teaser in due_teasers:
+        try:
+            payload = json.loads(teaser.payload_json or "{}")
+        except Exception as exc:
+            logger.warning(f"[fl_radar] Invalid payload_json for teaser {teaser.url_hash[:8]}: {exc}")
+            await v_storage.mark_pending_teaser_failed(teaser.id, max_attempts=max_attempts)
+            continue
+
+        channel_id = str(payload.get("channel_id") or fallback_channel_id or "").strip()
+        teaser_text = str(payload.get("text") or "").strip()
+        if not channel_id or not teaser_text:
+            await v_storage.mark_pending_teaser_failed(teaser.id, max_attempts=max_attempts)
+            continue
+
+        try:
+            sent_ok = await _send_message_with_retry(
+                target_bot,
+                label=f"fl_radar persistent teaser {teaser.url_hash[:8]} to {channel_id}",
+                chat_id=channel_id,
+                text=teaser_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=teaser_kb,
+                disable_web_page_preview=True,
+            )
+            if sent_ok:
+                await v_storage.mark_pending_teaser_sent(teaser.id)
+                sent_count += 1
+                logger.info(
+                    f"[fl_radar] Published persistent public teaser {teaser.url_hash[:8]} to {channel_id}."
+                )
+            else:
+                attempts = await v_storage.mark_pending_teaser_failed(
+                    teaser.id, max_attempts=max_attempts
+                )
+                logger.warning(
+                    f"[fl_radar] Failed persistent public teaser {teaser.url_hash[:8]} "
+                    f"(attempt {attempts}/{max_attempts})."
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            attempts = await v_storage.mark_pending_teaser_failed(
+                teaser.id, max_attempts=max_attempts
+            )
+            logger.warning(
+                f"[fl_radar] Error sending persistent teaser {teaser.url_hash[:8]} "
+                f"(attempt {attempts}/{max_attempts}): {exc}"
+            )
+    return sent_count
+
+
+async def fl_pending_teasers_loop(
+    bot_instance: Optional[Bot] = None,
+    poll_interval_sec: float = 30.0,
+) -> None:
+    """Background worker that dispatches due persistent public teasers every 30s."""
+    target_bot = bot_instance or bot
+    logger.info(f"[fl_radar] Persistent public teasers loop started (interval={poll_interval_sec}s).")
+    while True:
+        try:
+            await process_pending_teasers(target_bot)
+        except asyncio.CancelledError:
+            logger.info("[fl_radar] Persistent public teasers loop stopped.")
+            raise
+        except Exception as exc:
+            logger.warning(f"[fl_radar] Persistent public teasers loop error: {exc}")
+        await asyncio.sleep(poll_interval_sec)
+
+
 def _trim_seen_ids(seen_ids: Set[str], active_hashes: Set[str], max_size: int = MAX_SEEN_IDS) -> None:
     """Keep seen_ids bounded in memory without evicting currently active order hashes."""
     if len(seen_ids) <= max_size:
@@ -806,13 +922,20 @@ def _trim_seen_ids(seen_ids: Set[str], active_hashes: Set[str], max_size: int = 
     seen_ids.difference_update(removable)
 
 
-async def _sync_fl_seen_hashes_to_db(seen_ids: Set[str]) -> None:
+async def _sync_fl_seen_hashes_to_db(
+    seen_ids: Set[str],
+    sources_by_hash: Optional[Dict[str, str]] = None,
+) -> None:
     """Persist freelance radar seen hashes to Supabase if vacancy storage is active."""
     v_storage = get_vacancy_storage()
     if v_storage is None or not seen_ids:
         return
     try:
-        await v_storage.save_fl_seen_hashes(seen_ids, max_keep=MAX_SEEN_IDS)
+        await v_storage.save_fl_seen_hashes(
+            seen_ids,
+            max_keep=MAX_SEEN_IDS,
+            sources_by_hash=sources_by_hash,
+        )
     except Exception as exc:
         logger.warning(f"[fl_radar] Failed to save fl_seen_hashes to DB: {exc}")
 
@@ -886,6 +1009,11 @@ async def run_fl_radar_cycle(
 
     deduped_leads = list(unique_leads.values())
     active_hashes = set(unique_leads.keys())
+    sources_by_hash: Dict[str, str] = {
+        lead["url_hash"]: str(lead.get("source") or "unknown")
+        for lead in deduped_leads
+        if lead.get("url_hash")
+    }
     if deduped_leads:
         await save_leads_to_db(deduped_leads)
 
@@ -896,7 +1024,7 @@ async def run_fl_radar_cycle(
         _RADAR_STATS["seen_count"] = len(seen_ids)
         if deduped_leads:
             save_sent_hashes(seen_ids)
-            await _sync_fl_seen_hashes_to_db(seen_ids)
+            await _sync_fl_seen_hashes_to_db(seen_ids, sources_by_hash=sources_by_hash)
         logger.info(
             f"[fl_radar] Silent warmup pass complete: indexed {len(deduped_leads)} orders "
             f"(seen_ids={len(seen_ids)})."
@@ -994,13 +1122,30 @@ async def run_fl_radar_cycle(
 
             # 2. Public channel — delayed teaser without links/contacts
             if public_channel_id:
-                schedule_public_teaser(
-                    target_bot=target_bot,
-                    channel_id=public_channel_id,
-                    lead=lead,
-                    delay_sec=public_delay_sec,
-                    tasks_registry=delayed_tasks,
-                )
+                v_storage = get_vacancy_storage()
+                persisted_ok = False
+                if v_storage is not None:
+                    try:
+                        await enqueue_public_teaser_to_db(
+                            storage=v_storage,
+                            channel_id=public_channel_id,
+                            lead=lead,
+                            delay_sec=public_delay_sec,
+                        )
+                        persisted_ok = True
+                    except Exception as exc:
+                        logger.warning(
+                            f"[fl_radar] Failed to persist teaser {url_hash[:8]} to DB, "
+                            f"falling back to RAM timer: {exc}"
+                        )
+                if not persisted_ok:
+                    schedule_public_teaser(
+                        target_bot=target_bot,
+                        channel_id=public_channel_id,
+                        lead=lead,
+                        delay_sec=public_delay_sec,
+                        tasks_registry=delayed_tasks,
+                    )
                 delivered = True
 
             if delivered:
@@ -1012,7 +1157,7 @@ async def run_fl_radar_cycle(
     _RADAR_STATS["seen_count"] = len(seen_ids)
     if sent_count > 0 or junk_count > 0:
         save_sent_hashes(seen_ids)
-        await _sync_fl_seen_hashes_to_db(seen_ids)
+        await _sync_fl_seen_hashes_to_db(seen_ids, sources_by_hash=sources_by_hash)
         if sent_count > 0:
             logger.info(f"[fl_radar] Processed {sent_count} new radar lead(s) (junk filtered: {junk_count}).")
     return sent_count
@@ -1127,24 +1272,31 @@ async def lifespan(app: FastAPI):
             vacancy_storage = PostgresVacancyStorage(settings.DATABASE_URL)
             await vacancy_storage.init()
             set_vacancy_storage(vacancy_storage)
+            synced_quota = await LLM_DAILY_QUOTA.sync_from_storage(vacancy_storage)
             vacancy_ingest_task = asyncio.create_task(vacancy_ingest_loop(bot))
             vacancy_dispatch_task = asyncio.create_task(vacancy_dispatch_loop(bot))
-            logger.info("[vacancies] PostgreSQL storage initialized and background tasks started.")
+            logger.info(
+                f"[vacancies] PostgreSQL storage initialized (llm_daily_usage={synced_quota}) "
+                "and background tasks started."
+            )
         except Exception:
             logger.exception("[vacancies] Failed to initialize PostgreSQL storage; module degraded.")
             vacancy_storage = None
             set_vacancy_storage(None)
 
     radar_task: Optional[asyncio.Task] = None
+    pending_teasers_task: Optional[asyncio.Task] = None
     if settings.ENABLE_BACKGROUND_RADAR and settings.BOT_TOKEN != "dummy_token_for_tests":
         radar_task = asyncio.create_task(fl_radar_loop())
+        if vacancy_storage is not None:
+            pending_teasers_task = asyncio.create_task(fl_pending_teasers_loop(bot))
     else:
         logger.info("[fl_radar] Background radar loop disabled (test mode or ENABLE_BACKGROUND_RADAR=False).")
 
     yield
 
     # Shutdown
-    for v_task in (vacancy_ingest_task, vacancy_dispatch_task):
+    for v_task in (vacancy_ingest_task, vacancy_dispatch_task, pending_teasers_task):
         if v_task is not None:
             v_task.cancel()
             with suppress(asyncio.CancelledError):
