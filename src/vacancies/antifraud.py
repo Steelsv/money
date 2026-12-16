@@ -128,10 +128,11 @@ async def groq_chat_completion_with_retry(
     payload: Dict[str, Any],
     api_key: str,
     timeout: float = 15.0,
-    min_interval_sec: float = GROQ_MIN_INTERVAL_SEC,
+    min_interval_sec: Optional[float] = None,
 ) -> httpx.Response:
     """Send POST to Groq chat/completions with inter-request throttling and 1 retry on HTTP 429."""
     global _GROQ_LAST_CALL_MONOTONIC
+    effective_min_interval = GROQ_MIN_INTERVAL_SEC if min_interval_sec is None else min_interval_sec
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -143,10 +144,10 @@ async def groq_chat_completion_with_retry(
         lock = _get_groq_rate_lock()
         async with lock:
             now = time.monotonic()
-            if _GROQ_LAST_CALL_MONOTONIC > 0.0 and min_interval_sec > 0.0:
+            if _GROQ_LAST_CALL_MONOTONIC > 0.0 and effective_min_interval > 0.0:
                 elapsed = now - _GROQ_LAST_CALL_MONOTONIC
-                if elapsed < min_interval_sec:
-                    await asyncio.sleep(min_interval_sec - elapsed)
+                if elapsed < effective_min_interval:
+                    await asyncio.sleep(effective_min_interval - elapsed)
             _GROQ_LAST_CALL_MONOTONIC = time.monotonic()
         return await client.post(
             endpoint,
