@@ -14,11 +14,12 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from src.ui_icons import btn, ico, safe_send_message
+from src.config import settings
+from src.ui_icons import btn, ico, safe_send_message, strip_custom_emoji_html
 from src.vacancies.antifraud import has_explicit_no_calls_or_sales
 from src.vacancies.models import NormalizedVacancy, strip_leading_emojis
 from src.vacancies.quality import build_clean_summary, clean_full_description
-from src.vacancies.storage import VacancyStorage
+from src.vacancies.storage import VacancyStorage, normalize_username
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,8 @@ _SOURCE_NAMES: Dict[str, str] = {
     "hh": "HeadHunter",
     "habr": "Habr Career",
     "tg": "Telegram",
+    "kadrof": "Kadrof.ru",
+    "budu": "Budu.jobs",
 }
 
 
@@ -260,13 +263,64 @@ def build_vacancy_dm_keyboard(
     return builder.as_markup()
 
 
+def build_vacancy_channel_text(
+    vacancy: NormalizedVacancy,
+    bot_username: Optional[str] = None,
+) -> str:
+    """Format showcase channel card in strict Unicode style (never <tg-emoji>) with bot link."""
+    base_text = strip_custom_emoji_html(build_vacancy_dm_text(vacancy, expanded=False))
+    bot_uname = (bot_username if bot_username is not None else getattr(settings, "BOT_USERNAME", "") or "").strip().lstrip("@")
+    if bot_uname:
+        safe_bot = html.escape(bot_uname)
+        return (
+            f"{base_text}\n\n"
+            f"{ico('settings', use_custom=False)} Персональные фильтры в DM: "
+            f"<a href=\"https://t.me/{safe_bot}?start=jobs\">@{safe_bot}</a>"
+        )
+    return base_text
+
+
 def build_vacancy_channel_keyboard(url: str) -> Optional[InlineKeyboardMarkup]:
-    """Build showcase channel keyboard with a single URL apply button (no callback buttons)."""
+    """Build showcase channel keyboard with a single URL apply button in strict Unicode style."""
     if not url:
         return None
     builder = InlineKeyboardBuilder()
-    builder.row(btn("Откликнуться", "link", url=url))
+    builder.row(btn("Откликнуться", "link", use_custom=False, url=url))
     return builder.as_markup()
+
+
+def _is_unlimited_vacancy_user(
+    *,
+    user_id: int,
+    role: str,
+    plan: str,
+    plan_expires_at: Optional[datetime],
+    username: Optional[str],
+    preapproved_usernames: set[str],
+    admin_user_id: Optional[int],
+    now_utc: datetime,
+) -> bool:
+    if admin_user_id is not None and int(user_id) == int(admin_user_id):
+        return True
+    if (role or "").lower() == "admin":
+        return True
+    norm_plan = (plan or "free").lower()
+    if norm_plan == "whitelist":
+        return True
+    if norm_plan == "pro":
+        if plan_expires_at is None:
+            return True
+        exp = (
+            plan_expires_at.replace(tzinfo=timezone.utc)
+            if plan_expires_at.tzinfo is None
+            else plan_expires_at.astimezone(timezone.utc)
+        )
+        if exp > now_utc:
+            return True
+    norm_uname = normalize_username(username)
+    if norm_uname and norm_uname in preapproved_usernames:
+        return True
+    return False
 
 
 async def dispatch_pending_deliveries(
@@ -277,19 +331,34 @@ async def dispatch_pending_deliveries(
     now_utc: Optional[datetime] = None,
     global_delay_sec: float = 0.05,
     per_user_delay_sec: float = 1.0,
+    free_daily_limit: Optional[int] = None,
 ) -> Dict[str, int]:
-    """Send pending DM deliveries respecting quiet hours and Telegram rate limits."""
+    """Send pending DM deliveries respecting quiet hours, free-plan daily limits, and Telegram rate limits."""
     stats: Dict[str, int] = {
         "sent": 0,
         "failed": 0,
         "blocked": 0,
         "quiet_deferred": 0,
+        "limit_deferred": 0,
     }
     pending = await storage.fetch_pending_deliveries(limit=limit)
     if not pending:
         return stats
 
     current_utc = now_utc or datetime.now(timezone.utc)
+    effective_free_limit = (
+        max(0, int(free_daily_limit))
+        if free_daily_limit is not None
+        else max(0, int(getattr(settings, "VACANCY_FREE_DAILY_LIMIT", 0)))
+    )
+    preapproved_usernames: set[str] = set()
+    if effective_free_limit > 0 and hasattr(storage, "list_preapproved_usernames"):
+        try:
+            preapproved_usernames = set(await storage.list_preapproved_usernames())
+        except Exception:
+            preapproved_usernames = set()
+    sent_today_cache: Dict[int, int] = {}
+
     last_global_sent: Optional[float] = None
     last_user_sent: Dict[int, float] = {}
 
@@ -302,6 +371,26 @@ async def dispatch_pending_deliveries(
         ):
             stats["quiet_deferred"] += 1
             continue
+
+        if effective_free_limit > 0:
+            is_unlimited = _is_unlimited_vacancy_user(
+                user_id=item.user_id,
+                role=item.user_role,
+                plan=item.user_plan,
+                plan_expires_at=item.user_plan_expires_at,
+                username=item.user_username,
+                preapproved_usernames=preapproved_usernames,
+                admin_user_id=getattr(settings, "ADMIN_USER_ID", None),
+                now_utc=current_utc,
+            )
+            if not is_unlimited:
+                if item.user_id not in sent_today_cache:
+                    sent_today_cache[item.user_id] = await storage.count_user_sent_deliveries_today(
+                        item.user_id, now_utc=current_utc
+                    )
+                if sent_today_cache[item.user_id] >= effective_free_limit:
+                    stats["limit_deferred"] += 1
+                    continue
 
         # Enforce global and per-user rate limits
         wait_needed = 0.0
@@ -338,6 +427,8 @@ async def dispatch_pending_deliveries(
             last_global_sent = sent_ts
             last_user_sent[item.user_id] = sent_ts
             await storage.mark_delivery_sent(item.delivery_id)
+            if item.user_id in sent_today_cache:
+                sent_today_cache[item.user_id] += 1
             stats["sent"] += 1
         except TelegramRetryAfter as exc:
             retry_wait = min(max(int(getattr(exc, "retry_after", 1)), 1) + 1, 30)
@@ -351,6 +442,8 @@ async def dispatch_pending_deliveries(
                 last_global_sent = sent_ts
                 last_user_sent[item.user_id] = sent_ts
                 await storage.mark_delivery_sent(item.delivery_id)
+                if item.user_id in sent_today_cache:
+                    sent_today_cache[item.user_id] += 1
                 stats["sent"] += 1
             except TelegramForbiddenError:
                 await storage.update_user_settings(item.user_id, is_active=False)

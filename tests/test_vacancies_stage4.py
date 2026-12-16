@@ -232,7 +232,13 @@ def test_dispatcher_sends_escaped_html_and_buttons():
             global_delay_sec=0.0,
             per_user_delay_sec=0.0,
         )
-        assert stats == {"sent": 1, "failed": 0, "blocked": 0, "quiet_deferred": 0}
+        assert stats == {
+            "sent": 1,
+            "failed": 0,
+            "blocked": 0,
+            "quiet_deferred": 0,
+            "limit_deferred": 0,
+        }
         assert bot_mock.send_message.await_count == 1
         kwargs = bot_mock.send_message.await_args.kwargs
         assert "&lt;script&gt;" in kwargs["text"]

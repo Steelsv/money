@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import html
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -10,7 +12,13 @@ from aiogram import F, Router
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.filters.callback_data import CallbackData
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LabeledPrice,
+    Message,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from src.config import settings
@@ -265,6 +273,14 @@ def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
     )
     builder.row(
         btn(
+            "Подписка / Тариф",
+            "star",
+            use_custom=False,
+            callback_data=VacSettingsCB(action="menu", value="sub").pack(),
+        )
+    )
+    builder.row(
+        btn(
             "Сбросить к дефолту",
             "refresh",
             callback_data=VacSettingsCB(action="reset_defaults").pack(),
@@ -472,6 +488,84 @@ def _build_keywords_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboar
         btn(
             "Назад",
             "back",
+            callback_data=VacSettingsCB(action="menu", value="main").pack(),
+        )
+    )
+    return text, builder.as_markup()
+
+
+def _build_subscription_menu(
+    user: VacUser,
+    preapproved_usernames: Optional[set[str]] = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    now_utc = datetime.now(timezone.utc)
+    preapproved = preapproved_usernames or set()
+    norm_uname = normalize_username(user.username)
+    is_admin = bool(
+        (settings.ADMIN_USER_ID and user.telegram_id == settings.ADMIN_USER_ID)
+        or (user.role or "").lower() == "admin"
+    )
+    is_whitelist = bool(
+        is_admin
+        or (user.plan or "").lower() == "whitelist"
+        or (norm_uname and norm_uname in preapproved)
+    )
+
+    exp_utc: Optional[datetime] = None
+    if user.plan_expires_at is not None:
+        exp_utc = (
+            user.plan_expires_at.replace(tzinfo=timezone.utc)
+            if user.plan_expires_at.tzinfo is None
+            else user.plan_expires_at.astimezone(timezone.utc)
+        )
+    is_pro_active = bool(
+        (user.plan or "").lower() == "pro"
+        and (exp_utc is None or exp_utc > now_utc)
+    )
+
+    free_limit = max(0, int(getattr(settings, "VACANCY_FREE_DAILY_LIMIT", 2)))
+    pro_days = max(1, int(getattr(settings, "VACANCY_PRO_DAYS", 30)))
+    pro_price = max(1, int(getattr(settings, "VACANCY_PRO_PRICE_XTR", 100)))
+
+    if is_whitelist:
+        status_line = "<b>VIP whitelist</b> (без ограничений)"
+    elif is_pro_active:
+        if exp_utc is not None:
+            status_line = f"<b>Pro: активен до {exp_utc.strftime('%d.%m.%Y')}</b> (без ограничений)"
+        else:
+            status_line = "<b>Pro: активен</b> (без ограничений)"
+    elif free_limit > 0:
+        status_line = f"<b>Free: до {free_limit} вакансий/день</b>"
+    else:
+        status_line = "<b>Free: без ограничений</b>"
+
+    text = (
+        f"{ico('star', use_custom=False)} <b>Подписка / Тариф (/jobs)</b>\n\n"
+        f"• Текущий статус: {status_line}\n"
+        f"• Тариф Pro: безлимитная доставка проверенных удалённых вакансий в DM на <b>{pro_days} дн.</b>\n"
+        f"• Стоимость: <b>{pro_price} Stars (XTR)</b>"
+    )
+
+    buy_label = (
+        f"Продлить Pro ({pro_days} дн. · {pro_price} Stars)"
+        if is_pro_active
+        else f"Оформить Pro ({pro_days} дн. · {pro_price} Stars)"
+    )
+
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        btn(
+            buy_label,
+            "star",
+            use_custom=False,
+            callback_data=VacSettingsCB(action="buy_pro").pack(),
+        )
+    )
+    builder.row(
+        btn(
+            "Назад",
+            "back",
+            use_custom=False,
             callback_data=VacSettingsCB(action="menu", value="main").pack(),
         )
     )
@@ -1345,6 +1439,24 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
         await callback.answer("Профиль сброшен к дефолту")
         return
 
+    if action == "buy_pro":
+        pro_days = max(1, int(getattr(settings, "VACANCY_PRO_DAYS", 30)))
+        pro_price = max(1, int(getattr(settings, "VACANCY_PRO_PRICE_XTR", 100)))
+        invoice_payload = f"vac_pro:{user_id}:{int(time.time())}"
+        if callback.message:
+            await callback.message.answer_invoice(
+                title=f"Вакансии Pro ({pro_days} дн.)",
+                description=(
+                    f"Безлимитная доставка проверенных удалённых вакансий РФ в DM на {pro_days} дней."
+                ),
+                payload=invoice_payload,
+                currency="XTR",
+                prices=[LabeledPrice(label=f"Pro на {pro_days} дн.", amount=pro_price)],
+                provider_token="",
+            )
+        await callback.answer()
+        return
+
     if action == "toggle_active":
         updated = await storage.update_user_settings(user_id, is_active=not user.is_active)
         user = updated or user
@@ -1363,6 +1475,9 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
             text, kb = _build_tz_menu(user)
         elif val == "kw":
             text, kb = _build_keywords_menu(user_filter)
+        elif val == "sub":
+            preapproved = set(await storage.list_preapproved_usernames())
+            text, kb = _build_subscription_menu(user, preapproved)
         else:
             text = _format_approved_summary(user, user_filter)
             kb = _build_settings_main_keyboard(user)
@@ -1832,6 +1947,12 @@ async def _build_vac_status_text(storage: Any) -> str:
     counts = await storage.count_users_by_status()
     rules = await storage.list_blocklist_rules()
     preapproved = await storage.list_preapproved_usernames()
+    pro_users_count = 0
+    if hasattr(storage, "count_active_pro_users"):
+        try:
+            pro_users_count = int(await storage.count_active_pro_users())
+        except Exception:
+            pro_users_count = 0
     teaser_counts: Dict[str, int] = {"pending": 0, "sent": 0, "failed": 0}
     if hasattr(storage, "count_pending_teasers_by_status"):
         try:
@@ -1868,6 +1989,7 @@ async def _build_vac_status_text(storage: Any) -> str:
         f"• Ошибки DM / Блокировки / Тишина: <b>{VACANCY_STATS.get('dm_failed_total', 0)}</b> / "
         f"<b>{VACANCY_STATS.get('dm_blocked_total', 0)}</b> / <b>{VACANCY_STATS.get('dm_quiet_deferred', 0)}</b>",
         f"• Пользователи: approved <b>{counts.get('approved', 0)}</b> | pending <b>{counts.get('pending', 0)}</b> | banned <b>{counts.get('banned', 0)}</b> (whitelist: <b>{len(preapproved)}</b>)",
+        f"• Подписки Pro (активных): <b>{pro_users_count}</b>",
         f"• Правил в блок-листе: <b>{len(rules)}</b>",
     ]
     if hh_status == "skipped (no token)":

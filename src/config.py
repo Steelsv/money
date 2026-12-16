@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     BUDU_ENABLED: bool = True
     CUSTOM_EMOJI_ENABLED: bool = False
     VACANCY_CHANNEL_ID: str = ""
+    VACANCY_PRO_PRICE_XTR: int = 100
+    VACANCY_PRO_DAYS: int = 30
+    VACANCY_FREE_DAILY_LIMIT: int = 2
 
     @field_validator("ADMIN_USER_ID", mode="before")
     @classmethod

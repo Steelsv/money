@@ -14,7 +14,7 @@ from src.ui_icons import safe_send_message
 from src.vacancies.antifraud import TARGET_LLM_CATEGORIES, evaluate_vacancy_antifraud
 from src.vacancies.dispatcher import (
     build_vacancy_channel_keyboard,
-    build_vacancy_dm_text,
+    build_vacancy_channel_text,
     dispatch_pending_deliveries,
 )
 from src.vacancies.matcher import match_vacancies_fanout
@@ -347,18 +347,18 @@ async def run_vacancy_ingest_cycle(
             if delivery_pairs:
                 enqueued = await storage.enqueue_deliveries(delivery_pairs)
 
-    # 5.1. Optional showcase channel broadcast for top clean vacancies (quality_score >= 65)
+    # 5.1. Optional showcase channel broadcast for top clean LLM-verified vacancies (quality_score >= 65)
     channel_posted = 0
     channel_id = (settings.VACANCY_CHANNEL_ID or "").strip()
     if bot is not None and channel_id and saved_pairs:
         for _, vac in saved_pairs:
-            if vac.bait_verdict != "clean" or vac.quality_score < 65:
+            if vac.bait_verdict != "clean" or not vac.llm_checked or vac.quality_score < 65:
                 continue
             try:
                 await safe_send_message(
                     bot,
                     chat_id=channel_id,
-                    text=build_vacancy_dm_text(vac, expanded=False),
+                    text=build_vacancy_channel_text(vac, bot_username=settings.BOT_USERNAME),
                     reply_markup=build_vacancy_channel_keyboard(vac.url),
                     parse_mode=ParseMode.HTML,
                     disable_web_page_preview=True,
@@ -478,10 +478,20 @@ async def vacancy_ingest_loop(bot: Bot) -> None:
 async def vacancy_dispatch_loop(bot: Bot, interval_sec: int = 15) -> None:
     """Background loop draining pending DM deliveries every `interval_sec` seconds."""
     logger.info(f"[vacancies] Dispatch background loop started (interval={interval_sec}s).")
+    last_expire_at: Optional[datetime] = None
     while True:
         try:
             storage = get_vacancy_storage()
             if storage is not None and settings.VACANCY_MODULE_ENABLED:
+                now_utc = datetime.now(timezone.utc)
+                if (
+                    hasattr(storage, "expire_overdue_pro_plans")
+                    and (last_expire_at is None or (now_utc - last_expire_at) >= timedelta(minutes=5))
+                ):
+                    expired_cnt = await storage.expire_overdue_pro_plans(now_utc=now_utc)
+                    last_expire_at = now_utc
+                    if expired_cnt:
+                        logger.info(f"[vacancies] Expired {expired_cnt} overdue Pro plan(s) -> free.")
                 stats = await dispatch_pending_deliveries(bot, storage, limit=40)
                 VACANCY_STATS["last_dispatch_at"] = datetime.now(timezone.utc)
                 VACANCY_STATS["dm_sent_total"] = int(VACANCY_STATS.get("dm_sent_total", 0)) + stats["sent"]

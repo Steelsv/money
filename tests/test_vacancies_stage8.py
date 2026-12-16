@@ -320,10 +320,18 @@ def test_preapproved_username_whitelist_and_channel_showcase(monkeypatch):
         async def _fake_tg(*args, **kwargs):
             return []
 
+        async def _fake_antifraud(*args, **kwargs):
+            vac = kwargs["vacancy"]
+            vac.bait_verdict = "clean"
+            vac.quality_score = 72
+            vac.llm_checked = True
+            return SimpleNamespace(bait_verdict="clean", llm_checked=True)
+
         monkeypatch.setattr(vac_worker, "fetch_habr_remote_vacancies", _fake_habr)
         monkeypatch.setattr(vac_worker, "fetch_tg_job_channels", _fake_tg)
         monkeypatch.setattr(vac_worker, "fetch_kadrof_remote_vacancies", _fake_tg)
         monkeypatch.setattr(vac_worker, "fetch_budu_remote_vacancies", _fake_tg)
+        monkeypatch.setattr(vac_worker, "evaluate_vacancy_antifraud", _fake_antifraud)
 
         res = await vac_worker.run_vacancy_ingest_cycle(
             storage=storage,

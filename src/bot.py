@@ -144,6 +144,7 @@ async def record_payment(
     days_valid: Optional[int] = None,
     currency: str = "XTR",
     status: str = "completed",
+    record_postgres: bool = True,
 ):
     """Save successful payment into SQLite and Postgres (when configured)."""
     await init_db()
@@ -164,18 +165,19 @@ async def record_payment(
     finally:
         await conn.close()
 
-    v_storage = get_vacancy_storage()
-    if v_storage is not None:
-        try:
-            await v_storage.record_fl_payment(
-                user_id=user_id,
-                payload=payment_type,
-                amount=amount,
-                currency=currency,
-                status=status,
-            )
-        except Exception as exc:
-            logger.warning(f"[payments] Failed to persist fl_payment in Postgres: {exc}")
+    if record_postgres:
+        v_storage = get_vacancy_storage()
+        if v_storage is not None:
+            try:
+                await v_storage.record_fl_payment(
+                    user_id=user_id,
+                    payload=payment_type,
+                    amount=amount,
+                    currency=currency,
+                    status=status,
+                )
+            except Exception as exc:
+                logger.warning(f"[payments] Failed to persist fl_payment in Postgres: {exc}")
 
 
 async def get_lead_by_id(lead_id: int):
@@ -416,6 +418,13 @@ async def handle_paysupport(message: Message):
     await message.answer(support_text, parse_mode=ParseMode.HTML)
 
 
+def _is_valid_vac_pro_payload(payload: str) -> bool:
+    if not payload or not payload.startswith("vac_pro:"):
+        return False
+    parts = payload.split(":")
+    return len(parts) == 3 and parts[0] == "vac_pro" and parts[1].isdigit() and parts[2].isdigit()
+
+
 def get_expected_price(payload: str) -> Optional[int]:
     """Return expected price in Stars based on exact invoice payload, or None if invalid/disallowed."""
     if payload == "sub_vip_30d":
@@ -424,6 +433,8 @@ def get_expected_price(payload: str) -> Optional[int]:
         return settings.STARS_PRICE_CSV
     if payload == "test_full_access_1star" and settings.ENABLE_TEST_INVOICE:
         return 1
+    if _is_valid_vac_pro_payload(payload):
+        return max(1, int(settings.VACANCY_PRO_PRICE_XTR))
     return None
 
 
@@ -662,6 +673,83 @@ async def process_successful_payment(message: Message):
             else "❌ Payment validation error: invalid amount or currency. Please contact /paysupport."
         )
         await message.answer(err_msg, parse_mode=ParseMode.HTML)
+        return
+
+    # Handle Vacancy Pro subscription (vac_pro:<telegram_id>:<ts>) independently from freelance VIP/CSV
+    if _is_valid_vac_pro_payload(payload):
+        pro_days = max(1, int(settings.VACANCY_PRO_DAYS))
+        v_storage = get_vacancy_storage()
+        updated_vac_user = None
+        if v_storage is not None and hasattr(v_storage, "activate_vacancy_pro_plan"):
+            updated_vac_user = await v_storage.activate_vacancy_pro_plan(
+                telegram_id=user_id,
+                days=pro_days,
+                payment_payload=payload,
+                amount_xtr=amount,
+            )
+            await record_payment(
+                user_id=user_id,
+                charge_id=charge_id,
+                payment_type=payload,
+                amount=amount,
+                days_valid=pro_days,
+                currency=currency,
+                status="completed",
+                record_postgres=False,
+            )
+        else:
+            await record_payment(
+                user_id=user_id,
+                charge_id=charge_id,
+                payment_type=payload,
+                amount=amount,
+                days_valid=pro_days,
+                currency=currency,
+                status="completed",
+                record_postgres=True,
+            )
+
+        log_chat_id = settings.ADMIN_LOG_CHAT_ID or settings.ADMIN_USER_ID
+        if (
+            log_chat_id
+            and str(log_chat_id) != str(settings.VIP_CHANNEL_ID)
+            and str(log_chat_id) != str(settings.PUBLIC_CHANNEL_ID)
+        ):
+            exp_note = (
+                updated_vac_user.plan_expires_at.strftime("%d.%m.%Y")
+                if (updated_vac_user and updated_vac_user.plan_expires_at)
+                else f"+{pro_days}d"
+            )
+            log_text = (
+                f"🧾 <b>Новая оплата Telegram Stars (Вакансии Pro):</b>\n"
+                f"• <b>User ID:</b> <code>{user_id}</code>\n"
+                f"• <b>Payload:</b> <code>{html.escape(str(payload))}</code>\n"
+                f"• <b>Сумма:</b> <code>{amount} {html.escape(str(currency))}</code>\n"
+                f"• <b>Действует до:</b> <code>{exp_note}</code>\n"
+                f"• <b>Charge ID:</b> <code>{html.escape(str(charge_id))}</code>"
+            )
+            try:
+                await bot.send_message(
+                    chat_id=log_chat_id,
+                    text=log_text,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as e:
+                logger.error(f"Failed to send vac_pro payment audit log to {log_chat_id}: {e}")
+
+        exp_str = (
+            updated_vac_user.plan_expires_at.strftime("%d.%m.%Y")
+            if (updated_vac_user and updated_vac_user.plan_expires_at)
+            else f"+{pro_days} дн."
+        )
+        confirm_msg = (
+            f"✓ <b>Подписка Pro на радар вакансий активирована!</b>\n\n"
+            f"• Оплачено: <b>{amount} Stars</b>\n"
+            f"• Активна до: <b>{exp_str}</b>\n"
+            f"• Ограничение на число вакансий в день снято.\n\n"
+            f"Управлять фильтрами: /jobs"
+        )
+        await message.answer(confirm_msg, parse_mode=ParseMode.HTML)
         return
 
     # Record in SQLite + Postgres

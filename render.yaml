@@ -69,3 +69,9 @@ services:
         value: "true"
       - key: BUDU_ENABLED
         value: "true"
+      - key: VACANCY_PRO_PRICE_XTR
+        value: "100"
+      - key: VACANCY_PRO_DAYS
+        value: "30"
+      - key: VACANCY_FREE_DAILY_LIMIT
+        value: "2"

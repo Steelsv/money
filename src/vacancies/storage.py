@@ -136,6 +136,10 @@ class PendingDelivery:
     quiet_start_hour: Optional[int]
     quiet_end_hour: Optional[int]
     vacancy: NormalizedVacancy
+    user_plan: str = "free"
+    user_plan_expires_at: Optional[datetime] = None
+    user_role: str = "user"
+    user_username: Optional[str] = None
 
 
 class VacancyStorage(Protocol):
@@ -274,6 +278,26 @@ class VacancyStorage(Protocol):
         currency: str = "XTR",
         status: str = "completed",
     ) -> None: ...
+    async def activate_vacancy_pro_plan(
+        self,
+        telegram_id: int,
+        days: int,
+        payment_payload: str,
+        amount_xtr: int,
+    ) -> Optional[VacUser]: ...
+    async def expire_overdue_pro_plans(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> int: ...
+    async def count_active_pro_users(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> int: ...
+    async def count_user_sent_deliveries_today(
+        self,
+        user_id: int,
+        now_utc: Optional[datetime] = None,
+    ) -> int: ...
 
 
 class PostgresVacancyStorage:
@@ -1054,6 +1078,7 @@ class PostgresVacancyStorage:
 
     @classmethod
     def _row_to_pending_delivery(cls, row: Any) -> PendingDelivery:
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
         return PendingDelivery(
             delivery_id=int(row["delivery_id"]),
             user_id=int(row["delivery_user_id"]),
@@ -1062,6 +1087,10 @@ class PostgresVacancyStorage:
             quiet_start_hour=row["quiet_start_hour"],
             quiet_end_hour=row["quiet_end_hour"],
             vacancy=cls._row_to_vacancy(row),
+            user_plan=str(row["user_plan"]) if "user_plan" in keys and row["user_plan"] else "free",
+            user_plan_expires_at=row["user_plan_expires_at"] if "user_plan_expires_at" in keys else None,
+            user_role=str(row["user_role"]) if "user_role" in keys and row["user_role"] else "user",
+            user_username=row["user_username"] if "user_username" in keys else None,
         )
 
     async def fetch_pending_deliveries(self, limit: int = 50) -> List[PendingDelivery]:
@@ -1075,6 +1104,10 @@ class PostgresVacancyStorage:
                 u.tz_offset_hours,
                 u.quiet_start_hour,
                 u.quiet_end_hour,
+                u.plan AS user_plan,
+                u.plan_expires_at AS user_plan_expires_at,
+                u.role AS user_role,
+                u.username AS user_username,
                 v.*
             FROM vac_deliveries d
             JOIN vac_users u ON u.telegram_id = d.user_id
@@ -1529,6 +1562,98 @@ class PostgresVacancyStorage:
             str(status or "completed"),
         )
 
+    async def activate_vacancy_pro_plan(
+        self,
+        telegram_id: int,
+        days: int,
+        payment_payload: str,
+        amount_xtr: int,
+    ) -> Optional[VacUser]:
+        pool = self._require_pool()
+        safe_days = max(1, int(days))
+        row = await pool.fetchrow(
+            """
+            INSERT INTO vac_users (telegram_id, role, access_status, is_active, plan, plan_expires_at)
+            VALUES ($1, 'user', 'approved', TRUE, 'pro', NOW() + make_interval(days => $2))
+            ON CONFLICT (telegram_id) DO UPDATE SET
+                access_status = CASE
+                    WHEN vac_users.access_status = 'banned' THEN vac_users.access_status
+                    ELSE 'approved'
+                END,
+                plan = 'pro',
+                plan_expires_at = GREATEST(NOW(), COALESCE(vac_users.plan_expires_at, NOW())) + make_interval(days => $2)
+            RETURNING *
+            """,
+            int(telegram_id),
+            safe_days,
+        )
+        await self.record_fl_payment(
+            user_id=int(telegram_id),
+            payload=payment_payload,
+            amount=int(amount_xtr),
+            currency="XTR",
+            status="completed",
+        )
+        return self._row_to_user(row) if row else None
+
+    async def expire_overdue_pro_plans(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        pool = self._require_pool()
+        cutoff = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        rows = await pool.fetch(
+            """
+            UPDATE vac_users
+            SET plan = 'free'
+            WHERE plan = 'pro'
+              AND plan_expires_at IS NOT NULL
+              AND plan_expires_at <= $1
+            RETURNING telegram_id
+            """,
+            cutoff,
+        )
+        return len(rows)
+
+    async def count_active_pro_users(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        pool = self._require_pool()
+        cutoff = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        val = await pool.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM vac_users
+            WHERE plan = 'pro'
+              AND (plan_expires_at IS NULL OR plan_expires_at > $1)
+            """,
+            cutoff,
+        )
+        return int(val or 0)
+
+    async def count_user_sent_deliveries_today(
+        self,
+        user_id: int,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        pool = self._require_pool()
+        ref = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        day_start = ref.replace(hour=0, minute=0, second=0, microsecond=0)
+        val = await pool.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM vac_deliveries
+            WHERE user_id = $1
+              AND status = 'sent'
+              AND sent_at IS NOT NULL
+              AND sent_at >= $2
+            """,
+            int(user_id),
+            day_start,
+        )
+        return int(val or 0)
+
 
 class InMemoryVacancyStorage:
     """In-memory implementation of VacancyStorage for fast, isolated unit tests."""
@@ -1940,6 +2065,10 @@ class InMemoryVacancyStorage:
             quiet_start_hour=user.quiet_start_hour,
             quiet_end_hour=user.quiet_end_hour,
             vacancy=vac_entry[0],
+            user_plan=str(user.plan or "free"),
+            user_plan_expires_at=user.plan_expires_at,
+            user_role=str(user.role or "user"),
+            user_username=user.username,
         )
 
     async def fetch_pending_deliveries(self, limit: int = 50) -> List[PendingDelivery]:
@@ -2255,6 +2384,88 @@ class InMemoryVacancyStorage:
                 "created_at": datetime.now(timezone.utc),
             }
         )
+
+    async def activate_vacancy_pro_plan(
+        self,
+        telegram_id: int,
+        days: int,
+        payment_payload: str,
+        amount_xtr: int,
+    ) -> Optional[VacUser]:
+        uid = int(telegram_id)
+        safe_days = max(1, int(days))
+        now = datetime.now(timezone.utc)
+        user = self._users.get(uid)
+        if user is None:
+            user = VacUser(
+                telegram_id=uid,
+                role="user",
+                access_status="approved",
+                is_active=True,
+                plan="pro",
+                plan_expires_at=now + timedelta(days=safe_days),
+                created_at=now,
+            )
+            self._users[uid] = user
+        else:
+            if user.access_status != "banned":
+                user.access_status = "approved"
+            existing_exp = _ensure_utc(user.plan_expires_at)
+            base_dt = existing_exp if (existing_exp is not None and existing_exp > now) else now
+            user.plan = "pro"
+            user.plan_expires_at = base_dt + timedelta(days=safe_days)
+
+        await self.record_fl_payment(
+            user_id=uid,
+            payload=payment_payload,
+            amount=int(amount_xtr),
+            currency="XTR",
+            status="completed",
+        )
+        return user
+
+    async def expire_overdue_pro_plans(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        cutoff = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        expired = 0
+        for user in self._users.values():
+            if user.plan == "pro" and user.plan_expires_at is not None:
+                exp_utc = _ensure_utc(user.plan_expires_at)
+                if exp_utc is not None and exp_utc <= cutoff:
+                    user.plan = "free"
+                    expired += 1
+        return expired
+
+    async def count_active_pro_users(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        cutoff = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        count = 0
+        for user in self._users.values():
+            if user.plan == "pro":
+                exp_utc = _ensure_utc(user.plan_expires_at)
+                if exp_utc is None or exp_utc > cutoff:
+                    count += 1
+        return count
+
+    async def count_user_sent_deliveries_today(
+        self,
+        user_id: int,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        uid = int(user_id)
+        ref = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        day_start = ref.replace(hour=0, minute=0, second=0, microsecond=0)
+        count = 0
+        for rec in self._deliveries.values():
+            if rec["user_id"] == uid and rec["status"] == "sent":
+                sent_at = _ensure_utc(rec.get("sent_at"))
+                if sent_at is not None and sent_at >= day_start:
+                    count += 1
+        return count
 
 
 _VACANCY_STORAGE: Optional[VacancyStorage] = None
