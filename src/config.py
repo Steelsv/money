@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_BASE_URL: str = ""
     LLM_MODEL: str = ""
+    FL_LLM_MODEL: str = "openai/gpt-oss-20b"
     LLM_MAX_CALLS_PER_DAY: int = 95
     CUSTOM_EMOJI_ENABLED: bool = False
     VACANCY_CHANNEL_ID: str = ""

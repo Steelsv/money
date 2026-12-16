@@ -168,6 +168,14 @@ CREATE TABLE IF NOT EXISTS llm_daily_usage (
     calls_count INT NOT NULL DEFAULT 0
 );
 
+-- Persistent per-model UTC-day LLM call usage counter
+CREATE TABLE IF NOT EXISTS llm_model_daily_usage (
+    day_utc DATE NOT NULL,
+    model TEXT NOT NULL,
+    calls_count INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (day_utc, model)
+);
+
 -- Persistent Telegram Stars payments log
 CREATE TABLE IF NOT EXISTS fl_payments (
     id BIGSERIAL PRIMARY KEY,

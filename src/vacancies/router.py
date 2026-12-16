@@ -23,7 +23,12 @@ from src.ui_icons import (
     safe_send_message,
 )
 from src.vacancies.access import evaluate_user_access
-from src.vacancies.antifraud import LLM_DAILY_QUOTA, BaitAnalysis, evaluate_vacancy_antifraud
+from src.vacancies.antifraud import (
+    FL_LLM_DAILY_QUOTA,
+    LLM_DAILY_QUOTA,
+    BaitAnalysis,
+    evaluate_vacancy_antifraud,
+)
 from src.vacancies.dispatcher import (
     CATEGORY_LABELS_RU,
     VacCardCB,
@@ -1683,6 +1688,7 @@ async def _build_vac_status_text(storage: Any) -> str:
 
     hh_status = VACANCY_STATS.get("hh_status")
     llm_today = LLM_DAILY_QUOTA.current_count()
+    fl_llm_today = FL_LLM_DAILY_QUOTA.current_count()
     llm_limit = int(settings.LLM_MAX_CALLS_PER_DAY)
 
     lines = [
@@ -1692,7 +1698,7 @@ async def _build_vac_status_text(storage: Any) -> str:
         f"• Сырые: HH <b>{VACANCY_STATS.get('hh_raw', 0)}</b> | TG <b>{VACANCY_STATS.get('tg_raw', 0)}</b> | Habr <b>{VACANCY_STATS.get('habr_raw', 0)}</b>",
         f"• Сохранено новых: <b>{VACANCY_STATS.get('saved_new', 0)}</b> "
         f"(✅ {VACANCY_STATS.get('clean', 0)} / ⚠️ {VACANCY_STATS.get('suspect', 0)} / 🚫 {VACANCY_STATS.get('rejected', 0)})",
-        f"• LLM проверок: <b>{VACANCY_STATS.get('llm_checked', 0)}</b> (Groq сегодня: <b>{llm_today}/{llm_limit}</b>)",
+        f"• LLM проверок: <b>{VACANCY_STATS.get('llm_checked', 0)}</b> (Groq сегодня: vac <b>{llm_today}/{llm_limit}</b> | fl <b>{fl_llm_today}/{llm_limit}</b>)",
         f"• Фриланс ИИ: проверено <b>{FL_AI_STATS.get('checked', 0)}</b> | отсеяно мусора <b>{FL_AI_STATS.get('junk_filtered', 0)}</b> | с ИИ <b>{FL_AI_STATS.get('ai_solvable', 0)}</b>",
         f"• В очереди / Отправлено DM: <b>{VACANCY_STATS.get('enqueued', 0)}</b> / <b>{VACANCY_STATS.get('dm_sent_total', 0)}</b>",
         f"• Ошибки DM / Блокировки / Тишина: <b>{VACANCY_STATS.get('dm_failed_total', 0)}</b> / "

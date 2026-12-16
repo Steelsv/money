@@ -251,6 +251,8 @@ class VacancyStorage(Protocol):
     async def mark_pending_teaser_failed(self, teaser_id: int, max_attempts: int = 3) -> int: ...
     async def get_llm_daily_usage(self, day_utc: date) -> int: ...
     async def increment_llm_daily_usage(self, day_utc: date) -> int: ...
+    async def get_llm_model_daily_usage(self, day_utc: date, model: str) -> int: ...
+    async def increment_llm_model_daily_usage(self, day_utc: date, model: str) -> int: ...
     async def record_fl_payment(
         self,
         user_id: int,
@@ -1301,6 +1303,30 @@ class PostgresVacancyStorage:
         )
         return int(row["calls_count"]) if row else 1
 
+    async def get_llm_model_daily_usage(self, day_utc: date, model: str) -> int:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            "SELECT calls_count FROM llm_model_daily_usage WHERE day_utc = $1 AND model = $2",
+            day_utc,
+            str(model).strip(),
+        )
+        return int(row["calls_count"]) if row else 0
+
+    async def increment_llm_model_daily_usage(self, day_utc: date, model: str) -> int:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            INSERT INTO llm_model_daily_usage (day_utc, model, calls_count)
+            VALUES ($1, $2, 1)
+            ON CONFLICT (day_utc, model) DO UPDATE SET
+                calls_count = llm_model_daily_usage.calls_count + 1
+            RETURNING calls_count
+            """,
+            day_utc,
+            str(model).strip(),
+        )
+        return int(row["calls_count"]) if row else 1
+
     async def record_fl_payment(
         self,
         user_id: int,
@@ -1346,6 +1372,7 @@ class InMemoryVacancyStorage:
         self._pending_teasers: List[PendingTeaser] = []
         self._next_teaser_id: int = 1
         self._llm_daily_usage: Dict[date, int] = {}
+        self._llm_model_daily_usage: Dict[Tuple[date, str], int] = {}
         self._fl_payments: List[Dict[str, Any]] = []
 
     async def init(self) -> None:
@@ -1888,6 +1915,15 @@ class InMemoryVacancyStorage:
     async def increment_llm_daily_usage(self, day_utc: date) -> int:
         next_val = int(self._llm_daily_usage.get(day_utc, 0)) + 1
         self._llm_daily_usage[day_utc] = next_val
+        return next_val
+
+    async def get_llm_model_daily_usage(self, day_utc: date, model: str) -> int:
+        return int(self._llm_model_daily_usage.get((day_utc, str(model).strip()), 0))
+
+    async def increment_llm_model_daily_usage(self, day_utc: date, model: str) -> int:
+        key = (day_utc, str(model).strip())
+        next_val = int(self._llm_model_daily_usage.get(key, 0)) + 1
+        self._llm_model_daily_usage[key] = next_val
         return next_val
 
     async def record_fl_payment(

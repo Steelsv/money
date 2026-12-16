@@ -484,13 +484,13 @@ def test_llm_gate_skips_non_target_categories():
             assert v_it.quality_score >= 45
             assert r2.llm_checked is False
 
-            # 3. Target category (support_chat) + suspect -> LLM IS called
+            # 3. Target category (support_chat) + suspect (BFL without calls/sales) -> LLM IS called
             v_target = NormalizedVacancy(
                 source="tg",
                 external_id="target_1",
                 content_hash="h_target_1",
                 title="Оператор чата поддержки",
-                description_clean="Консультирование и допродажи услуг.",
+                description_clean="Работа с входящими обращениями по банкротству физлиц (БФЛ) в CRM.",
                 categories=["support_chat"],
             )
             r3 = await evaluate_vacancy_antifraud(
@@ -506,4 +506,68 @@ def test_llm_gate_skips_non_target_categories():
 
     asyncio.run(_run())
     assert len(calls) == 1
+    LLM_DAILY_QUOTA.reset()
+
+
+def test_llm_gate_skips_has_calls_and_has_sales():
+    """Vacancies already flagged with has_calls or has_sales must NOT call Groq even in target categories."""
+    from src.vacancies.antifraud import LLM_DAILY_QUOTA, evaluate_vacancy_antifraud
+
+    LLM_DAILY_QUOTA.reset()
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            v_calls = NormalizedVacancy(
+                source="tg",
+                external_id="calls_1",
+                content_hash="h_calls_1",
+                title="Оператор чата поддержки",
+                salary_from=55000,
+                salary_to=70000,
+                currency="RUR",
+                description_clean="Удалённо, без опыта, обучение. Работа на входящей линии и подтверждение заявок по IP-телефонии.",
+                categories=["support_chat"],
+            )
+            r_calls = await evaluate_vacancy_antifraud(
+                v_calls,
+                client=client,
+                llm_api_key="k",
+                llm_base_url="https://api.test/v1",
+                llm_model="openai/gpt-oss-120b",
+                use_llm=True,
+                max_llm_calls_per_day=50,
+            )
+            assert r_calls.has_calls is True
+            assert r_calls.llm_checked is False
+
+            v_sales = NormalizedVacancy(
+                source="tg",
+                external_id="sales_1",
+                content_hash="h_sales_1",
+                title="Оператор чата поддержки",
+                salary_from=55000,
+                salary_to=70000,
+                currency="RUR",
+                description_clean="Удалённо, без опыта, обучение. Консультирование и допродажи услуг клиентам в чате.",
+                categories=["support_chat"],
+            )
+            r_sales = await evaluate_vacancy_antifraud(
+                v_sales,
+                client=client,
+                llm_api_key="k",
+                llm_base_url="https://api.test/v1",
+                llm_model="openai/gpt-oss-120b",
+                use_llm=True,
+                max_llm_calls_per_day=50,
+            )
+            assert r_sales.has_sales is True
+            assert r_sales.llm_checked is False
+
+    asyncio.run(_run())
+    assert len(calls) == 0
     LLM_DAILY_QUOTA.reset()

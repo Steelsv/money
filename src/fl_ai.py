@@ -10,7 +10,7 @@ import httpx
 
 from src.config import settings
 from src.vacancies.antifraud import (
-    LLM_DAILY_QUOTA,
+    FL_LLM_DAILY_QUOTA,
     _extract_json_object,
     groq_chat_completion_with_retry,
 )
@@ -242,12 +242,12 @@ async def analyze_freelance_lead(
 
     api_key = (settings.LLM_API_KEY or "").strip()
     base_url = (settings.LLM_BASE_URL or "").strip()
-    model = (settings.LLM_MODEL or "").strip()
-    daily_limit = int(getattr(settings, "LLM_MAX_CALLS_PER_DAY", 150))
+    model = (getattr(settings, "FL_LLM_MODEL", "") or "").strip() or "openai/gpt-oss-20b"
+    daily_limit = int(getattr(settings, "LLM_MAX_CALLS_PER_DAY", 95))
 
     if not (api_key and base_url and model):
         return _fallback_result(title, body, reason="llm_unconfigured")
-    if not LLM_DAILY_QUOTA.can_consume(daily_limit):
+    if not FL_LLM_DAILY_QUOTA.can_consume(daily_limit):
         return _fallback_result(title, body, reason="quota_exhausted")
 
     endpoint = f"{base_url.rstrip('/')}/chat/completions"
@@ -282,7 +282,7 @@ async def analyze_freelance_lead(
             return _fallback_result(title, body, reason=f"http_{resp.status_code}")
 
         # Consume daily quota strictly after HTTP 200
-        await LLM_DAILY_QUOTA.consume_persistent()
+        await FL_LLM_DAILY_QUOTA.consume_persistent(model=model)
         FL_AI_STATS["llm_calls"] += 1
 
         data = resp.json()

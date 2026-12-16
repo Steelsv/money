@@ -351,7 +351,7 @@ def test_llm_gray_zone_rejects_bait():
     async def _run():
         v = _make_vac(
             title="Оператор чата поддержки",
-            description_clean="Консультирование и допродажи услуг банка.",
+            description_clean="Работа с входящими обращениями по банкротству физлиц (БФЛ) в CRM.",
         )
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:

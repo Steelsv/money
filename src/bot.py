@@ -61,6 +61,7 @@ from src.scraper import (
     save_leads_to_db,
 )
 from src.vacancies import (
+    FL_LLM_DAILY_QUOTA,
     LLM_DAILY_QUOTA,
     PostgresVacancyStorage,
     VACANCY_STATS,
@@ -1293,11 +1294,15 @@ async def lifespan(app: FastAPI):
             vacancy_storage = PostgresVacancyStorage(settings.DATABASE_URL)
             await vacancy_storage.init()
             set_vacancy_storage(vacancy_storage)
-            synced_quota = await LLM_DAILY_QUOTA.sync_from_storage(vacancy_storage)
+            vac_model = (settings.LLM_MODEL or "").strip() or "openai/gpt-oss-120b"
+            fl_model = (settings.FL_LLM_MODEL or "").strip() or "openai/gpt-oss-20b"
+            synced_vac_quota = await LLM_DAILY_QUOTA.sync_from_storage(vacancy_storage, model=vac_model)
+            synced_fl_quota = await FL_LLM_DAILY_QUOTA.sync_from_storage(vacancy_storage, model=fl_model)
             vacancy_ingest_task = asyncio.create_task(vacancy_ingest_loop(bot))
             vacancy_dispatch_task = asyncio.create_task(vacancy_dispatch_loop(bot))
             logger.info(
-                f"[vacancies] PostgreSQL storage initialized (llm_daily_usage={synced_quota}) "
+                f"[vacancies] PostgreSQL storage initialized "
+                f"(vac_llm_usage={synced_vac_quota}, fl_llm_usage={synced_fl_quota}) "
                 "and background tasks started."
             )
         except Exception:

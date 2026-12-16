@@ -18,7 +18,7 @@ from src.fl_ai import (
 from src.publisher import build_radar_vip_keyboard, build_radar_vip_text
 from src.scraper import compute_url_hash
 from src.ui_icons import ICONS, btn, ico
-from src.vacancies.antifraud import LLM_DAILY_QUOTA
+from src.vacancies.antifraud import FL_LLM_DAILY_QUOTA, LLM_DAILY_QUOTA
 from src.vacancies.router import (
     VacAdminPanelCB,
     _ADMIN_PENDING_INPUT,
@@ -89,6 +89,7 @@ def test_is_obvious_fl_junk_blocks_verification_and_microtasks():
 
 def test_analyze_freelance_lead_groq_json_quota_and_fallback(monkeypatch):
     async def _run():
+        FL_LLM_DAILY_QUOTA.reset()
         LLM_DAILY_QUOTA.reset()
         stats_snap = dict(FL_AI_STATS)
         for k in FL_AI_STATS:
@@ -98,7 +99,8 @@ def test_analyze_freelance_lead_groq_json_quota_and_fallback(monkeypatch):
             monkeypatch.setattr(settings, "LLM_API_KEY", "test_key_123")
             monkeypatch.setattr(settings, "LLM_BASE_URL", "https://api.groq.com/openai/v1")
             monkeypatch.setattr(settings, "LLM_MODEL", "openai/gpt-oss-120b")
-            monkeypatch.setattr(settings, "LLM_MAX_CALLS_PER_DAY", 150)
+            monkeypatch.setattr(settings, "FL_LLM_MODEL", "openai/gpt-oss-20b")
+            monkeypatch.setattr(settings, "LLM_MAX_CALLS_PER_DAY", 95)
 
             # 1. Pre-filter junk: zero HTTP calls, zero quota consumed
             called = {"count": 0}
@@ -107,7 +109,7 @@ def test_analyze_freelance_lead_groq_json_quota_and_fallback(monkeypatch):
                 called["count"] += 1
                 body = json.loads(req.content.decode("utf-8"))
                 assert body["max_tokens"] == 1200
-                assert body["model"] == "openai/gpt-oss-120b"
+                assert body["model"] == "openai/gpt-oss-20b"
                 payload = {
                     "choices": [
                         {
@@ -139,9 +141,9 @@ def test_analyze_freelance_lead_groq_json_quota_and_fallback(monkeypatch):
                 assert junk_res.is_junk is True
                 assert junk_res.used_llm is False
                 assert called["count"] == 0
-                assert LLM_DAILY_QUOTA.current_count() == 0
+                assert FL_LLM_DAILY_QUOTA.current_count() == 0
 
-                # 2. Valid Groq HTTP 200 -> parses JSON and consumes quota
+                # 2. Valid Groq HTTP 200 -> parses JSON and consumes FL quota only
                 good_res = await analyze_freelance_lead(
                     title="[HIRING] Need Python Telegram bot for parsing ($150)",
                     body="Build aiogram bot + scraper, export to CSV.",
@@ -155,7 +157,8 @@ def test_analyze_freelance_lead_groq_json_quota_and_fallback(monkeypatch):
                 assert "Закрывается с ИИ" in good_res.ai_verdict
                 assert "Telegram-бот" in good_res.summary_ru
                 assert called["count"] == 1
-                assert LLM_DAILY_QUOTA.current_count() == 1
+                assert FL_LLM_DAILY_QUOTA.current_count() == 1
+                assert LLM_DAILY_QUOTA.current_count() == 0
 
             # 3. HTTP 500 -> graceful fallback, quota NOT consumed
             def _handler_500(req: httpx.Request) -> httpx.Response:
@@ -172,7 +175,7 @@ def test_analyze_freelance_lead_groq_json_quota_and_fallback(monkeypatch):
                 assert fb_500.is_junk is False
                 assert fb_500.used_llm is False
                 assert "FastAPI webhook" in fb_500.summary_ru
-                assert LLM_DAILY_QUOTA.current_count() == 1
+                assert FL_LLM_DAILY_QUOTA.current_count() == 1
 
             # 4. Missing API key -> graceful fallback, quota NOT consumed
             monkeypatch.setattr(settings, "LLM_API_KEY", "")
@@ -185,8 +188,9 @@ def test_analyze_freelance_lead_groq_json_quota_and_fallback(monkeypatch):
             assert fb_nokey.is_junk is False
             assert fb_nokey.used_llm is False
             assert "Python-скрипт" in fb_nokey.summary_ru
-            assert LLM_DAILY_QUOTA.current_count() == 1
+            assert FL_LLM_DAILY_QUOTA.current_count() == 1
         finally:
+            FL_LLM_DAILY_QUOTA.reset()
             LLM_DAILY_QUOTA.reset()
             FL_AI_STATS.clear()
             FL_AI_STATS.update(stats_snap)
@@ -573,7 +577,8 @@ def test_groq_429_retry_and_quota_not_consumed_on_failure(monkeypatch):
     monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
     monkeypatch.setattr(settings, "LLM_BASE_URL", "https://api.groq.com/openai/v1")
     monkeypatch.setattr(settings, "LLM_MODEL", "openai/gpt-oss-120b")
-    monkeypatch.setattr(settings, "LLM_MAX_CALLS_PER_DAY", 150)
+    monkeypatch.setattr(settings, "FL_LLM_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setattr(settings, "LLM_MAX_CALLS_PER_DAY", 95)
 
     sleep_calls = []
 
@@ -582,9 +587,10 @@ def test_groq_429_retry_and_quota_not_consumed_on_failure(monkeypatch):
 
     monkeypatch.setattr(antifraud_mod.asyncio, "sleep", _fast_sleep)
     monkeypatch.setattr(antifraud_mod, "_GROQ_LAST_CALL_MONOTONIC", 0.0)
+    antifraud_mod._GROQ_LAST_CALL_MONOTONIC_BY_MODEL.clear()
 
     async def _run_case(responses):
-        LLM_DAILY_QUOTA.reset()
+        FL_LLM_DAILY_QUOTA.reset()
         idx = 0
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -631,7 +637,7 @@ def test_groq_429_retry_and_quota_not_consumed_on_failure(monkeypatch):
     )
     assert attempts_ok == 2
     assert res_ok.used_llm is True
-    assert LLM_DAILY_QUOTA.current_count() == 1
+    assert FL_LLM_DAILY_QUOTA.current_count() == 1
     assert 2.0 in sleep_calls
 
     # Case 2: 429 twice -> gives up after 1 retry -> quota NOT consumed
@@ -646,8 +652,8 @@ def test_groq_429_retry_and_quota_not_consumed_on_failure(monkeypatch):
     assert attempts_fail == 2
     assert res_fail.used_llm is False
     assert res_fail.fallback_reason == "http_429"
-    assert LLM_DAILY_QUOTA.current_count() == 0
-    LLM_DAILY_QUOTA.reset()
+    assert FL_LLM_DAILY_QUOTA.current_count() == 0
+    FL_LLM_DAILY_QUOTA.reset()
 
 
 def test_persistent_pending_teasers_and_seen_source(monkeypatch):
@@ -779,3 +785,117 @@ def test_fl_payments_recorded_in_storage():
         assert storage._fl_payments[0]["currency"] == "XTR"
 
     asyncio.run(_run())
+
+
+def test_split_groq_models_and_independent_quotas(monkeypatch):
+    """Vacancies use LLM_MODEL (120b) + LLM_DAILY_QUOTA; freelance uses FL_LLM_MODEL (20b) + FL_LLM_DAILY_QUOTA."""
+    from src.vacancies.antifraud import evaluate_vacancy_antifraud
+    from src.vacancies.models import NormalizedVacancy
+    from src.vacancies.storage import set_vacancy_storage
+
+    storage = InMemoryVacancyStorage()
+    seen_models = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        seen_models.append(model)
+        if model == "openai/gpt-oss-120b":
+            content = json.dumps(
+                {
+                    "is_bait_and_switch": False,
+                    "is_real_remote": True,
+                    "requires_voice_calls": False,
+                    "requires_sales": False,
+                    "is_courier_or_field": False,
+                    "no_experience_ok": True,
+                    "requires_portfolio": False,
+                    "quality_bonus": 5,
+                    "short_reason": "clean chat support",
+                    "one_line_summary": "Удалённая поддержка клиентов в чате без звонков и продаж.",
+                },
+                ensure_ascii=False,
+            )
+        else:
+            content = json.dumps(
+                {
+                    "is_junk": False,
+                    "ai_solvable": True,
+                    "ai_verdict": "Закрывается с ИИ",
+                    "summary_ru": "Разработка Telegram-бота на Python.",
+                },
+                ensure_ascii=False,
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "k_split")
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setattr(settings, "LLM_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(settings, "FL_LLM_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setattr(settings, "LLM_MAX_CALLS_PER_DAY", 1)
+
+    async def _run():
+        await storage.init()
+        set_vacancy_storage(storage)
+        LLM_DAILY_QUOTA.reset()
+        FL_LLM_DAILY_QUOTA.reset()
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                # 1. Freelance call uses 20b and exhausts FL quota (limit=1), leaving vac quota intact
+                fl_res = await analyze_freelance_lead(
+                    title="Нужен Python-бот для Telegram",
+                    body="Сделать бота для заявок, бюджет 10000 руб.",
+                    source="Kwork",
+                    budget="10000 ₽",
+                    client=client,
+                )
+                assert fl_res.used_llm is True
+                assert FL_LLM_DAILY_QUOTA.current_count() == 1
+                assert LLM_DAILY_QUOTA.current_count() == 0
+
+                # Second freelance call is blocked by FL quota
+                fl_res2 = await analyze_freelance_lead(
+                    title="Нужен парсер цен",
+                    body="Собрать каталог в CSV, бюджет 8000 руб.",
+                    source="Kwork",
+                    budget="8000 ₽",
+                    client=client,
+                )
+                assert fl_res2.used_llm is False
+                assert fl_res2.fallback_reason == "quota_exhausted"
+
+                # 2. Vacancy call still succeeds using 120b and its own independent quota
+                vac = NormalizedVacancy(
+                    source="tg",
+                    external_id="split_v1",
+                    content_hash="h_split_v1",
+                    title="Оператор чата поддержки",
+                    description_clean="Обработка входящих обращений по банкротству физлиц (БФЛ) в CRM.",
+                    categories=["support_chat"],
+                )
+                vac_res = await evaluate_vacancy_antifraud(
+                    vac,
+                    storage=storage,
+                    client=client,
+                    llm_api_key=settings.LLM_API_KEY,
+                    llm_base_url=settings.LLM_BASE_URL,
+                    llm_model=settings.LLM_MODEL,
+                    use_llm=True,
+                    max_llm_calls_per_day=1,
+                )
+                assert vac_res.llm_checked is True
+                assert LLM_DAILY_QUOTA.current_count() == 1
+                assert FL_LLM_DAILY_QUOTA.current_count() == 1
+
+            # 3. Verify per-model persistent storage sync
+            LLM_DAILY_QUOTA.reset()
+            FL_LLM_DAILY_QUOTA.reset()
+            assert await LLM_DAILY_QUOTA.sync_from_storage(storage, model="openai/gpt-oss-120b") == 1
+            assert await FL_LLM_DAILY_QUOTA.sync_from_storage(storage, model="openai/gpt-oss-20b") == 1
+        finally:
+            set_vacancy_storage(None)
+            LLM_DAILY_QUOTA.reset()
+            FL_LLM_DAILY_QUOTA.reset()
+
+    asyncio.run(_run())
+    assert seen_models == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]

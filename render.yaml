@@ -57,5 +57,7 @@ services:
         sync: false
       - key: LLM_MODEL
         sync: false
+      - key: FL_LLM_MODEL
+        value: "openai/gpt-oss-20b"
       - key: LLM_MAX_CALLS_PER_DAY
         value: "95"

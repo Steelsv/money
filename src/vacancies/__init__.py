@@ -1,5 +1,6 @@
 from src.vacancies.access import evaluate_user_access
 from src.vacancies.antifraud import (
+    FL_LLM_DAILY_QUOTA,
     LLM_DAILY_QUOTA,
     BaitAnalysis,
     LLMDailyQuota,
@@ -63,6 +64,7 @@ __all__ = [
     "BaitAnalysis",
     "BlocklistRule",
     "CATEGORY_LABELS_RU",
+    "FL_LLM_DAILY_QUOTA",
     "InMemoryVacancyStorage",
     "LLM_DAILY_QUOTA",
     "LLMDailyQuota",

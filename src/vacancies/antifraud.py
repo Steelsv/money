@@ -59,13 +59,18 @@ class LLMDailyQuota:
         self,
         storage: Optional[Any],
         now_utc: Optional[datetime] = None,
+        model: Optional[str] = None,
     ) -> int:
         today = (now_utc or datetime.now(timezone.utc)).date()
         self._sync_day(now_utc)
         if storage is None:
             return self._count
+        target_model = (model or "").strip()
         try:
-            count = await storage.get_llm_daily_usage(today)
+            if target_model and hasattr(storage, "get_llm_model_daily_usage"):
+                count = await storage.get_llm_model_daily_usage(today, target_model)
+            else:
+                count = await storage.get_llm_daily_usage(today)
             self.set_count(count, today)
         except Exception as exc:
             logger.warning(f"[antifraud] Failed to load llm_daily_usage from DB: {exc}")
@@ -75,13 +80,18 @@ class LLMDailyQuota:
         self,
         storage: Optional[Any] = None,
         now_utc: Optional[datetime] = None,
+        model: Optional[str] = None,
     ) -> int:
         today = (now_utc or datetime.now(timezone.utc)).date()
         new_count = self.consume(now_utc)
         target_storage = storage if storage is not None else get_vacancy_storage()
+        target_model = (model or "").strip()
         if target_storage is not None:
             try:
-                db_count = await target_storage.increment_llm_daily_usage(today)
+                if target_model and hasattr(target_storage, "increment_llm_model_daily_usage"):
+                    db_count = await target_storage.increment_llm_model_daily_usage(today, target_model)
+                else:
+                    db_count = await target_storage.increment_llm_daily_usage(today)
                 if db_count > self._count:
                     self._count = int(db_count)
                 return self._count
@@ -91,21 +101,27 @@ class LLMDailyQuota:
 
 
 LLM_DAILY_QUOTA = LLMDailyQuota()
+FL_LLM_DAILY_QUOTA = LLMDailyQuota()
 TARGET_LLM_CATEGORIES: FrozenSet[str] = frozenset({"support_chat", "moderator", "assistant"})
 
 GROQ_MIN_INTERVAL_SEC = 6.2
-_GROQ_RATE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+_GROQ_RATE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
 _GROQ_LAST_CALL_MONOTONIC: float = 0.0
+_GROQ_LAST_CALL_MONOTONIC_BY_MODEL: Dict[str, float] = {}
 
 
-def _get_groq_rate_lock() -> asyncio.Lock:
+def _get_groq_rate_lock(model_key: str = "default") -> asyncio.Lock:
     loop = asyncio.get_running_loop()
-    lock = _GROQ_RATE_LOCKS.get(loop)
+    locks_by_model = _GROQ_RATE_LOCKS.get(loop)
+    if locks_by_model is None:
+        locks_by_model = {}
+        _GROQ_RATE_LOCKS[loop] = locks_by_model
+    lock = locks_by_model.get(model_key)
     if lock is None:
         lock = asyncio.Lock()
-        _GROQ_RATE_LOCKS[loop] = lock
+        locks_by_model[model_key] = lock
     return lock
 
 
@@ -131,9 +147,10 @@ async def groq_chat_completion_with_retry(
     timeout: float = 15.0,
     min_interval_sec: Optional[float] = None,
 ) -> httpx.Response:
-    """Send POST to Groq chat/completions with inter-request throttling and 1 retry on HTTP 429."""
+    """Send POST to Groq chat/completions with per-model throttling and 1 retry on HTTP 429."""
     global _GROQ_LAST_CALL_MONOTONIC
     effective_min_interval = GROQ_MIN_INTERVAL_SEC if min_interval_sec is None else min_interval_sec
+    model_key = str(payload.get("model") or "default").strip() or "default"
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -142,14 +159,17 @@ async def groq_chat_completion_with_retry(
 
     async def _throttled_post() -> httpx.Response:
         global _GROQ_LAST_CALL_MONOTONIC
-        lock = _get_groq_rate_lock()
+        lock = _get_groq_rate_lock(model_key)
         async with lock:
             now = time.monotonic()
-            if _GROQ_LAST_CALL_MONOTONIC > 0.0 and effective_min_interval > 0.0:
-                elapsed = now - _GROQ_LAST_CALL_MONOTONIC
+            last_ts = _GROQ_LAST_CALL_MONOTONIC_BY_MODEL.get(model_key, 0.0)
+            if last_ts > 0.0 and effective_min_interval > 0.0:
+                elapsed = now - last_ts
                 if elapsed < effective_min_interval:
                     await asyncio.sleep(effective_min_interval - elapsed)
-            _GROQ_LAST_CALL_MONOTONIC = time.monotonic()
+            ts_after = time.monotonic()
+            _GROQ_LAST_CALL_MONOTONIC_BY_MODEL[model_key] = ts_after
+            _GROQ_LAST_CALL_MONOTONIC = ts_after
         return await client.post(
             endpoint,
             json=payload,
@@ -650,7 +670,7 @@ async def evaluate_gray_zone_with_llm(
         if resp.status_code != 200:
             logger.warning(f"[antifraud] LLM HTTP {resp.status_code} for {vacancy.external_id}")
             return None
-        await LLM_DAILY_QUOTA.consume_persistent()
+        await LLM_DAILY_QUOTA.consume_persistent(model=model)
         data = resp.json()
         choices = data.get("choices") or []
         if not choices:
@@ -741,12 +761,19 @@ async def evaluate_vacancy_antifraud(
         else TARGET_LLM_CATEGORIES
     )
     has_target_category = bool(set(vacancy.categories or ()) & target_categories)
+    passed_basic_filter = (
+        not analysis.has_calls
+        and not analysis.has_sales
+        and not analysis.is_courier_or_field
+        and analysis.bait_verdict != "rejected"
+    )
 
     should_call_llm = (
         use_llm
         and client is not None
         and bool(llm_api_key and llm_base_url and llm_model)
         and has_target_category
+        and passed_basic_filter
         and (
             analysis.bait_verdict == "suspect"
             or (
