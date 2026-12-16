@@ -28,7 +28,12 @@ _FL_LLM_SYSTEM_PROMPT = (
     '"summary_ru": "2-3 сухих предложения на русском: суть задачи, что нужно на выходе, бюджет/дедлайн; без воды, до 260 символов"}\n'
     "Правила:\n"
     "- НЕ являются мусором (is_junk=false) любые реальные технические и околотехнические заказы: скрипты, парсеры, автонаполнение сайтов, Telegram-боты, автоматизация, интеграции API, вёрстка/правки сайтов, настройка ИИ/промптов, работа с таблицами/контентом с бюджетом от $15 (или от 1000 ₽ на Kwork, либо если бюджет не указан, но задача конкретная).\n"
-    "- Отсекай (is_junk=true) ТОЛЬКО явный мусор: верификацию/регистрацию аккаунтов, KYC, микротаски дешевле $10 (или $0.01/слово), отзывы/лайки, казино/серый трафик, спам, поиск бесплатной помощи и оффтоп без задачи.\n"
+    "- Отсекай (is_junk=true) явный мусор:\n"
+    "  1) верификацию/регистрацию аккаунтов, KYC, микротаски дешевле $10 (или $0.01/слово), отзывы/лайки, казино/серый трафик, спам, поиск бесплатной помощи и оффтоп без задачи;\n"
+    "  2) любую нативную рекламу сервисов, банков, бухгалтерии, ИП, курсов, каналов и вебинаров;\n"
+    "  3) штатные вакансии в компании (full-time найм, релокация, поиск сотрудника в команду, а не разового подрядчика);\n"
+    "  4) конкурсы, гранты, приём рукописей и объявления без коммерческого заказа от клиента;\n"
+    "  5) узкопрофильный сложный ручной продакшн вне IT/AI-фриланса, если это вакансия/поиск сотрудника в студию.\n"
     "- ai_solvable=true если задачу можно быстро закрыть с помощью нейросети (код, скрипт, бот, парсер, автонаполнение, лендинг, промпты, текст)."
 )
 
@@ -66,6 +71,44 @@ _FOR_HIRE_PATTERNS: Sequence[str] = (
 
 _CLIENT_TAG_RE = re.compile(r"\[\s*(?:hiring|task)\s*\]", re.IGNORECASE)
 
+_TG_AD_INFOBIZ_PATTERNS: Sequence[str] = (
+    r"\berid\b",
+    r"#реклама\b",
+    r"\bоткрыт\w*\s+ип\b",
+    r"\bип\s+под\s+ключ\b",
+    r"\bдекларац\w*",
+    r"\bналог\w*\s+с\s+доход\w*",
+    r"\bвебинар\w*",
+    r"\bинтенсив\w*",
+    r"\bпромокод\w*",
+    r"\bбесплатн\w*\s+мастер[-\s]?класс\w*",
+    r"\bподпиш(?:ись|итесь)\s+на\s+канал\b",
+)
+
+_FULLTIME_VACANCY_PATTERNS: Sequence[str] = (
+    r"#ваканси[яи]\b",
+    r"\bв\s+штат\b",
+    r"\bfull[\s-]?time\b",
+    r"\bполн(?:ая|ой)\s+занятост\w*",
+    r"\bоформлени[ея]\s+по\s+тк\b",
+    r"\brelocation\b",
+    r"\beu/uk/uae\b",
+    r"\bapplied\s+ai\s+engineer\b",
+)
+
+_SENIOR_TITLE_RE = re.compile(r"\b(?:senior|staff|principal)\b", re.IGNORECASE)
+_FREELANCE_ORDER_MARKER_RE = re.compile(
+    r"(?:\bбюджет\w*|\bзаказ\w*|\bпроект\w*|\bразов\w*\s+задач\w*|\bсверстать\b|\bсделать\b)",
+    re.IGNORECASE,
+)
+
+_LITERARY_CONTEST_PATTERNS: Sequence[str] = (
+    r"\bрукопис\w*",
+    r"\bсинопсис\w*",
+    r"\bпри[её]м\s+рукописей\b",
+    r"\bиздательство\s+ищет\s+авторов\b",
+)
+
 
 @dataclass
 class FreelanceAIResult:
@@ -74,6 +117,7 @@ class FreelanceAIResult:
     ai_verdict: str
     summary_ru: str
     used_llm: bool
+    fallback_reason: str = ""
 
 
 def _clean_plain_text(raw: str, max_len: int = 240) -> str:
@@ -110,7 +154,7 @@ def _is_micro_usd_budget(budget: str) -> bool:
 
 
 def is_obvious_fl_junk(title: str, body: str, budget: str = "") -> bool:
-    """Deterministic zero-cost pre-filter blocking [FOR HIRE], account verification, KYC, and <$15 microtasks."""
+    """Deterministic zero-cost pre-filter blocking [FOR HIRE], ads, full-time jobs, contests, KYC, and <$15 microtasks."""
     title_str = title or ""
     if not _CLIENT_TAG_RE.search(title_str):
         for_hire_target = f"{title_str}\n{(body or '')[:400]}"
@@ -118,12 +162,17 @@ def is_obvious_fl_junk(title: str, body: str, budget: str = "") -> bool:
             if re.search(pat, for_hire_target, re.IGNORECASE):
                 return True
     combined = f"{title_str}\n{body or ''}\n{budget or ''}".lower()
-    for pat in _ACCOUNT_VERIFY_PATTERNS:
+    for pat in (
+        *_ACCOUNT_VERIFY_PATTERNS,
+        *_MICROTASK_PATTERNS,
+        *_TG_AD_INFOBIZ_PATTERNS,
+        *_FULLTIME_VACANCY_PATTERNS,
+        *_LITERARY_CONTEST_PATTERNS,
+    ):
         if re.search(pat, combined, re.IGNORECASE):
             return True
-    for pat in _MICROTASK_PATTERNS:
-        if re.search(pat, combined, re.IGNORECASE):
-            return True
+    if _SENIOR_TITLE_RE.search(title_str) and not _FREELANCE_ORDER_MARKER_RE.search(combined):
+        return True
     if _is_micro_usd_budget(budget):
         return True
     return False
@@ -136,7 +185,7 @@ def _truncate(text: str, max_len: int) -> str:
     return cleaned[: max_len - 1].rstrip() + "…"
 
 
-def _fallback_result(title: str, body: str) -> FreelanceAIResult:
+def _fallback_result(title: str, body: str, reason: str = "fallback") -> FreelanceAIResult:
     summary = _clean_plain_text(body, max_len=240) or _clean_plain_text(title, max_len=240)
     return FreelanceAIResult(
         is_junk=False,
@@ -144,6 +193,7 @@ def _fallback_result(title: str, body: str) -> FreelanceAIResult:
         ai_verdict="Ручная оценка",
         summary_ru=summary,
         used_llm=False,
+        fallback_reason=reason,
     )
 
 
@@ -172,8 +222,10 @@ async def analyze_freelance_lead(
     model = (settings.LLM_MODEL or "").strip()
     daily_limit = int(getattr(settings, "LLM_MAX_CALLS_PER_DAY", 150))
 
-    if not (api_key and base_url and model) or not LLM_DAILY_QUOTA.can_consume(daily_limit):
-        return _fallback_result(title, body)
+    if not (api_key and base_url and model):
+        return _fallback_result(title, body, reason="llm_unconfigured")
+    if not LLM_DAILY_QUOTA.can_consume(daily_limit):
+        return _fallback_result(title, body, reason="quota_exhausted")
 
     endpoint = f"{base_url.rstrip('/')}/chat/completions"
     user_content = (
@@ -206,7 +258,7 @@ async def analyze_freelance_lead(
         )
         if resp.status_code != 200:
             logger.warning(f"[fl_ai] LLM HTTP {resp.status_code} for lead '{(title or '')[:60]}'")
-            return _fallback_result(title, body)
+            return _fallback_result(title, body, reason=f"http_{resp.status_code}")
 
         # Consume daily quota strictly after HTTP 200
         LLM_DAILY_QUOTA.consume()
@@ -215,13 +267,13 @@ async def analyze_freelance_lead(
         data = resp.json()
         choices = data.get("choices") or []
         if not choices:
-            return _fallback_result(title, body)
+            return _fallback_result(title, body, reason="empty_choices")
 
         content = (choices[0].get("message") or {}).get("content") or ""
         parsed = _extract_json_object(str(content))
         if not parsed:
             logger.warning(f"[fl_ai] Unparseable JSON from LLM for lead '{(title or '')[:60]}'")
-            return _fallback_result(title, body)
+            return _fallback_result(title, body, reason="invalid_json")
 
         is_junk = bool(parsed.get("is_junk", False))
         ai_solvable = bool(parsed.get("ai_solvable", False))
@@ -244,7 +296,7 @@ async def analyze_freelance_lead(
         )
     except Exception as exc:
         logger.warning(f"[fl_ai] LLM analysis failed: {exc}")
-        return _fallback_result(title, body)
+        return _fallback_result(title, body, reason="exception")
     finally:
         if owns_client:
             await http_client.aclose()

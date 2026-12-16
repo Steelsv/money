@@ -418,3 +418,135 @@ def test_fetch_reddit_freelance_arctic_shift_422_retry_and_for_hire_filter(monke
     assert len(leads) == 1
     assert leads[0]["title"].startswith("[HIRING]")
     assert stats["status"] == "OK (Mirror)"
+
+
+def test_is_obvious_fl_junk_blocks_ads_fulltime_manuscripts_and_passes_ozon():
+    # 1. Native TG ads & infobiz (Settly / ИП в Грузии)
+    assert is_obvious_fl_junk(
+        "Settly — открыть ИП в Грузии под ключ",
+        "Поможем подать декларацию и снизить налог с дохода. erid: 2Vtzqwp",
+        "",
+    ) is True
+    assert is_obvious_fl_junk(
+        "Бесплатный вебинар по нейросетям #реклама",
+        "Используй промокод START и подпишись на канал",
+        "",
+    ) is True
+
+    # 2. Full-time vacancies (Applied AI Engineer в Revolut + Senior title without order markers)
+    assert is_obvious_fl_junk(
+        "Applied AI Engineer в Revolut",
+        "Full-time, relocation to EU/UK/UAE, оформление в штат",
+        "",
+    ) is True
+    assert is_obvious_fl_junk(
+        "Senior Backend Engineer",
+        "Ищем разработчика в команду на полную занятость #вакансия",
+        "",
+    ) is True
+    # Senior with explicit freelance order marker must pass pre-filter
+    assert is_obvious_fl_junk(
+        "Нужен Senior Python разработчик на проект",
+        "Разовая задача: сделать парсер каталога, бюджет 25000 ₽",
+        "25000 ₽",
+    ) is False
+
+    # 3. Literary contests / manuscripts
+    assert is_obvious_fl_junk(
+        "[Свежая рукопись] Конкурс фантастики",
+        "Открыт приём рукописей и синопсисов до конца месяца",
+        "",
+    ) is True
+
+    # 4. Real AI-freelance order (Ozon cards) must pass pre-filter
+    assert is_obvious_fl_junk(
+        "[Свежая съёмка] Карточки для Ozon с ИИ",
+        "Нужно сделать продающие карточки товара для маркетплейса Ozon с использованием нейросетей",
+        "5000 ₽",
+    ) is False
+
+
+def test_tg_lead_fail_closed_on_llm_fallback(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from src.bot import run_fl_radar_cycle
+
+    tg_lead = {
+        "title": "Нужен специалист по автоматизации",
+        "url": "https://t.me/freelancechoice/9991",
+        "url_hash": "hash_tg_fail_1",
+        "source": "tg_freelance",
+        "budget": "По договорённости",
+        "raw_content": "Сделать бота и интеграцию с CRM",
+    }
+    kwork_lead = {
+        "title": "Парсер товаров Kwork",
+        "url": "https://kwork.ru/projects/9992",
+        "url_hash": "hash_kw_fail_2",
+        "source": "kwork",
+        "budget": "3000 ₽",
+        "raw_content": "Собрать каталог товаров в CSV",
+    }
+
+    async def _run(fallback_reason: str):
+        seen_ids: set[str] = set()
+        sent_messages: list[dict] = []
+        scheduled_teasers: list[dict] = []
+
+        async def _fake_tg(client, stats_out=None):
+            return [dict(tg_lead)]
+
+        async def _fake_kwork(client, stats_out=None):
+            return [dict(kwork_lead)]
+
+        async def _fake_reddit(client, stats_out=None):
+            return []
+
+        async def _fake_analyze(title, body, source, budget, client=None):
+            return FreelanceAIResult(
+                is_junk=False,
+                ai_solvable=False,
+                ai_verdict="Ручная оценка",
+                summary_ru=body[:100],
+                used_llm=False,
+                fallback_reason=fallback_reason,
+            )
+
+        async def _fake_send(bot_inst, label="", error_out=None, **kwargs):
+            sent_messages.append({"label": label, **kwargs})
+            return True
+
+        def _fake_schedule(**kwargs):
+            scheduled_teasers.append(kwargs)
+
+        monkeypatch.setattr("src.bot.init_db", AsyncMock())
+        monkeypatch.setattr("src.bot.save_leads_to_db", AsyncMock())
+        monkeypatch.setattr("src.bot.save_sent_hashes", MagicMock())
+        monkeypatch.setattr("src.bot._sync_fl_seen_hashes_to_db", AsyncMock())
+        monkeypatch.setattr("src.bot.fetch_telegram_public_channels", _fake_tg)
+        monkeypatch.setattr("src.bot.fetch_kwork", _fake_kwork)
+        monkeypatch.setattr("src.bot.fetch_reddit_freelance", _fake_reddit)
+        monkeypatch.setattr("src.bot.analyze_freelance_lead", _fake_analyze)
+        monkeypatch.setattr("src.bot._send_message_with_retry", _fake_send)
+        monkeypatch.setattr("src.bot.schedule_public_teaser", _fake_schedule)
+        monkeypatch.setattr(settings, "VIP_CHANNEL_ID", "-100111222333")
+        monkeypatch.setattr(settings, "PUBLIC_CHANNEL_ID", "-100444555666")
+
+        sent_count = await run_fl_radar_cycle(seen_ids=seen_ids, silent=False, bot_instance=MagicMock())
+        return sent_count, seen_ids, sent_messages, scheduled_teasers
+
+    # Case 1: LLM HTTP error -> TG blocked & marked seen; Kwork still published
+    sent_count, seen_ids, sent_msgs, teasers = asyncio.run(_run("http_500"))
+    assert sent_count == 1
+    assert len(sent_msgs) == 1
+    assert "hash_kw_" in sent_msgs[0]["label"]
+    assert len(teasers) == 1
+    assert teasers[0]["lead"]["url_hash"] == "hash_kw_fail_2"
+    assert "hash_tg_fail_1" in seen_ids
+    assert "hash_kw_fail_2" in seen_ids
+
+    # Case 2: Quota exhausted -> TG blocked and NOT marked seen (can be retried later)
+    sent_count2, seen_ids2, sent_msgs2, _ = asyncio.run(_run("quota_exhausted"))
+    assert sent_count2 == 1
+    assert len(sent_msgs2) == 1
+    assert "hash_tg_fail_1" not in seen_ids2
+    assert "hash_kw_fail_2" in seen_ids2

@@ -817,6 +817,11 @@ async def _sync_fl_seen_hashes_to_db(seen_ids: Set[str]) -> None:
         logger.warning(f"[fl_radar] Failed to save fl_seen_hashes to DB: {exc}")
 
 
+def _is_tg_freelance_source(source: str) -> bool:
+    src = (source or "").strip().lower()
+    return src == "tg_freelance" or "telegram" in src or src.startswith("tg_")
+
+
 async def run_fl_radar_cycle(
     seen_ids: Set[str],
     silent: bool = False,
@@ -943,6 +948,17 @@ async def run_fl_radar_cycle(
                 junk_count += 1
                 logger.info(
                     f"[fl_radar] Filtered junk lead {url_hash[:8]} ({lead.get('source')}): "
+                    f"{str(lead.get('title') or '')[:60]}"
+                )
+                continue
+
+            if _is_tg_freelance_source(str(lead.get("source") or "")) and not ai_result.used_llm:
+                reason = ai_result.fallback_reason or ai_result.ai_verdict or "llm_fallback"
+                if reason != "quota_exhausted":
+                    seen_ids.add(url_hash)
+                    junk_count += 1
+                logger.info(
+                    f"[fl_radar] Skipped TG lead {url_hash[:8]} (fail-closed: {reason}): "
                     f"{str(lead.get('title') or '')[:60]}"
                 )
                 continue
