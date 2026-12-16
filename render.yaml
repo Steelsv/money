@@ -58,4 +58,4 @@ services:
       - key: LLM_MODEL
         sync: false
       - key: LLM_MAX_CALLS_PER_DAY
-        value: "150"
+        value: "95"

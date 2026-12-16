@@ -92,7 +92,7 @@ class LLMDailyQuota:
 
 LLM_DAILY_QUOTA = LLMDailyQuota()
 
-GROQ_MIN_INTERVAL_SEC = 1.5
+GROQ_MIN_INTERVAL_SEC = 6.2
 _GROQ_RATE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
     weakref.WeakKeyDictionary()
 )
