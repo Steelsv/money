@@ -55,6 +55,17 @@ _MICROTASK_PATTERNS: Sequence[str] = (
     r"(?<!\d)\$\s*(?:[1-9]|1[0-4])(?:\.00)?\b(?!\s*(?:[0-9,]|[kK]|/h|/hr|\s*per\s+hour|\s*[-–—]\s*\$?\s*(?:1[5-9]|[2-9]\d|\d{3,})))",
 )
 
+_FOR_HIRE_PATTERNS: Sequence[str] = (
+    r"\[\s*for\s*[-_]?\s*hire\s*\]",
+    r"\[\s*offer\s*\]",
+    r"\[\s*forhire\s*\]",
+    r"\bavailable\s+for\s+(?:work|hire|freelance)\b",
+    r"\bi\s*(?:am|['’]?m)\s+available\s+for\b",
+    r"\bhire\s+me\b",
+)
+
+_CLIENT_TAG_RE = re.compile(r"\[\s*(?:hiring|task)\s*\]", re.IGNORECASE)
+
 
 @dataclass
 class FreelanceAIResult:
@@ -99,8 +110,14 @@ def _is_micro_usd_budget(budget: str) -> bool:
 
 
 def is_obvious_fl_junk(title: str, body: str, budget: str = "") -> bool:
-    """Deterministic zero-cost pre-filter blocking account verification, KYC, and <$15 microtasks."""
-    combined = f"{title or ''}\n{body or ''}\n{budget or ''}".lower()
+    """Deterministic zero-cost pre-filter blocking [FOR HIRE], account verification, KYC, and <$15 microtasks."""
+    title_str = title or ""
+    if not _CLIENT_TAG_RE.search(title_str):
+        for_hire_target = f"{title_str}\n{(body or '')[:400]}"
+        for pat in _FOR_HIRE_PATTERNS:
+            if re.search(pat, for_hire_target, re.IGNORECASE):
+                return True
+    combined = f"{title_str}\n{body or ''}\n{budget or ''}".lower()
     for pat in _ACCOUNT_VERIFY_PATTERNS:
         if re.search(pat, combined, re.IGNORECASE):
             return True

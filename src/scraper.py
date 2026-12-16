@@ -120,6 +120,7 @@ REDDIT_FOR_HIRE_PATTERNS = (
     r"\bi\s+am\s+available\s+for\b",
     r"\bi['’]?m\s+available\s+for\b",
     r"\bavailable\s+for\s+freelance\b",
+    r"\bavailable\s+for\s+work\b",
     r"\bhire\s+me\b",
 )
 REDDIT_HIRING_INTENT_PATTERNS = (
@@ -1431,8 +1432,8 @@ async def fetch_reddit_freelance(
     mirror_error: Optional[str] = None
     after_ts = int(time.time()) - 7 * 86400
     for idx, sub_clean in enumerate(subs):
-        if idx > 0 and len(subs) > 2:
-            await asyncio.sleep(0.8)
+        if idx > 0:
+            await asyncio.sleep(2.5)
         url = (
             f"https://arctic-shift.photon-reddit.com/api/posts/search"
             f"?subreddit={sub_clean}&limit=15&sort=desc&after={after_ts}"
@@ -1444,8 +1445,10 @@ async def fetch_reddit_freelance(
                 timeout=15.0,
                 follow_redirects=True,
             )
-            if resp.status_code == 422:
-                await asyncio.sleep(1.5)
+            for retry_delay in (3.5, 6.0):
+                if resp.status_code != 422:
+                    break
+                await asyncio.sleep(retry_delay)
                 resp = await client.get(
                     url,
                     headers={"User-Agent": user_agent},

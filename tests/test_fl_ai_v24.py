@@ -355,3 +355,66 @@ def test_admin_panel_strict_acl_and_fl_ai_status_line(monkeypatch):
             set_vacancy_storage(None)
 
     asyncio.run(_run())
+
+
+def test_is_obvious_fl_junk_blocks_for_hire_but_keeps_hiring():
+    assert is_obvious_fl_junk("[FOR HIRE] Python & Telegram bot developer", "Available for work", "$25/hr") is True
+    assert is_obvious_fl_junk("[For Hire] Fullstack dev", "5 years experience", "") is True
+    assert is_obvious_fl_junk("[OFFER] I will build your automation script", "Fast delivery", "$30") is True
+    assert is_obvious_fl_junk("Senior Python Developer available for work", "DM me", "") is True
+
+    assert is_obvious_fl_junk("[HIRING] Need Python bot developer", "Must be available for work this week", "$200") is False
+    assert is_obvious_fl_junk("[TASK] Scrape 500 product pages", "Need clean CSV output", "$60") is False
+
+
+def test_fetch_reddit_freelance_arctic_shift_422_retry_and_for_hire_filter(monkeypatch):
+    from src.scraper import fetch_reddit_freelance
+
+    calls = {"count": 0, "sleeps": []}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert "arctic-shift.photon-reddit.com/api/posts/search" in str(request.url)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(422, json={"data": None, "error": "Timeout. Maybe slow down a bit"})
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "title": "[FOR HIRE] Python automation dev available for work",
+                        "selftext": "Hire me for scraping and bots",
+                        "subreddit": "DoneDirtCheap",
+                        "permalink": "/r/DoneDirtCheap/comments/abc1/for_hire/",
+                        "author": "dev1",
+                    },
+                    {
+                        "title": "[HIRING] Need Python Telegram scraper ($100)",
+                        "selftext": "Looking for someone to build an aiogram + playwright parser",
+                        "subreddit": "DoneDirtCheap",
+                        "permalink": "/r/DoneDirtCheap/comments/abc2/hiring/",
+                        "author": "client1",
+                    },
+                ]
+            },
+        )
+
+    async def _fake_sleep(sec: float) -> None:
+        calls["sleeps"].append(sec)
+
+    async def _run():
+        monkeypatch.setattr(settings, "REDDIT_CLIENT_ID", "")
+        monkeypatch.setattr(settings, "REDDIT_CLIENT_SECRET", "")
+        monkeypatch.setattr("src.scraper.asyncio.sleep", _fake_sleep)
+        stats: dict = {}
+        transport = httpx.MockTransport(_handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            leads = await fetch_reddit_freelance(client, subreddits=["DoneDirtCheap"], stats_out=stats)
+        return leads, stats
+
+    leads, stats = asyncio.run(_run())
+    assert calls["count"] == 2
+    assert calls["sleeps"] == [3.5]
+    assert len(leads) == 1
+    assert leads[0]["title"].startswith("[HIRING]")
+    assert stats["status"] == "OK (Mirror)"

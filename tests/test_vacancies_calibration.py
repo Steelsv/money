@@ -324,3 +324,17 @@ def test_habr_title_cleaned_and_dm_badge_honest():
     vac.has_calls = True
     dm_calls = build_vacancy_dm_text(vac, expanded=True)
     assert "чисто (риск 0/100) · возможны звонки" in dm_calls
+
+
+def test_support_chat_new_triggers():
+    titles = [
+        "Специалист службы поддержки (удалённо)",
+        "Поддержка пользователей в онлайн-сервисе",
+        "Поддержка клиентов онлайн",
+        "Консультант в чат интернет-магазина",
+        "Менеджер чата (без звонков)",
+        "Чат-поддержка клиентов",
+    ]
+    for title in titles:
+        cats = detect_vacancy_categories(title, "Удалённая работа, ответы в текстовом чате.")
+        assert "support_chat" in cats, f"Expected support_chat for: {title}, got {cats}"
