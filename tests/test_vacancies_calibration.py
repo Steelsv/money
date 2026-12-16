@@ -338,3 +338,74 @@ def test_support_chat_new_triggers():
     for title in titles:
         cats = detect_vacancy_categories(title, "Удалённая работа, ответы в текстовом чате.")
         assert "support_chat" in cats, f"Expected support_chat for: {title}, got {cats}"
+
+
+def test_voice_antifraud_patterns_and_negations():
+    from src.vacancies.antifraud import analyze_vacancy_heuristics
+    from src.vacancies.models import NormalizedVacancy, compute_vacancy_content_hash
+
+    def _make_vac(title: str, desc: str) -> NormalizedVacancy:
+        return NormalizedVacancy(
+            source="habr",
+            external_id="test_1",
+            content_hash=compute_vacancy_content_hash("Acme", title, desc),
+            title=title,
+            employer_name="Acme",
+            salary_from=50000,
+            salary_to=70000,
+            currency="RUR",
+            city_or_region="РФ",
+            url="https://example.com/1",
+            description_clean=desc,
+            categories=["support_chat"],
+            work_format_ids=["REMOTE"],
+        )
+
+    # 1. Hidden voice/calls -> has_calls=True
+    v_confirm = _make_vac(
+        "Оператор чата",
+        "Работа удалённо: обработка и подтверждение заявок, тёплая база, IP-телефония.",
+    )
+    a_confirm = analyze_vacancy_heuristics(v_confirm)
+    assert a_confirm.has_calls is True
+
+    v_headset = _make_vac(
+        "Специалист поддержки",
+        "Для работы потребуется стабильный интернет, гарнитура и микрофон, входящая линия.",
+    )
+    a_headset = analyze_vacancy_heuristics(v_headset)
+    assert a_headset.has_calls is True
+
+    # 2. High-risk disguised niche (БФЛ / банкротство физлиц) without "только чат" -> suspect
+    v_bfl = _make_vac(
+        "Менеджер без продаж",
+        "Работа с клиентами по направлению банкротство физических лиц и списание долгов.",
+    )
+    a_bfl = analyze_vacancy_heuristics(v_bfl)
+    assert a_bfl.bait_verdict in ("suspect", "rejected")
+    assert "high_risk_disguised_sales_niche" in a_bfl.bait_reasons
+
+    # 3. Explicit negation -> clean, has_calls=False
+    v_chat = _make_vac(
+        "Оператор чата",
+        "Только чат, без звонков и обзвона клиентов, без продаж, сменный график.",
+    )
+    a_chat = analyze_vacancy_heuristics(v_chat)
+    assert a_chat.has_calls is False
+    assert a_chat.bait_verdict == "clean"
+
+
+def test_content_hash_geo_vs_semantic_parens():
+    from src.vacancies.models import compute_vacancy_content_hash
+
+    desc = "Консультирование клиентов в текстовом чате, удалённо."
+    h_msk = compute_vacancy_content_hash("Acme", "Оператор чата (Москва)", desc)
+    h_spb = compute_vacancy_content_hash("Acme", "Оператор чата (Санкт-Петербург)", desc)
+    assert h_msk == h_spb
+
+    h_night = compute_vacancy_content_hash("Acme", "Оператор чата (ночная смена)", desc)
+    h_day = compute_vacancy_content_hash("Acme", "Оператор чата (дневная смена)", desc)
+    assert h_night != h_day
+
+    h_lang = compute_vacancy_content_hash("Acme", "Оператор чата (английский язык)", desc)
+    assert h_lang != h_msk

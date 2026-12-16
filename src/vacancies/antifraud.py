@@ -180,7 +180,8 @@ _WORD_RE = re.compile(r"[a-zа-я0-9-]+")
 _NEGATION_RE = re.compile(
     r"\b("
     r"без|не|нет|отсутств\w*|никаких|исключен\w*|"
-    r"исключительно\s+в\s+чат\w*|"
+    r"исключительно\s+в\s+(?:чат\w*|переписк\w*)|"
+    r"только\s+(?:в\s+)?(?:чат\w*|переписк\w*)|"
     r"не\s+нужно|не\s+требуется|не\s+предусмотрен\w*|не\s+входит"
     r")\b"
 )
@@ -188,6 +189,7 @@ _NEGATION_RE = re.compile(
 _EXPLICIT_NO_CALLS_OR_SALES_RE = re.compile(
     r"\b("
     r"без\s+(?:исходящих\s+|входящих\s+|холодных\s+)?звонков|"
+    r"без\s+обзвон\w*|без\s+голос\w*|не\s+нужно\s+звонить|"
     r"без\s+(?:активных\s+|холодных\s+)?продаж|"
     r"только\s+(?:в\s+)?чат\w*|"
     r"только\s+(?:в\s+)?переписк\w*|"
@@ -238,27 +240,49 @@ _SCAM_PATTERNS: Sequence[str] = (
 )
 
 _CALLS_PATTERNS: Sequence[str] = (
-    r"\bисходящ\w+\s+звонк\w*",
-    r"\bвходящ\w+\s+звонк\w*",
+    r"\bисходящ\w+\s+(?:звонк\w*|лини\w*)",
+    r"\bвходящ\w+\s+(?:звонк\w*|лини\w*)",
     r"\bприем\w*\s+звонк\w*",
     r"\bобзвон\w*",
+    r"\bподтвержден\w*\s+заявок",
+    r"\bсозвон\w*\s+с\s+клиент\w*",
     r"\bколл[-\s]?центр\w*",
     r"\bcall[-\s]?центр\w*",
     r"\bcall[-\s]?center\b",
     r"\bip[-\s]?телефони\w*",
     r"\bтелефони\w+",
-    r"\bгарнитур\w+\s+с\s+микрофон\w*",
+    r"\bгарнитур\w*",
+    r"\bмикрофон\w*",
     r"\bтихое\s+(?:помещение|место)\s+для\s+(?:работы|звонков)",
     r"\bконсультирование\s+по\s+телефону",
     r"\bгоряч\w+\s+лини\w*",
     r"\bвидео[-\s]?аудиосвяз\w*",
     r"\bаудиосвяз\w*",
-    r"\bголосов\w+\s+(?:связ\w*|звонк\w*|консульт\w*)",
+    r"\bголосов\w+\s+(?:связ\w*|звонк\w*|консульт\w*|поддержк\w*|лини\w*|общен\w*)",
     r"\bтелефонн\w+\s+(?:переговор\w*|продаж\w*|консульт\w*)",
+    r"\bконтакт[-\s]?центр\w*",
     r"\bконтактн\w+\s+центр\w*",
-    r"\bт[её]пл\w+\s+звонк\w*",
+    r"\bт[её]пл\w+\s+(?:баз\w*|звонк\w*|лини\w*)",
+    r"\bхолодн\w+\s+(?:баз\w*|звонк\w*|обзвон\w*)",
     r"\bисходящ\w+[,\s]+т[её]пл\w+\s+звонк\w*",
+    r"\bтелемаркетинг\w*",
     r"\bоператор\w*\s+(?:кц|контакт[-\s]?центра|колл[-\s]?центра)",
+)
+
+_HIGH_RISK_DISGUISED_SALES_PATTERNS: Sequence[str] = (
+    r"\bбанкротств\w*\s+физ\w*",
+    r"\bбанкротств\w*",
+    r"\bбфл\b",
+    r"\bсписани\w*\s+долг\w*",
+    r"\bмфо\b",
+    r"\bмикрозайм\w*",
+    r"\bподбор\w*\s+недвижимост\w*",
+    r"\bдожим\w*\s+заявок",
+)
+
+_ONLY_CHAT_MARKER_RE = re.compile(
+    r"\b(?:только\s+(?:в\s+)?чат\w*|только\s+(?:в\s+)?переписк\w*|"
+    r"строго\s+в\s+(?:чат\w*|переписк\w*)|исключительно\s+в\s+(?:чат\w*|переписк\w*))\b"
 )
 
 _SALES_PATTERNS: Sequence[str] = (
@@ -317,6 +341,10 @@ _LLM_SYSTEM_PROMPT = (
     "Ты эксперт по проверке русскоязычных удалённых вакансий на скрытый развод "
     "(bait-and-switch: обещан чат/удалёнка, но по факту требуются звонки, активные продажи, "
     "курьерская доставка, выезды, офис или скам), а также оценке пригодности для новичков. "
+    "Важно: любую роль с голосовой связью, входящими/исходящими звонками, тёплым или холодным "
+    "обзвоном, подтверждением заявок по телефону, гарнитурой/IP-телефонией или продажами/дожимом "
+    "клиентов обязательно помечай как requires_voice_calls=true / requires_sales=true и "
+    "is_bait_and_switch=true (если в заголовке обещан чат или работа без продаж). "
     "Ответь СТРОГО валидным JSON без пояснений вне JSON со следующими полями:\n"
     '{"is_real_remote": bool, "requires_voice_calls": bool, "requires_sales": bool, '
     '"is_courier_or_field": bool, "is_bait_and_switch": bool, "short_reason": "кратко до 80 символов", '
@@ -495,6 +523,14 @@ def analyze_vacancy_heuristics(
     ):
         score += 30
         reasons.append("salary_anomaly_bait")
+
+    # High-risk niches often disguised as "manager without sales"
+    if (
+        find_affirmative_matches(combined_norm, _HIGH_RISK_DISGUISED_SALES_PATTERNS)
+        and not _ONLY_CHAT_MARKER_RE.search(combined_norm)
+    ):
+        score += 30
+        reasons.append("high_risk_disguised_sales_niche")
 
     # Vague messenger recruitment
     if len(vacancy.description_clean or "") < 220 and _VAGUE_MESSENGER_RE.search(combined_norm):

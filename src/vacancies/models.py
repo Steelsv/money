@@ -67,7 +67,17 @@ def _normalize_hash_part(text: Optional[str]) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-_TRAILING_GEO_PARENS_RE = re.compile(r"\s*\([^)]{2,40}\)\s*$")
+_GEO_OR_FORMAT_TOKEN = (
+    r"москва|санкт[-\s]?петербург|спб|екатеринбург|казань|новосибирск|пермь|"
+    r"нижний\s+новгород|самара|ростов[-\s]?на[-\s]?дону|краснодар|воронеж|уфа|"
+    r"челябинск|омск|красноярск|волгоград|тюмень|саратов|иркутск|владивосток|"
+    r"калининград|сочи|минск|астана|алматы|рф|россия|рб|беларусь|казахстан|"
+    r"снг|удалённо|удаленно|удаленка|удалёнка|remote|гибрид|офис|вся\s+россия"
+)
+_TRAILING_GEO_PARENS_RE = re.compile(
+    rf"\s*\(\s*(?:{_GEO_OR_FORMAT_TOKEN})(?:\s*[,/|]\s*(?:{_GEO_OR_FORMAT_TOKEN}))*\s*\)\s*$",
+    re.IGNORECASE,
+)
 
 
 def compute_vacancy_content_hash(

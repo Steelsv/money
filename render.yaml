@@ -27,3 +27,35 @@ services:
         value: "250"
       - key: STARS_PRICE_CSV
         value: "100"
+      - key: ENABLE_BACKGROUND_RADAR
+        value: "true"
+      - key: FL_RADAR_INTERVAL_SECONDS
+        value: "180"
+      - key: TG_ORDER_CHANNELS
+        sync: false
+      - key: PUBLIC_DELAY_SEC
+        value: "1200"
+      - key: CUSTOM_EMOJI_ENABLED
+        value: "false"
+      - key: VACANCY_MODULE_ENABLED
+        value: "false"
+      - key: DATABASE_URL
+        sync: false
+      - key: VACANCY_POLL_INTERVAL_SECONDS
+        value: "900"
+      - key: HH_USER_AGENT
+        value: "LeadRadarBot/1.0 (contact@example.com)"
+      - key: HH_ACCESS_TOKEN
+        sync: false
+      - key: VACANCY_TG_CHANNELS
+        sync: false
+      - key: VACANCY_CHANNEL_ID
+        sync: false
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_BASE_URL
+        sync: false
+      - key: LLM_MODEL
+        sync: false
+      - key: LLM_MAX_CALLS_PER_DAY
+        value: "150"

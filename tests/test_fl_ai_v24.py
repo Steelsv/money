@@ -736,3 +736,46 @@ def test_persistent_pending_teasers_and_seen_source(monkeypatch):
 
     asyncio.run(_run())
     LLM_DAILY_QUOTA.reset()
+
+
+def test_contextual_pre_filter_preserves_real_orders_and_blocks_ads():
+    # Real order mentioning promo codes & webinar must NOT be blocked pre-LLM
+    assert (
+        is_obvious_fl_junk(
+            "Нужен телеграм-бот с промокодами для вебинара",
+            "Требуется разработать бота выдачи промокодов участникам вебинара, бюджет 15 000 р.",
+            "15000 ₽",
+        )
+        is False
+    )
+
+    # Pure ad/infobiz without commercial order markers MUST be blocked pre-LLM
+    assert (
+        is_obvious_fl_junk(
+            "Приглашаем на бесплатный вебинар",
+            "Успейте зарегистрироваться и открыть ИП под ключ со скидкой!",
+            "",
+        )
+        is True
+    )
+
+
+def test_fl_payments_recorded_in_storage():
+    storage = InMemoryVacancyStorage()
+
+    async def _run():
+        await storage.init()
+        await storage.record_fl_payment(
+            user_id=123456,
+            payload="sub_vip_30d",
+            amount=250,
+            currency="XTR",
+            status="completed",
+        )
+        assert len(storage._fl_payments) == 1
+        assert storage._fl_payments[0]["user_id"] == 123456
+        assert storage._fl_payments[0]["payload"] == "sub_vip_30d"
+        assert storage._fl_payments[0]["amount"] == 250
+        assert storage._fl_payments[0]["currency"] == "XTR"
+
+    asyncio.run(_run())

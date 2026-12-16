@@ -167,3 +167,14 @@ CREATE TABLE IF NOT EXISTS llm_daily_usage (
     day_utc DATE PRIMARY KEY,
     calls_count INT NOT NULL DEFAULT 0
 );
+
+-- Persistent Telegram Stars payments log
+CREATE TABLE IF NOT EXISTS fl_payments (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    payload TEXT,
+    amount INT NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'XTR',
+    status TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

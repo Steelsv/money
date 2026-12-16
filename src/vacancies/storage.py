@@ -251,6 +251,14 @@ class VacancyStorage(Protocol):
     async def mark_pending_teaser_failed(self, teaser_id: int, max_attempts: int = 3) -> int: ...
     async def get_llm_daily_usage(self, day_utc: date) -> int: ...
     async def increment_llm_daily_usage(self, day_utc: date) -> int: ...
+    async def record_fl_payment(
+        self,
+        user_id: int,
+        payload: Optional[str],
+        amount: int,
+        currency: str = "XTR",
+        status: str = "completed",
+    ) -> None: ...
 
 
 class PostgresVacancyStorage:
@@ -1293,6 +1301,27 @@ class PostgresVacancyStorage:
         )
         return int(row["calls_count"]) if row else 1
 
+    async def record_fl_payment(
+        self,
+        user_id: int,
+        payload: Optional[str],
+        amount: int,
+        currency: str = "XTR",
+        status: str = "completed",
+    ) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            INSERT INTO fl_payments (user_id, payload, amount, currency, status)
+            VALUES ($1, $2, $3, $4, $5)
+            """,
+            int(user_id),
+            str(payload) if payload is not None else None,
+            int(amount),
+            str(currency or "XTR"),
+            str(status or "completed"),
+        )
+
 
 class InMemoryVacancyStorage:
     """In-memory implementation of VacancyStorage for fast, isolated unit tests."""
@@ -1317,6 +1346,7 @@ class InMemoryVacancyStorage:
         self._pending_teasers: List[PendingTeaser] = []
         self._next_teaser_id: int = 1
         self._llm_daily_usage: Dict[date, int] = {}
+        self._fl_payments: List[Dict[str, Any]] = []
 
     async def init(self) -> None:
         self._settings.setdefault("registration_mode", "invite_only")
@@ -1859,6 +1889,26 @@ class InMemoryVacancyStorage:
         next_val = int(self._llm_daily_usage.get(day_utc, 0)) + 1
         self._llm_daily_usage[day_utc] = next_val
         return next_val
+
+    async def record_fl_payment(
+        self,
+        user_id: int,
+        payload: Optional[str],
+        amount: int,
+        currency: str = "XTR",
+        status: str = "completed",
+    ) -> None:
+        self._fl_payments.append(
+            {
+                "id": len(self._fl_payments) + 1,
+                "user_id": int(user_id),
+                "payload": str(payload) if payload is not None else None,
+                "amount": int(amount),
+                "currency": str(currency or "XTR"),
+                "status": str(status or "completed"),
+                "created_at": datetime.now(timezone.utc),
+            }
+        )
 
 
 _VACANCY_STORAGE: Optional[VacancyStorage] = None

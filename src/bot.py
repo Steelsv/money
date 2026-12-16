@@ -135,9 +135,15 @@ def get_main_menu_keyboard(lang: str = "ru") -> InlineKeyboardMarkup:
 
 # ---------------- DB Helpers ----------------
 async def record_payment(
-    user_id: int, charge_id: str, payment_type: str, amount: int, days_valid: Optional[int] = None
+    user_id: int,
+    charge_id: str,
+    payment_type: str,
+    amount: int,
+    days_valid: Optional[int] = None,
+    currency: str = "XTR",
+    status: str = "completed",
 ):
-    """Save successful payment into SQLite (safe on cold-start ephemeral DB)."""
+    """Save successful payment into SQLite and Postgres (when configured)."""
     await init_db()
     expires_at = None
     if days_valid:
@@ -155,6 +161,19 @@ async def record_payment(
         await conn.commit()
     finally:
         await conn.close()
+
+    v_storage = get_vacancy_storage()
+    if v_storage is not None:
+        try:
+            await v_storage.record_fl_payment(
+                user_id=user_id,
+                payload=payment_type,
+                amount=amount,
+                currency=currency,
+                status=status,
+            )
+        except Exception as exc:
+            logger.warning(f"[payments] Failed to persist fl_payment in Postgres: {exc}")
 
 
 async def get_lead_by_id(lead_id: int):
@@ -643,7 +662,7 @@ async def process_successful_payment(message: Message):
         await message.answer(err_msg, parse_mode=ParseMode.HTML)
         return
 
-    # Record in SQLite
+    # Record in SQLite + Postgres
     days = 30 if ("sub" in payload or "test" in payload) else None
     await record_payment(
         user_id=user_id,
@@ -651,6 +670,8 @@ async def process_successful_payment(message: Message):
         payment_type=payload,
         amount=amount,
         days_valid=days,
+        currency=currency,
+        status="completed",
     )
 
     # 1. Audit log strictly to ADMIN_LOG_CHAT_ID (or ADMIN_USER_ID DM), NEVER VIP/PUBLIC channels
