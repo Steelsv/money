@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import html
 import logging
 import time
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Set
 
 from aiogram import Bot
 from aiogram.enums import ParseMode
@@ -289,6 +289,57 @@ def build_vacancy_channel_keyboard(url: str) -> Optional[InlineKeyboardMarkup]:
     return builder.as_markup()
 
 
+def build_limit_upsell_text(free_daily_limit: int, pro_price_xtr: int, pro_days: int) -> str:
+    """Compact Unicode-only notice sent at most once per UTC day when free DM quota is reached."""
+    return (
+        f"{ico('star', use_custom=False)} <b>Дневной лимит ({int(free_daily_limit)}) исчерпан</b>\n\n"
+        f"Появились ещё подходящие удалённые вакансии, но на тарифе Free доставка ограничена "
+        f"до {int(free_daily_limit)} в сутки.\n"
+        f"Оформите <b>Pro</b> на {int(pro_days)} дн. за <b>{int(pro_price_xtr)} Stars</b> — безлимит и мгновенная доставка."
+    )
+
+
+def build_limit_upsell_keyboard(pro_price_xtr: int) -> InlineKeyboardMarkup:
+    """Inline button routing straight to the Stars checkout callback."""
+    from src.vacancies.router import VacSettingsCB
+
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        btn(
+            f"Оформить Pro · {int(pro_price_xtr)} Stars",
+            "star",
+            use_custom=False,
+            callback_data=VacSettingsCB(action="buy_pro").pack(),
+        )
+    )
+    return builder.as_markup()
+
+
+def build_daily_digest_text(vacancies: List[NormalizedVacancy]) -> str:
+    """Format daily top-5 verified clean vacancies digest in strict Unicode style (no <tg-emoji>)."""
+    lines: List[str] = [
+        f"{ico('fire', use_custom=False)} <b>Топ вакансий за 24 часа</b>",
+        "",
+    ]
+    for idx, vac in enumerate(vacancies[:5], start=1):
+        cleaned_title = strip_leading_emojis(vac.title or "") or "Удалённая вакансия"
+        if len(cleaned_title) > 72:
+            cleaned_title = cleaned_title[:69].rstrip() + "..."
+        safe_title = html.escape(cleaned_title)
+        sal = _format_dm_salary(vac)
+        score = int(vac.quality_score or 0)
+        url = html.escape(vac.url or "", quote=True)
+        if url:
+            lines.append(
+                f"{idx}. <a href=\"{url}\">{safe_title}</a> · {sal} · {score}/100"
+            )
+        else:
+            lines.append(f"{idx}. <b>{safe_title}</b> · {sal} · {score}/100")
+    lines.append("")
+    lines.append(f"{ico('settings', use_custom=False)} Настройка дайджеста и фильтров: /jobs")
+    return strip_custom_emoji_html("\n".join(lines))
+
+
 def _is_unlimited_vacancy_user(
     *,
     user_id: int,
@@ -358,6 +409,8 @@ async def dispatch_pending_deliveries(
         except Exception:
             preapproved_usernames = set()
     sent_today_cache: Dict[int, int] = {}
+    today_utc = current_utc.date()
+    limit_notified_users: Set[int] = set()
 
     last_global_sent: Optional[float] = None
     last_user_sent: Dict[int, float] = {}
@@ -389,7 +442,38 @@ async def dispatch_pending_deliveries(
                         item.user_id, now_utc=current_utc
                     )
                 if sent_today_cache[item.user_id] >= effective_free_limit:
+                    if hasattr(storage, "mark_delivery_skipped_limit"):
+                        await storage.mark_delivery_skipped_limit(item.delivery_id)
                     stats["limit_deferred"] += 1
+                    already_notified = (
+                        item.user_id in limit_notified_users
+                        or item.user_last_limit_notice_day == today_utc
+                    )
+                    if not already_notified:
+                        limit_notified_users.add(item.user_id)
+                        pro_price = int(getattr(settings, "VACANCY_PRO_PRICE_XTR", 100))
+                        pro_days = int(getattr(settings, "VACANCY_PRO_DAYS", 30))
+                        upsell_text = build_limit_upsell_text(
+                            effective_free_limit, pro_price, pro_days
+                        )
+                        upsell_kb = build_limit_upsell_keyboard(pro_price)
+                        try:
+                            await safe_send_message(
+                                bot,
+                                chat_id=item.user_id,
+                                text=upsell_text,
+                                reply_markup=upsell_kb,
+                                parse_mode=ParseMode.HTML,
+                                disable_web_page_preview=True,
+                            )
+                            if hasattr(storage, "mark_user_limit_notice_day"):
+                                await storage.mark_user_limit_notice_day(item.user_id, today_utc)
+                        except TelegramForbiddenError:
+                            await storage.update_user_settings(item.user_id, is_active=False)
+                        except Exception as upsell_exc:
+                            logger.warning(
+                                f"[vacancies] Failed to send limit upsell to {item.user_id}: {upsell_exc}"
+                            )
                     continue
 
         # Enforce global and per-user rate limits

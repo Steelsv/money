@@ -522,12 +522,13 @@ def test_jobs_grid_menus_and_blockquote_summary():
     assert "</blockquote>" in summary
 
     kb = _build_settings_main_keyboard(user)
-    assert len(kb.inline_keyboard) == 7
-    assert [len(row) for row in kb.inline_keyboard] == [2, 2, 2, 1, 1, 1, 1]
+    assert len(kb.inline_keyboard) == 8
+    assert [len(row) for row in kb.inline_keyboard] == [2, 2, 2, 1, 1, 1, 1, 1]
     assert kb.inline_keyboard[3][0].text == "⌕ Свежие подходящие"
     assert kb.inline_keyboard[4][0].text == "⏸ Пауза рассылки"
-    assert kb.inline_keyboard[5][0].text == "★ Подписка / Тариф"
-    assert kb.inline_keyboard[6][0].text == "↻ Сбросить к дефолту"
+    assert kb.inline_keyboard[5][0].text == "◆ Дайджест (18:00 МСК): Вкл"
+    assert kb.inline_keyboard[6][0].text == "★ Подписка / Тариф"
+    assert kb.inline_keyboard[7][0].text == "↻ Сбросить к дефолту"
 
     _, cats_kb = _build_categories_menu(uf)
     assert all(len(row) <= 2 for row in cats_kb.inline_keyboard[:-1])

@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS vac_users (
     plan TEXT NOT NULL DEFAULT 'free',
     plan_expires_at TIMESTAMPTZ,
     admin_notified BOOLEAN NOT NULL DEFAULT FALSE,
+    last_limit_notice_day DATE,
+    digest_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    last_digest_day DATE,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -196,3 +199,8 @@ CREATE TABLE IF NOT EXISTS fl_payments (
     status TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Idempotent v3.2 user columns (limit upsell throttle + daily digest)
+ALTER TABLE vac_users ADD COLUMN IF NOT EXISTS last_limit_notice_day DATE;
+ALTER TABLE vac_users ADD COLUMN IF NOT EXISTS digest_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE vac_users ADD COLUMN IF NOT EXISTS last_digest_day DATE;

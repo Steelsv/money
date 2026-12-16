@@ -42,6 +42,9 @@ class VacUser:
     plan: str = "free"
     plan_expires_at: Optional[datetime] = None
     admin_notified: bool = False
+    last_limit_notice_day: Optional[date] = None
+    digest_enabled: bool = True
+    last_digest_day: Optional[date] = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -140,6 +143,7 @@ class PendingDelivery:
     user_plan_expires_at: Optional[datetime] = None
     user_role: str = "user"
     user_username: Optional[str] = None
+    user_last_limit_notice_day: Optional[date] = None
 
 
 class VacancyStorage(Protocol):
@@ -214,6 +218,7 @@ class VacancyStorage(Protocol):
         tz_offset_hours: Optional[int] = None,
         quiet_start_hour: Any = _UNSET,
         quiet_end_hour: Any = _UNSET,
+        digest_enabled: Optional[bool] = None,
     ) -> Optional[VacUser]: ...
     async def list_active_approved_users_with_filters(self) -> List[Tuple[VacUser, VacUserFilter]]: ...
     async def save_vacancies_returning(
@@ -225,6 +230,15 @@ class VacancyStorage(Protocol):
     async def fetch_pending_deliveries(self, limit: int = 50) -> List[PendingDelivery]: ...
     async def mark_delivery_sent(self, delivery_id: int) -> None: ...
     async def mark_delivery_failed(self, delivery_id: int, error_text: str) -> None: ...
+    async def mark_delivery_skipped_limit(self, delivery_id: int) -> None: ...
+    async def mark_user_limit_notice_day(self, telegram_id: int, day_utc: date) -> None: ...
+    async def mark_user_digest_day(self, telegram_id: int, day_utc: date) -> None: ...
+    async def list_recent_verified_clean_vacancies(
+        self,
+        hours: int = 24,
+        limit: int = 100,
+        now_utc: Optional[datetime] = None,
+    ) -> List[NormalizedVacancy]: ...
     async def set_delivery_feedback(
         self,
         delivery_id: int,
@@ -314,6 +328,7 @@ class PostgresVacancyStorage:
 
     @staticmethod
     def _row_to_user(row: Any) -> VacUser:
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
         return VacUser(
             telegram_id=int(row["telegram_id"]),
             username=row["username"],
@@ -327,6 +342,9 @@ class PostgresVacancyStorage:
             plan=row["plan"],
             plan_expires_at=row["plan_expires_at"],
             admin_notified=bool(row["admin_notified"]),
+            last_limit_notice_day=row["last_limit_notice_day"] if "last_limit_notice_day" in keys else None,
+            digest_enabled=bool(row["digest_enabled"]) if "digest_enabled" in keys and row["digest_enabled"] is not None else True,
+            last_digest_day=row["last_digest_day"] if "last_digest_day" in keys else None,
             created_at=row["created_at"],
         )
 
@@ -969,6 +987,7 @@ class PostgresVacancyStorage:
         tz_offset_hours: Optional[int] = None,
         quiet_start_hour: Any = _UNSET,
         quiet_end_hour: Any = _UNSET,
+        digest_enabled: Optional[bool] = None,
     ) -> Optional[VacUser]:
         pool = self._require_pool()
         set_clauses: List[str] = []
@@ -989,6 +1008,10 @@ class PostgresVacancyStorage:
         if quiet_end_hour is not _UNSET:
             set_clauses.append(f"quiet_end_hour = ${idx}")
             values.append(None if quiet_end_hour is None else int(quiet_end_hour))
+            idx += 1
+        if digest_enabled is not None:
+            set_clauses.append(f"digest_enabled = ${idx}")
+            values.append(bool(digest_enabled))
             idx += 1
         if not set_clauses:
             return await self.get_user(telegram_id)
@@ -1015,7 +1038,9 @@ class PostgresVacancyStorage:
                 SELECT
                     u.telegram_id, u.username, u.full_name, u.role, u.access_status,
                     u.is_active, u.tz_offset_hours, u.quiet_start_hour, u.quiet_end_hour,
-                    u.plan, u.plan_expires_at, u.admin_notified, u.created_at,
+                    u.plan, u.plan_expires_at, u.admin_notified,
+                    u.last_limit_notice_day, u.digest_enabled, u.last_digest_day,
+                    u.created_at,
                     f.id AS filter_id, f.user_id AS filter_user_id,
                     f.categories, f.include_keywords, f.exclude_keywords,
                     f.min_salary_rub, f.include_no_salary, f.strict_remote_only,
@@ -1091,6 +1116,9 @@ class PostgresVacancyStorage:
             user_plan_expires_at=row["user_plan_expires_at"] if "user_plan_expires_at" in keys else None,
             user_role=str(row["user_role"]) if "user_role" in keys and row["user_role"] else "user",
             user_username=row["user_username"] if "user_username" in keys else None,
+            user_last_limit_notice_day=(
+                row["user_last_limit_notice_day"] if "user_last_limit_notice_day" in keys else None
+            ),
         )
 
     async def fetch_pending_deliveries(self, limit: int = 50) -> List[PendingDelivery]:
@@ -1108,6 +1136,7 @@ class PostgresVacancyStorage:
                 u.plan_expires_at AS user_plan_expires_at,
                 u.role AS user_role,
                 u.username AS user_username,
+                u.last_limit_notice_day AS user_last_limit_notice_day,
                 v.*
             FROM vac_deliveries d
             JOIN vac_users u ON u.telegram_id = d.user_id
@@ -1144,6 +1173,65 @@ class PostgresVacancyStorage:
             delivery_id,
             (error_text or "")[:500],
         )
+
+    async def mark_delivery_skipped_limit(self, delivery_id: int) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE vac_deliveries
+            SET status = 'skipped_limit', error_text = NULL
+            WHERE id = $1
+            """,
+            delivery_id,
+        )
+
+    async def mark_user_limit_notice_day(self, telegram_id: int, day_utc: date) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE vac_users
+            SET last_limit_notice_day = $2
+            WHERE telegram_id = $1
+            """,
+            int(telegram_id),
+            day_utc,
+        )
+
+    async def mark_user_digest_day(self, telegram_id: int, day_utc: date) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE vac_users
+            SET last_digest_day = $2
+            WHERE telegram_id = $1
+            """,
+            int(telegram_id),
+            day_utc,
+        )
+
+    async def list_recent_verified_clean_vacancies(
+        self,
+        hours: int = 24,
+        limit: int = 100,
+        now_utc: Optional[datetime] = None,
+    ) -> List[NormalizedVacancy]:
+        pool = self._require_pool()
+        ref = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        cutoff = ref - timedelta(hours=max(1, int(hours)))
+        rows = await pool.fetch(
+            """
+            SELECT *
+            FROM vac_vacancies
+            WHERE bait_verdict = 'clean'
+              AND llm_checked = TRUE
+              AND created_at >= $1
+            ORDER BY quality_score DESC, created_at DESC
+            LIMIT $2
+            """,
+            cutoff,
+            max(1, int(limit)),
+        )
+        return [self._row_to_vacancy(r) for r in rows]
 
     async def set_delivery_feedback(
         self,
@@ -2003,6 +2091,7 @@ class InMemoryVacancyStorage:
         tz_offset_hours: Optional[int] = None,
         quiet_start_hour: Any = _UNSET,
         quiet_end_hour: Any = _UNSET,
+        digest_enabled: Optional[bool] = None,
     ) -> Optional[VacUser]:
         user = self._users.get(telegram_id)
         if user is None:
@@ -2015,6 +2104,8 @@ class InMemoryVacancyStorage:
             user.quiet_start_hour = None if quiet_start_hour is None else int(quiet_start_hour)
         if quiet_end_hour is not _UNSET:
             user.quiet_end_hour = None if quiet_end_hour is None else int(quiet_end_hour)
+        if digest_enabled is not None:
+            user.digest_enabled = bool(digest_enabled)
         return user
 
     async def list_active_approved_users_with_filters(self) -> List[Tuple[VacUser, VacUserFilter]]:
@@ -2069,6 +2160,7 @@ class InMemoryVacancyStorage:
             user_plan_expires_at=user.plan_expires_at,
             user_role=str(user.role or "user"),
             user_username=user.username,
+            user_last_limit_notice_day=user.last_limit_notice_day,
         )
 
     async def fetch_pending_deliveries(self, limit: int = 50) -> List[PendingDelivery]:
@@ -2102,6 +2194,38 @@ class InMemoryVacancyStorage:
         if rec is not None:
             rec["status"] = "failed"
             rec["error_text"] = (error_text or "")[:500]
+
+    async def mark_delivery_skipped_limit(self, delivery_id: int) -> None:
+        rec = self._deliveries.get(delivery_id)
+        if rec is not None:
+            rec["status"] = "skipped_limit"
+            rec["error_text"] = None
+
+    async def mark_user_limit_notice_day(self, telegram_id: int, day_utc: date) -> None:
+        user = self._users.get(int(telegram_id))
+        if user is not None:
+            user.last_limit_notice_day = day_utc
+
+    async def mark_user_digest_day(self, telegram_id: int, day_utc: date) -> None:
+        user = self._users.get(int(telegram_id))
+        if user is not None:
+            user.last_digest_day = day_utc
+
+    async def list_recent_verified_clean_vacancies(
+        self,
+        hours: int = 24,
+        limit: int = 100,
+        now_utc: Optional[datetime] = None,
+    ) -> List[NormalizedVacancy]:
+        ref = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        cutoff = ref - timedelta(hours=max(1, int(hours)))
+        items: List[Tuple[int, datetime, NormalizedVacancy]] = []
+        for vac, created_at in self._vacancies_by_id.values():
+            created_utc = _ensure_utc(created_at) or ref
+            if vac.bait_verdict == "clean" and vac.llm_checked and created_utc >= cutoff:
+                items.append((int(vac.quality_score or 0), created_utc, vac))
+        items.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        return [t[2] for t in items[: max(1, int(limit))]]
 
     async def set_delivery_feedback(
         self,

@@ -207,6 +207,7 @@ def _format_approved_summary(user: VacUser, user_filter: Optional[VacUserFilter]
     anti_parts = [strict_remote, no_calls, no_sales]
     if no_exp_only:
         anti_parts.append("только без опыта и портфолио")
+    digest_label = "Вкл" if getattr(user, "digest_enabled", True) else "Выкл"
     return (
         f"{status_line}\n\n"
         f"<blockquote><b>Персональные фильтры:</b>\n"
@@ -215,7 +216,8 @@ def _format_approved_summary(user: VacUser, user_filter: Optional[VacUserFilter]
         f"• Уровень отбора: {q_label}\n"
         f"• Мин. зарплата: {sal_label} (без ЗП: {no_sal})\n"
         f"• Часовой пояс: {tz_label} · Тихие часы: {quiet_label}\n"
-        f"• Ключевые / стоп-слова: {inc_cnt} / {exc_cnt}</blockquote>"
+        f"• Ключевые / стоп-слова: {inc_cnt} / {exc_cnt}\n"
+        f"• Дайджест (18:00 МСК): {digest_label}</blockquote>"
     )
 
 
@@ -269,6 +271,15 @@ def _build_settings_main_keyboard(user: VacUser) -> InlineKeyboardMarkup:
             "Пауза рассылки" if user.is_active else "Возобновить рассылку",
             "pause" if user.is_active else "play",
             callback_data=VacSettingsCB(action="toggle_active").pack(),
+        )
+    )
+    digest_on = getattr(user, "digest_enabled", True)
+    builder.row(
+        btn(
+            f"Дайджест (18:00 МСК): {'Вкл' if digest_on else 'Выкл'}",
+            "bell",
+            use_custom=False,
+            callback_data=VacSettingsCB(action="toggle", value="digest").pack(),
         )
     )
     builder.row(
@@ -1459,6 +1470,13 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
 
     if action == "toggle_active":
         updated = await storage.update_user_settings(user_id, is_active=not user.is_active)
+        user = updated or user
+        text = _format_approved_summary(user, user_filter)
+        kb = _build_settings_main_keyboard(user)
+    elif action == "toggle" and val == "digest":
+        updated = await storage.update_user_settings(
+            user_id, digest_enabled=not getattr(user, "digest_enabled", True)
+        )
         user = updated or user
         text = _format_approved_summary(user, user_filter)
         kb = _build_settings_main_keyboard(user)

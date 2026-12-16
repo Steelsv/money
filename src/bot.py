@@ -296,6 +296,12 @@ async def handle_start(message: Message, command: CommandObject):
         except Exception as e:
             logger.warning(f"[vacancies] Auto-approve on /start failed: {e}")
 
+    if args and args.strip().lower() == "jobs":
+        from src.vacancies.router import handle_jobs
+
+        await handle_jobs(message)
+        return
+
     if args and args.strip() == "vip_channel":
         if lang == "ru":
             vip_text = (

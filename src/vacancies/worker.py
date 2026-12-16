@@ -8,16 +8,18 @@ from typing import Any, Dict, List, Optional, Sequence
 import httpx
 from aiogram import Bot
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramForbiddenError
 
 from src.config import settings
 from src.ui_icons import safe_send_message
 from src.vacancies.antifraud import TARGET_LLM_CATEGORIES, evaluate_vacancy_antifraud
 from src.vacancies.dispatcher import (
+    build_daily_digest_text,
     build_vacancy_channel_keyboard,
     build_vacancy_channel_text,
     dispatch_pending_deliveries,
 )
-from src.vacancies.matcher import match_vacancies_fanout
+from src.vacancies.matcher import match_vacancies_fanout, match_vacancy_for_user
 from src.vacancies.models import NormalizedVacancy
 from src.vacancies.sources import (
     fetch_budu_remote_vacancies,
@@ -475,10 +477,86 @@ async def vacancy_ingest_loop(bot: Bot) -> None:
                 raise
 
 
+async def run_daily_digest_cycle(
+    bot: Bot,
+    storage: VacancyStorage,
+    *,
+    now_utc: Optional[datetime] = None,
+    digest_hour_utc: int = 15,
+) -> Dict[str, int]:
+    """Send daily top-5 verified clean vacancies digest after 15:00 UTC (18:00 MSK), at most once per UTC day."""
+    stats: Dict[str, int] = {
+        "users_checked": 0,
+        "sent": 0,
+        "skipped_disabled": 0,
+        "skipped_already_sent": 0,
+        "skipped_no_matches": 0,
+        "errors": 0,
+    }
+    current_utc = now_utc or datetime.now(timezone.utc)
+    if current_utc.hour < int(digest_hour_utc):
+        return stats
+
+    today_utc = current_utc.date()
+    users_with_filters = await storage.list_active_approved_users_with_filters()
+    eligible = []
+    for user, user_filter in users_with_filters:
+        stats["users_checked"] += 1
+        if not getattr(user, "digest_enabled", True):
+            stats["skipped_disabled"] += 1
+            continue
+        if getattr(user, "last_digest_day", None) == today_utc:
+            stats["skipped_already_sent"] += 1
+            continue
+        eligible.append((user, user_filter))
+
+    if not eligible:
+        return stats
+
+    candidates = await storage.list_recent_verified_clean_vacancies(
+        hours=24, limit=100, now_utc=current_utc
+    )
+    if not candidates:
+        stats["skipped_no_matches"] += len(eligible)
+        return stats
+
+    for user, user_filter in eligible:
+        matched: List[NormalizedVacancy] = []
+        for vac in candidates:
+            if match_vacancy_for_user(vac, user, user_filter):
+                matched.append(vac)
+                if len(matched) >= 5:
+                    break
+        if not matched:
+            stats["skipped_no_matches"] += 1
+            continue
+
+        digest_text = build_daily_digest_text(matched)
+        try:
+            await safe_send_message(
+                bot,
+                chat_id=user.telegram_id,
+                text=digest_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            await storage.mark_user_digest_day(user.telegram_id, today_utc)
+            stats["sent"] += 1
+        except TelegramForbiddenError:
+            await storage.update_user_settings(user.telegram_id, is_active=False)
+            stats["errors"] += 1
+        except Exception as exc:
+            logger.warning(f"[vacancies] Daily digest send failed for {user.telegram_id}: {exc}")
+            stats["errors"] += 1
+
+    return stats
+
+
 async def vacancy_dispatch_loop(bot: Bot, interval_sec: int = 15) -> None:
     """Background loop draining pending DM deliveries every `interval_sec` seconds."""
     logger.info(f"[vacancies] Dispatch background loop started (interval={interval_sec}s).")
     last_expire_at: Optional[datetime] = None
+    last_digest_check_at: Optional[datetime] = None
     while True:
         try:
             storage = get_vacancy_storage()
@@ -492,6 +570,16 @@ async def vacancy_dispatch_loop(bot: Bot, interval_sec: int = 15) -> None:
                     last_expire_at = now_utc
                     if expired_cnt:
                         logger.info(f"[vacancies] Expired {expired_cnt} overdue Pro plan(s) -> free.")
+                if (
+                    hasattr(storage, "list_recent_verified_clean_vacancies")
+                    and (last_digest_check_at is None or (now_utc - last_digest_check_at) >= timedelta(minutes=5))
+                ):
+                    digest_stats = await run_daily_digest_cycle(bot, storage, now_utc=now_utc)
+                    last_digest_check_at = now_utc
+                    if digest_stats["sent"]:
+                        logger.info(
+                            f"[vacancies] Daily digest sent to {digest_stats['sent']} user(s)."
+                        )
                 stats = await dispatch_pending_deliveries(bot, storage, limit=40)
                 VACANCY_STATS["last_dispatch_at"] = datetime.now(timezone.utc)
                 VACANCY_STATS["dm_sent_total"] = int(VACANCY_STATS.get("dm_sent_total", 0)) + stats["sent"]
