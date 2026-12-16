@@ -262,11 +262,11 @@ def test_fl_radar_cycle_skips_junk_and_persists_seen(tmp_path, monkeypatch):
     }
     good_lead = {
         "title": "[HIRING] Need Python Telegram bot for parsing ($150)",
-        "url": "https://www.reddit.com/r/forhire/comments/g1/bot/",
-        "url_hash": compute_url_hash("https://www.reddit.com/r/forhire/comments/g1/bot/"),
+        "url": "https://kwork.ru/projects/999001/view",
+        "url_hash": compute_url_hash("https://kwork.ru/projects/999001/view"),
         "stack": "python",
         "budget": "$150",
-        "source": "reddit_freelance",
+        "source": "kwork",
         "raw_content": "Build aiogram bot and Playwright scraper.",
     }
 
@@ -549,6 +549,8 @@ def test_tg_lead_fail_closed_on_llm_fallback(monkeypatch):
     assert "hash_kw_fail_2" in seen_ids
 
     # Case 2: Quota exhausted -> TG blocked and NOT marked seen (can be retried later)
+    import src.bot as _bot_mod
+    _bot_mod._SEEN_FL_CONTENT_HASHES.clear()
     sent_count2, seen_ids2, sent_msgs2, _ = asyncio.run(_run("quota_exhausted"))
     assert sent_count2 == 1
     assert len(sent_msgs2) == 1

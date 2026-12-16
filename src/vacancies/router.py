@@ -1679,6 +1679,12 @@ async def _build_vac_status_text(storage: Any) -> str:
     counts = await storage.count_users_by_status()
     rules = await storage.list_blocklist_rules()
     preapproved = await storage.list_preapproved_usernames()
+    teaser_counts: Dict[str, int] = {"pending": 0, "sent": 0, "failed": 0}
+    if hasattr(storage, "count_pending_teasers_by_status"):
+        try:
+            teaser_counts = await storage.count_pending_teasers_by_status()
+        except Exception:
+            pass
 
     last_ingest = VACANCY_STATS.get("last_ingest_at")
     last_ingest_str = last_ingest.strftime("%H:%M:%S UTC") if last_ingest else "—"
@@ -1692,13 +1698,18 @@ async def _build_vac_status_text(storage: Any) -> str:
     llm_limit = int(settings.LLM_MAX_CALLS_PER_DAY)
 
     lines = [
-        f"{ico('stats')} <b>Телеметрия модуля вакансий</b>",
+        "📊 <b>Телеметрия модуля вакансий</b>",
         f"• Циклов сбора: <b>{VACANCY_STATS.get('cycles_total', 0)}</b> (последний: {last_ingest_str})",
         f"• Последняя рассылка: {last_dispatch_str}",
-        f"• Сырые: HH <b>{VACANCY_STATS.get('hh_raw', 0)}</b> | TG <b>{VACANCY_STATS.get('tg_raw', 0)}</b> | Habr <b>{VACANCY_STATS.get('habr_raw', 0)}</b>",
+        f"• Сырые: HH <b>{VACANCY_STATS.get('hh_raw', 0)}</b> | TG <b>{VACANCY_STATS.get('tg_raw', 0)}</b> | "
+        f"Habr <b>{VACANCY_STATS.get('habr_raw', 0)}</b> | Kadrof <b>{VACANCY_STATS.get('kadrof_raw', 0)}</b> | "
+        f"Budu <b>{VACANCY_STATS.get('budu_raw', 0)}</b>",
         f"• Сохранено новых: <b>{VACANCY_STATS.get('saved_new', 0)}</b> "
-        f"(✅ {VACANCY_STATS.get('clean', 0)} / ⚠️ {VACANCY_STATS.get('suspect', 0)} / 🚫 {VACANCY_STATS.get('rejected', 0)})",
-        f"• LLM проверок: <b>{VACANCY_STATS.get('llm_checked', 0)}</b> (Groq сегодня: vac <b>{llm_today}/{llm_limit}</b> | fl <b>{fl_llm_today}/{llm_limit}</b>)",
+        f"(✓ {VACANCY_STATS.get('clean', 0)} / ⚠ {VACANCY_STATS.get('suspect', 0)} / ✕ {VACANCY_STATS.get('rejected', 0)})",
+        f"• LLM проверок: <b>{VACANCY_STATS.get('llm_checked', 0)}</b>",
+        f"• Groq сегодня: 120b (вакансии): <b>{llm_today}/{llm_limit}</b> | 20b (фриланс): <b>{fl_llm_today}/{llm_limit}</b>",
+        f"• Очередь тизеров (fl_pending_teasers): pending <b>{teaser_counts.get('pending', 0)}</b> / "
+        f"sent <b>{teaser_counts.get('sent', 0)}</b> / failed <b>{teaser_counts.get('failed', 0)}</b>",
         f"• Фриланс ИИ: проверено <b>{FL_AI_STATS.get('checked', 0)}</b> | отсеяно мусора <b>{FL_AI_STATS.get('junk_filtered', 0)}</b> | с ИИ <b>{FL_AI_STATS.get('ai_solvable', 0)}</b>",
         f"• В очереди / Отправлено DM: <b>{VACANCY_STATS.get('enqueued', 0)}</b> / <b>{VACANCY_STATS.get('dm_sent_total', 0)}</b>",
         f"• Ошибки DM / Блокировки / Тишина: <b>{VACANCY_STATS.get('dm_failed_total', 0)}</b> / "

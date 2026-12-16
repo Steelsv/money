@@ -148,6 +148,16 @@ CREATE TABLE IF NOT EXISTS fl_seen_hashes (
 ALTER TABLE fl_seen_hashes
     ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'unknown';
 
+-- Persistent freelance radar content-based deduplication (72h window across TG/Kwork/Reddit)
+CREATE TABLE IF NOT EXISTS fl_seen_content_hashes (
+    content_hash TEXT PRIMARY KEY,
+    source TEXT DEFAULT 'unknown',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_fl_seen_content_hashes_created
+    ON fl_seen_content_hashes(created_at DESC);
+
 -- Persistent delayed public teasers queue (survives Render restarts/redeploys)
 CREATE TABLE IF NOT EXISTS fl_pending_teasers (
     id BIGSERIAL PRIMARY KEY,

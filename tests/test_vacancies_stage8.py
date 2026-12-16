@@ -322,6 +322,8 @@ def test_preapproved_username_whitelist_and_channel_showcase(monkeypatch):
 
         monkeypatch.setattr(vac_worker, "fetch_habr_remote_vacancies", _fake_habr)
         monkeypatch.setattr(vac_worker, "fetch_tg_job_channels", _fake_tg)
+        monkeypatch.setattr(vac_worker, "fetch_kadrof_remote_vacancies", _fake_tg)
+        monkeypatch.setattr(vac_worker, "fetch_budu_remote_vacancies", _fake_tg)
 
         res = await vac_worker.run_vacancy_ingest_cycle(
             storage=storage,

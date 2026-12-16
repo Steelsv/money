@@ -61,3 +61,11 @@ services:
         value: "openai/gpt-oss-20b"
       - key: LLM_MAX_CALLS_PER_DAY
         value: "95"
+      - key: FL_MIN_BUDGET_RUB
+        value: "1500"
+      - key: KWORK_CATEGORY_IDS
+        value: "11,15"
+      - key: KADROF_ENABLED
+        value: "true"
+      - key: BUDU_ENABLED
+        value: "true"

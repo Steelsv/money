@@ -2798,11 +2798,20 @@ def test_reddit_vip_escaping_delivery_telemetry_and_peek_command(tmp_path, monke
             seen_ids = {lead_seen["url_hash"]}
 
             # 2a. Failed VIP send records last_publish_error without incrementing vip_sent
+            from src.fl_ai import FreelanceAIResult
+            _ok_ai = FreelanceAIResult(
+                is_junk=False,
+                ai_solvable=True,
+                ai_verdict="Закрывается с ИИ",
+                summary_ru="Build aiogram bot",
+                used_llm=True,
+            )
             fail_bot = AsyncMock()
             fail_bot.send_message = AsyncMock(side_effect=RuntimeError("Chat not found <bad>"))
             with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[]), \
                  patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
                  patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[lead_new, lead_seen]), \
+                 patch("src.bot.analyze_freelance_lead", new_callable=AsyncMock, return_value=_ok_ai), \
                  patch("src.bot.settings.VIP_CHANNEL_ID", "-100999888777"), \
                  patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
                  patch("src.bot.asyncio.sleep", new=AsyncMock()):
@@ -2818,6 +2827,7 @@ def test_reddit_vip_escaping_delivery_telemetry_and_peek_command(tmp_path, monke
             with patch("src.bot.fetch_kwork", new_callable=AsyncMock, return_value=[]), \
                  patch("src.bot.fetch_telegram_public_channels", new_callable=AsyncMock, return_value=[]), \
                  patch("src.bot.fetch_reddit_freelance", new_callable=AsyncMock, return_value=[lead_new, lead_seen]), \
+                 patch("src.bot.analyze_freelance_lead", new_callable=AsyncMock, return_value=_ok_ai), \
                  patch("src.bot.settings.VIP_CHANNEL_ID", "-100999888777"), \
                  patch("src.bot.settings.PUBLIC_CHANNEL_ID", ""), \
                  patch("src.bot.asyncio.sleep", new=AsyncMock()):

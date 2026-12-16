@@ -365,11 +365,18 @@ CATEGORY_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
 ]
 
 
+_ASSISTANT_FALSE_POSITIVE_RE = re.compile(
+    r"(?:\b(?:ai|ии|бот)[\s-]?ассистент\w*|\bассистент\w*\s+для\s+автоотклик\w*)",
+    re.IGNORECASE,
+)
+
+
 def detect_vacancy_categories(title: str, description: str = "") -> List[str]:
     """Classify vacancy into one or more normalized category tags."""
     title_norm = (title or "").lower().replace("ё", "е")
     desc_norm = (description or "").lower().replace("ё", "е")
     combined = f"{title_norm} {desc_norm}"
+    combined_no_ai_assistant = _ASSISTANT_FALSE_POSITIVE_RE.sub(" ", combined)
     matched: List[str] = []
 
     if any(re.search(pat, title_norm) for pat in SUPPORT_CHAT_TITLE_PATTERNS) or any(
@@ -378,8 +385,9 @@ def detect_vacancy_categories(title: str, description: str = "") -> List[str]:
         matched.append("support_chat")
 
     for category, patterns in CATEGORY_PATTERNS:
+        target_text = combined_no_ai_assistant if category == "assistant" else combined
         for pat in patterns:
-            if re.search(pat, combined):
+            if re.search(pat, target_text):
                 matched.append(category)
                 break
     return matched or ["other"]

@@ -128,6 +128,19 @@ _LITERARY_CONTEST_PATTERNS: Sequence[str] = (
     r"\bиздательство\s+ищет\s+авторов\b",
 )
 
+_PII_GEOLOCK_PATTERNS: Sequence[str] = (
+    r"\btax\s+return\b",
+    r"\bus\s+only\b",
+    r"\busa\s+only\b",
+    r"\bssn\b",
+    r"\bw-?2\b",
+    r"\b1099\b",
+    r"\bsend\s+us\s+a\s+copy\s+of\b",
+    r"\bupload\s+your\b",
+    r"\bбесплатн\w*\s+подарк\w*",
+    r"\bтестироват\w*\s+ai\s+studio\b",
+)
+
 
 @dataclass
 class FreelanceAIResult:
@@ -172,8 +185,41 @@ def _is_micro_usd_budget(budget: str) -> bool:
     return False
 
 
+def _is_low_rub_budget(budget: str, min_rub: Optional[int] = None) -> bool:
+    """Return True if explicit RUB budget is strictly below FL_MIN_BUDGET_RUB (ignoring hourly & negotiable)."""
+    threshold = int(
+        min_rub if min_rub is not None else getattr(settings, "FL_MIN_BUDGET_RUB", 1500)
+    )
+    if threshold <= 0:
+        return False
+    b = (budget or "").strip()
+    if not b:
+        return False
+    low = b.lower().replace("\u00a0", " ").replace("\u202f", " ")
+    if any(tok in low for tok in ("договор", "/час", "/ч", "в час", "per hour", "hourly", "$", "usd", "€", "eur")):
+        return False
+    amounts: list[int] = []
+    for m in re.finditer(
+        r"(?<!\d)(\d{1,3}(?:\s?\d{3})+|\d+)(?:\s*(?:к|k|тыс\.?))?\s*(?:₽|руб(?:\.|лей|ля)?|р\b)",
+        low,
+    ):
+        raw_num = m.group(1).replace(" ", "")
+        matched_span = m.group(0)
+        try:
+            val = int(raw_num)
+        except ValueError:
+            continue
+        if re.search(r"(?:к|k|тыс)", matched_span):
+            val *= 1000
+        if val > 0:
+            amounts.append(val)
+    if amounts and max(amounts) < threshold:
+        return True
+    return False
+
+
 def is_obvious_fl_junk(title: str, body: str, budget: str = "") -> bool:
-    """Deterministic zero-cost pre-filter blocking [FOR HIRE], ads, full-time jobs, contests, KYC, and <$15 microtasks."""
+    """Deterministic zero-cost pre-filter blocking [FOR HIRE], ads, full-time jobs, contests, KYC, PII/geolock, low RUB, and <$15 microtasks."""
     title_str = title or ""
     if not _CLIENT_TAG_RE.search(title_str):
         for_hire_target = f"{title_str}\n{(body or '')[:400]}"
@@ -187,6 +233,7 @@ def is_obvious_fl_junk(title: str, body: str, budget: str = "") -> bool:
         *_HARD_AD_INFOBIZ_PATTERNS,
         *_FULLTIME_VACANCY_PATTERNS,
         *_LITERARY_CONTEST_PATTERNS,
+        *_PII_GEOLOCK_PATTERNS,
     ):
         if re.search(pat, combined, re.IGNORECASE):
             return True
@@ -197,6 +244,8 @@ def is_obvious_fl_junk(title: str, body: str, budget: str = "") -> bool:
     if _SENIOR_TITLE_RE.search(title_str) and not _FREELANCE_ORDER_MARKER_RE.search(combined):
         return True
     if _is_micro_usd_budget(budget):
+        return True
+    if _is_low_rub_budget(budget):
         return True
     return False
 

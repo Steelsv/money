@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     LLM_MODEL: str = ""
     FL_LLM_MODEL: str = "openai/gpt-oss-20b"
     LLM_MAX_CALLS_PER_DAY: int = 95
+    FL_MIN_BUDGET_RUB: int = 1500
+    KWORK_CATEGORY_IDS: str = "11,15"
+    KADROF_ENABLED: bool = True
+    BUDU_ENABLED: bool = True
     CUSTOM_EMOJI_ENABLED: bool = False
     VACANCY_CHANNEL_ID: str = ""
 

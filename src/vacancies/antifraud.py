@@ -359,6 +359,39 @@ _VAGUE_MESSENGER_RE = re.compile(
     r"писать\s+в\s+(?:ватсап|whatsapp|л\.?с\.?))"
 )
 
+_DIGEST_KEYWORD_RE = re.compile(
+    r"(?:подборк\w*\s+(?:вакансий|junior|стаж\w*|удален\w*)|"
+    r"пакет\s+вакансий|"
+    r"дайджест\s+вакансий|"
+    r"#текстодром\b)",
+    re.IGNORECASE,
+)
+_DIGEST_BULLET_LINE_RE = re.compile(
+    r"^\s*(?:[•▪▫▸▹🔹🔸✅🔥⭐📌📍🚀💼]|[-–—*]\s+).+"
+)
+
+
+def _detect_digest_reason(title: str, description: str) -> Optional[str]:
+    """Detect multi-vacancy digest/roundup posts before LLM."""
+    full_norm = _normalize_text(f"{title or ''}\n{description or ''}")
+    if _DIGEST_KEYWORD_RE.search(full_norm):
+        return "digest_post"
+
+    raw_text = f"{title or ''}\n{description or ''}"
+    pipe_bullet_lines = 0
+    employer_sep_bullet_lines = 0
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped or not _DIGEST_BULLET_LINE_RE.match(stripped):
+            continue
+        if "|" in stripped:
+            pipe_bullet_lines += 1
+        if " | " in stripped or " — " in stripped or " - " in stripped:
+            employer_sep_bullet_lines += 1
+    if pipe_bullet_lines >= 5 or employer_sep_bullet_lines >= 5:
+        return "digest_multi_list"
+    return None
+
 _LLM_SYSTEM_PROMPT = (
     "Ты эксперт по проверке русскоязычных удалённых вакансий на скрытый развод "
     "(bait-and-switch: обещан чат/удалёнка, но по факту требуются звонки, активные продажи, "
@@ -453,6 +486,18 @@ def analyze_vacancy_heuristics(
             bait_score=100,
             bait_verdict="rejected",
             bait_reasons=[block_reason],
+            has_calls=False,
+            has_sales=False,
+            is_courier_or_field=False,
+            llm_checked=False,
+        )
+
+    digest_reason = _detect_digest_reason(vacancy.title or "", vacancy.description_clean or "")
+    if digest_reason is not None:
+        return BaitAnalysis(
+            bait_score=100,
+            bait_verdict="rejected",
+            bait_reasons=[digest_reason],
             has_calls=False,
             has_sales=False,
             is_courier_or_field=False,

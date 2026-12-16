@@ -13,6 +13,7 @@ import re
 import time
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import feedparser
 import httpx
@@ -489,9 +490,65 @@ def detect_stack(title: str, text: str, tags: Optional[List[str]] = None) -> Lis
     return matched
 
 
+_STRIP_QUERY_HOSTS = ("kwork.ru", "www.kwork.ru", "t.me", "telegram.me", "www.t.me")
+_TRACKING_QUERY_KEYS = frozenset(
+    {"ref", "from", "fbclid", "gclid", "single", "comment", "offers", "reply", "source"}
+)
+_FL_DYNAMIC_COUNTER_RE = re.compile(
+    r"(?:откликов|предложений|просмотров|комментариев|answers|offers|views)\s*[:\-]?\s*\d+",
+    re.IGNORECASE,
+)
+
+
+def canonicalize_lead_url(url: str) -> str:
+    """Normalize lead URL by removing fragments and dynamic/tracking query parameters."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except Exception:
+        return raw
+    if not parts.scheme or not parts.netloc:
+        return raw
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    path = parts.path.rstrip("/") or "/"
+    if netloc in _STRIP_QUERY_HOSTS:
+        query = ""
+    elif parts.query:
+        kept = [
+            (k, v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=False)
+            if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_QUERY_KEYS
+        ]
+        query = urlencode(kept, doseq=True)
+    else:
+        query = ""
+    return urlunsplit((scheme, netloc, path, query, ""))
+
+
 def compute_url_hash(url: str) -> str:
-    """Calculate sha256 of normalized URL for deduplication."""
-    return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()
+    """Calculate sha256 of canonicalized URL for deduplication."""
+    canonical = canonicalize_lead_url(url)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _normalize_fl_dedup_text(text: str, max_len: int) -> str:
+    cleaned = clean_html(text or "").lower().replace("ё", "е")
+    cleaned = _FL_DYNAMIC_COUNTER_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"https?://\S+", " ", cleaned)
+    cleaned = re.sub(r"[^\w\s]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len]
+
+
+def compute_fl_content_hash(title: str, description: str = "") -> str:
+    """Calculate sha256(norm_title + '|' + norm_desc_180) for cross-channel/repost deduplication."""
+    norm_title = _normalize_fl_dedup_text(title, max_len=160)
+    norm_desc = _normalize_fl_dedup_text(description, max_len=180)
+    payload = f"{norm_title}|{norm_desc}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def normalize_budget(salary_str: Optional[str], stack_list: List[str]) -> str:
@@ -922,93 +979,141 @@ def _set_stats(stats_out: Optional[Dict[str, Any]], status: str, raw: int, passe
         stats_out["count"] = passed
 
 
+def parse_kwork_category_ids(raw: Optional[str] = None) -> List[str]:
+    """Parse comma-separated Kwork category IDs (default: '11,15')."""
+    src = raw if raw is not None else getattr(settings, "KWORK_CATEGORY_IDS", "11,15")
+    ids: List[str] = []
+    seen: set[str] = set()
+    for part in str(src or "").split(","):
+        cid = part.strip()
+        if cid.isdigit() and cid not in seen:
+            seen.add(cid)
+            ids.append(cid)
+    return ids or ["11", "15"]
+
+
 async def fetch_kwork(
     client: httpx.AsyncClient,
-    url: str = KWORK_PROJECTS_URL,
+    url: Optional[str] = None,
     stats_out: Optional[Dict[str, Any]] = None,
+    category_ids: Optional[List[str]] = None,
+    max_per_category: int = 15,
+    delay_sec: float = 1.0,
 ) -> List[Dict[str, Any]]:
-    """Fetch live Russian freelance orders from Kwork (scripts, bots, development)."""
+    """Fetch live Russian freelance orders from Kwork across configured categories (default 11,15)."""
     leads: List[Dict[str, Any]] = []
-    raw_count = 0
-    try:
-        resp = await client.get(
-            url,
-            headers=KWORK_BROWSER_HEADERS,
-            timeout=15.0,
-            follow_redirects=True,
-        )
-        if resp.status_code == 429:
-            retry_after = resp.headers.get("Retry-After", "unknown")
-            logger.warning(f"[scraper] Kwork rate-limited (429 Too Many Requests, Retry-After={retry_after}). Skipping cycle.")
-            _set_stats(stats_out, "HTTP 429", 0, 0)
-            return leads
-        if resp.status_code != 200:
-            logger.warning(f"[scraper] Kwork returned HTTP {resp.status_code}. Skipping.")
-            _set_stats(stats_out, f"HTTP {resp.status_code}", 0, 0)
-            return leads
+    seen_want_ids: set[str] = set()
+    raw_total = 0
+    success_pages = 0
+    last_error: Optional[str] = None
 
-        wants = _extract_kwork_wants(resp.text)
-        raw_count = len(wants)
-        for want in wants:
-            if want.get("isWantArchive") or want.get("status") not in (None, "active"):
-                continue
-            if want.get("isWantActive") is False:
-                continue
+    if url is not None:
+        target_urls = [url]
+    else:
+        cats = category_ids if category_ids is not None else parse_kwork_category_ids()
+        target_urls = [f"https://kwork.ru/projects?c={cid}" for cid in cats]
 
-            want_id = want.get("id")
-            title = clean_html(str(want.get("name") or ""))
-            description = clean_html(str(want.get("description") or ""))
-            if not want_id or not title:
-                continue
-
-            metrics = _extract_kwork_metrics(want)
-            if should_skip_kwork_order(
-                hire_rate=metrics["hire_rate"],
-                projects_count=metrics["projects_count"],
-                offers_count=metrics["offers_count"],
-            ):
+    for idx, page_url in enumerate(target_urls):
+        if idx > 0 and delay_sec > 0:
+            await asyncio.sleep(delay_sec)
+        try:
+            resp = await client.get(
+                page_url,
+                headers=KWORK_BROWSER_HEADERS,
+                timeout=15.0,
+                follow_redirects=True,
+            )
+            if resp.status_code == 429:
+                retry_after = resp.headers.get("Retry-After", "unknown")
+                logger.warning(
+                    f"[scraper] Kwork rate-limited (429 Too Many Requests, Retry-After={retry_after}) on {page_url}. Stopping cycle."
+                )
+                last_error = "HTTP 429"
+                break
+            if resp.status_code != 200:
+                logger.warning(f"[scraper] Kwork {page_url} returned HTTP {resp.status_code}. Skipping.")
+                last_error = f"HTTP {resp.status_code}"
                 continue
 
-            job_url = f"https://kwork.ru/projects/{want_id}/view"
-            budget = _format_kwork_budget(want)
+            wants = _extract_kwork_wants(resp.text)
+            success_pages += 1
+            raw_total += len(wants)
+            cat_added = 0
 
-            if not is_vibecode_gig(title, text=description, budget=budget, source="kwork"):
-                continue
+            for want in wants:
+                if cat_added >= int(max_per_category):
+                    break
+                if want.get("isWantArchive") or want.get("status") not in (None, "active"):
+                    continue
+                if want.get("isWantActive") is False:
+                    continue
 
-            user_info = want.get("user") if isinstance(want.get("user"), dict) else {}
-            username = clean_html(str(user_info.get("username") or ""))
-            company = f"Kwork ({username})" if username else "Kwork Заказчик"
-            matched_stack = detect_stack(title, description)
+                want_id = want.get("id")
+                title = clean_html(str(want.get("name") or ""))
+                description = clean_html(str(want.get("description") or ""))
+                if not want_id or not title:
+                    continue
+                want_id_str = str(want_id).strip()
+                if want_id_str in seen_want_ids:
+                    continue
 
-            leads.append({
-                "title": title,
-                "company": company,
-                "url": job_url,
-                "url_hash": compute_url_hash(job_url),
-                "stack": ", ".join(matched_stack) if matched_stack else "python, automation",
-                "budget": budget,
-                "source": "kwork",
-                "raw_content": description[:1000],
-                "is_vibecode_gig": 1,
-                "posted": 1,
-                "hire_rate": metrics["hire_rate"],
-                "projects_count": metrics["projects_count"],
-                "offers_count": metrics["offers_count"],
-            })
-        _set_stats(stats_out, "OK", raw_count, len(leads))
-    except httpx.TimeoutException:
-        logger.warning("[scraper] Kwork request timed out. Skipping cycle.")
-        _set_stats(stats_out, "Timeout", 0, 0)
-    except httpx.HTTPError as e:
-        logger.warning(f"[scraper] Kwork HTTP error ({e}). Skipping cycle.")
-        err_status = f"HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) else type(e).__name__
-        _set_stats(stats_out, err_status, 0, 0)
-    except (ValueError, KeyError, TypeError) as e:
-        logger.warning(f"[scraper] Kwork parse error ({e})")
-        _set_stats(stats_out, "ParseError", 0, 0)
-    except Exception as e:
-        logger.warning(f"[scraper] Kwork skipped ({e})")
-        _set_stats(stats_out, type(e).__name__, 0, 0)
+                metrics = _extract_kwork_metrics(want)
+                if should_skip_kwork_order(
+                    hire_rate=metrics["hire_rate"],
+                    projects_count=metrics["projects_count"],
+                    offers_count=metrics["offers_count"],
+                ):
+                    continue
+
+                job_url = f"https://kwork.ru/projects/{want_id_str}/view"
+                budget = _format_kwork_budget(want)
+
+                if not is_vibecode_gig(title, text=description, budget=budget, source="kwork"):
+                    continue
+
+                seen_want_ids.add(want_id_str)
+                user_info = want.get("user") if isinstance(want.get("user"), dict) else {}
+                username = clean_html(str(user_info.get("username") or ""))
+                company = f"Kwork ({username})" if username else "Kwork Заказчик"
+                matched_stack = detect_stack(title, description)
+
+                leads.append({
+                    "title": title,
+                    "company": company,
+                    "url": job_url,
+                    "url_hash": compute_url_hash(job_url),
+                    "stack": ", ".join(matched_stack) if matched_stack else "python, automation",
+                    "budget": budget,
+                    "source": "kwork",
+                    "raw_content": description[:1000],
+                    "is_vibecode_gig": 1,
+                    "posted": 1,
+                    "hire_rate": metrics["hire_rate"],
+                    "projects_count": metrics["projects_count"],
+                    "offers_count": metrics["offers_count"],
+                })
+                cat_added += 1
+        except httpx.TimeoutException:
+            logger.warning(f"[scraper] Kwork request timed out on {page_url}. Skipping.")
+            last_error = "Timeout"
+        except httpx.HTTPError as e:
+            logger.warning(f"[scraper] Kwork HTTP error on {page_url} ({e}). Skipping.")
+            last_error = (
+                f"HTTP {e.response.status_code}"
+                if isinstance(e, httpx.HTTPStatusError)
+                else type(e).__name__
+            )
+        except (ValueError, KeyError, TypeError) as e:
+            logger.warning(f"[scraper] Kwork parse error on {page_url} ({e})")
+            last_error = "ParseError"
+        except Exception as e:
+            logger.warning(f"[scraper] Kwork skipped on {page_url} ({e})")
+            last_error = type(e).__name__
+
+    if success_pages > 0:
+        _set_stats(stats_out, "OK", raw_total, len(leads))
+    else:
+        _set_stats(stats_out, last_error or "Error", 0, 0)
     return leads
 
 

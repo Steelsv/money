@@ -20,8 +20,10 @@ from src.vacancies.dispatcher import (
 from src.vacancies.matcher import match_vacancies_fanout
 from src.vacancies.models import NormalizedVacancy
 from src.vacancies.sources import (
+    fetch_budu_remote_vacancies,
     fetch_habr_remote_vacancies,
     fetch_hh_remote_vacancies,
+    fetch_kadrof_remote_vacancies,
     fetch_tg_job_channels,
 )
 from src.vacancies.storage import VacancyStorage, get_vacancy_storage
@@ -36,6 +38,8 @@ VACANCY_STATS: Dict[str, Any] = {
     "hh_status": "ok",
     "tg_raw": 0,
     "habr_raw": 0,
+    "kadrof_raw": 0,
+    "budu_raw": 0,
     "saved_new": 0,
     "clean": 0,
     "suspect": 0,
@@ -92,15 +96,19 @@ async def run_vacancy_ingest_cycle(
         if r.rule_type == "tg_channel" and r.pattern
     }
 
-    known_hh_ids, known_tg_ids, known_habr_ids = await asyncio.gather(
+    known_hh_ids, known_tg_ids, known_habr_ids, known_kadrof_ids, known_budu_ids = await asyncio.gather(
         storage.list_recent_external_ids("hh", limit=500),
         storage.list_recent_external_ids("tg", limit=500),
         storage.list_recent_external_ids("habr", limit=500),
+        storage.list_recent_external_ids("kadrof", limit=500),
+        storage.list_recent_external_ids("budu", limit=500),
     )
 
     hh_stats: Dict[str, Any] = {}
     tg_stats: Dict[str, Any] = {}
     habr_stats: Dict[str, Any] = {}
+    kadrof_stats: Dict[str, Any] = {}
+    budu_stats: Dict[str, Any] = {}
     cycle_errors: List[str] = []
     fetched: List[NormalizedVacancy] = []
 
@@ -200,15 +208,65 @@ async def run_vacancy_ingest_cycle(
                 cycle_errors.append(msg)
                 return []
 
-        # 1. Parallel fetch across HH, Habr Career & Telegram channels using one shared AsyncClient
-        hh_new, habr_new, tg_new = await asyncio.gather(
+        async def _fetch_kadrof() -> List[NormalizedVacancy]:
+            if not getattr(settings, "KADROF_ENABLED", True):
+                return []
+            try:
+                items = await fetch_kadrof_remote_vacancies(
+                    client=http_client,
+                    known_external_ids=known_kadrof_ids,
+                    stats_out=kadrof_stats,
+                )
+                for err in kadrof_stats.get("errors") or []:
+                    cycle_errors.append(f"kadrof: {err}")
+                if items:
+                    extra_known = await storage.get_known_external_ids(
+                        "kadrof", [v.external_id for v in items]
+                    )
+                    return [v for v in items if v.external_id not in extra_known]
+                return []
+            except Exception as exc:
+                msg = f"kadrof fetch error: {exc}"
+                logger.warning(f"[vacancies] {msg}")
+                cycle_errors.append(msg)
+                return []
+
+        async def _fetch_budu() -> List[NormalizedVacancy]:
+            if not getattr(settings, "BUDU_ENABLED", True):
+                return []
+            try:
+                items = await fetch_budu_remote_vacancies(
+                    client=http_client,
+                    known_external_ids=known_budu_ids,
+                    stats_out=budu_stats,
+                )
+                for err in budu_stats.get("errors") or []:
+                    cycle_errors.append(f"budu: {err}")
+                if items:
+                    extra_known = await storage.get_known_external_ids(
+                        "budu", [v.external_id for v in items]
+                    )
+                    return [v for v in items if v.external_id not in extra_known]
+                return []
+            except Exception as exc:
+                msg = f"budu fetch error: {exc}"
+                logger.warning(f"[vacancies] {msg}")
+                cycle_errors.append(msg)
+                return []
+
+        # 1. Parallel fetch across HH, Habr Career, TG, Kadrof & Budu using one shared AsyncClient
+        hh_new, habr_new, tg_new, kadrof_new, budu_new = await asyncio.gather(
             _fetch_hh(),
             _fetch_habr(),
             _fetch_tg(),
+            _fetch_kadrof(),
+            _fetch_budu(),
         )
         fetched.extend(hh_new)
         fetched.extend(habr_new)
         fetched.extend(tg_new)
+        fetched.extend(kadrof_new)
+        fetched.extend(budu_new)
 
         # 2. Batch-preload dedup hashes & deduplicate inside batch + against last 72h DB hashes
         existing_hashes = (
@@ -316,6 +374,8 @@ async def run_vacancy_ingest_cycle(
     hh_raw = int(hh_stats.get("raw_count", 0))
     tg_raw = int(tg_stats.get("raw_count", 0))
     habr_raw = int(habr_stats.get("raw_count", 0))
+    kadrof_raw = int(kadrof_stats.get("raw_count", 0))
+    budu_raw = int(budu_stats.get("raw_count", 0))
 
     VACANCY_STATS["last_ingest_at"] = now_utc
     VACANCY_STATS["cycles_total"] = int(VACANCY_STATS.get("cycles_total", 0)) + 1
@@ -323,6 +383,8 @@ async def run_vacancy_ingest_cycle(
     VACANCY_STATS["hh_status"] = hh_status
     VACANCY_STATS["tg_raw"] = int(VACANCY_STATS.get("tg_raw", 0)) + tg_raw
     VACANCY_STATS["habr_raw"] = int(VACANCY_STATS.get("habr_raw", 0)) + habr_raw
+    VACANCY_STATS["kadrof_raw"] = int(VACANCY_STATS.get("kadrof_raw", 0)) + kadrof_raw
+    VACANCY_STATS["budu_raw"] = int(VACANCY_STATS.get("budu_raw", 0)) + budu_raw
     VACANCY_STATS["saved_new"] = int(VACANCY_STATS.get("saved_new", 0)) + saved_new
     VACANCY_STATS["clean"] = int(VACANCY_STATS.get("clean", 0)) + clean_cnt
     VACANCY_STATS["suspect"] = int(VACANCY_STATS.get("suspect", 0)) + suspect_cnt
@@ -337,6 +399,8 @@ async def run_vacancy_ingest_cycle(
         "hh_status": hh_status,
         "tg_raw": tg_raw,
         "habr_raw": habr_raw,
+        "kadrof_raw": kadrof_raw,
+        "budu_raw": budu_raw,
         "fetched": len(fetched),
         "saved_new": saved_new,
         "clean": clean_cnt,
@@ -380,6 +444,7 @@ async def vacancy_ingest_loop(bot: Bot) -> None:
                     logger.info(
                         "[vacancies] Ingest cycle done: "
                         f"hh={summary['hh_status']} habr_raw={summary['habr_raw']} tg_raw={summary['tg_raw']} "
+                        f"kadrof_raw={summary['kadrof_raw']} budu_raw={summary['budu_raw']} "
                         f"new={summary['saved_new']} clean={summary['clean']} "
                         f"suspect={summary['suspect']} rejected={summary['rejected']} "
                         f"llm={summary['llm_checked']} enqueued={summary['enqueued']}"

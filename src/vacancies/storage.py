@@ -236,6 +236,18 @@ class VacancyStorage(Protocol):
         max_keep: int = 5000,
         sources_by_hash: Optional[Dict[str, str]] = None,
     ) -> None: ...
+    async def load_recent_fl_content_hashes(
+        self,
+        hours: int = 72,
+        limit: int = 5000,
+    ) -> Set[str]: ...
+    async def save_fl_content_hashes(
+        self,
+        hashes: Set[str],
+        sources_by_hash: Optional[Dict[str, str]] = None,
+        max_keep_hours: int = 168,
+    ) -> None: ...
+    async def count_pending_teasers_by_status(self) -> Dict[str, int]: ...
     async def enqueue_pending_teaser(
         self,
         url_hash: str,
@@ -1208,6 +1220,72 @@ class PostgresVacancyStorage:
                 int(max_keep),
             )
 
+    async def load_recent_fl_content_hashes(
+        self,
+        hours: int = 72,
+        limit: int = 5000,
+    ) -> Set[str]:
+        pool = self._require_pool()
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, int(hours)))
+        rows = await pool.fetch(
+            """
+            SELECT content_hash
+            FROM fl_seen_content_hashes
+            WHERE created_at >= $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            cutoff,
+            int(limit),
+        )
+        return {str(r["content_hash"]) for r in rows if r["content_hash"]}
+
+    async def save_fl_content_hashes(
+        self,
+        hashes: Set[str],
+        sources_by_hash: Optional[Dict[str, str]] = None,
+        max_keep_hours: int = 168,
+    ) -> None:
+        cleaned = [str(h) for h in hashes if h]
+        if not cleaned:
+            return
+        src_map = sources_by_hash or {}
+        sources = [str(src_map.get(h) or "unknown")[:120] for h in cleaned]
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=max(24, int(max_keep_hours)))
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO fl_seen_content_hashes (content_hash, source)
+                SELECT c, s FROM unnest($1::text[], $2::text[]) AS t(c, s)
+                ON CONFLICT (content_hash) DO UPDATE SET
+                    source = CASE
+                        WHEN (fl_seen_content_hashes.source IS NULL OR fl_seen_content_hashes.source = 'unknown')
+                             AND EXCLUDED.source <> 'unknown'
+                        THEN EXCLUDED.source
+                        ELSE fl_seen_content_hashes.source
+                    END
+                """,
+                cleaned,
+                sources,
+            )
+            await conn.execute(
+                "DELETE FROM fl_seen_content_hashes WHERE created_at < $1",
+                cutoff,
+            )
+
+    async def count_pending_teasers_by_status(self) -> Dict[str, int]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            "SELECT status, COUNT(*)::int AS cnt FROM fl_pending_teasers GROUP BY status"
+        )
+        counts = {"pending": 0, "sent": 0, "failed": 0}
+        for r in rows:
+            st = str(r["status"] or "").strip().lower()
+            if st in counts:
+                counts[st] = int(r["cnt"])
+        return counts
+
     async def enqueue_pending_teaser(
         self,
         url_hash: str,
@@ -1368,6 +1446,8 @@ class InMemoryVacancyStorage:
         self._next_delivery_id: int = 1
         self._blocklist: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._fl_seen_hashes: Dict[str, datetime] = {}
+        self._fl_seen_content_hashes: Dict[str, datetime] = {}
+        self._fl_seen_content_sources: Dict[str, str] = {}
         self._fl_seen_sources: Dict[str, str] = {}
         self._pending_teasers: List[PendingTeaser] = []
         self._next_teaser_id: int = 1
@@ -1858,6 +1938,53 @@ class InMemoryVacancyStorage:
             kept = dict(items[: int(max_keep)])
             self._fl_seen_hashes = kept
             self._fl_seen_sources = {k: v for k, v in self._fl_seen_sources.items() if k in kept}
+
+    async def load_recent_fl_content_hashes(
+        self,
+        hours: int = 72,
+        limit: int = 5000,
+    ) -> Set[str]:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, int(hours)))
+        items = [
+            (h, ts)
+            for h, ts in self._fl_seen_content_hashes.items()
+            if ts >= cutoff
+        ]
+        items.sort(key=lambda kv: kv[1], reverse=True)
+        return {h for h, _ in items[: int(limit)]}
+
+    async def save_fl_content_hashes(
+        self,
+        hashes: Set[str],
+        sources_by_hash: Optional[Dict[str, str]] = None,
+        max_keep_hours: int = 168,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        src_map = sources_by_hash or {}
+        for h in hashes:
+            if not h:
+                continue
+            key = str(h)
+            if key not in self._fl_seen_content_hashes:
+                self._fl_seen_content_hashes[key] = now
+            new_src = str(src_map.get(key) or "unknown")[:120]
+            if key not in self._fl_seen_content_sources or (
+                self._fl_seen_content_sources[key] == "unknown" and new_src != "unknown"
+            ):
+                self._fl_seen_content_sources[key] = new_src
+        cutoff = now - timedelta(hours=max(24, int(max_keep_hours)))
+        expired = [k for k, ts in self._fl_seen_content_hashes.items() if ts < cutoff]
+        for k in expired:
+            self._fl_seen_content_hashes.pop(k, None)
+            self._fl_seen_content_sources.pop(k, None)
+
+    async def count_pending_teasers_by_status(self) -> Dict[str, int]:
+        counts = {"pending": 0, "sent": 0, "failed": 0}
+        for t in self._pending_teasers:
+            st = str(t.status or "").strip().lower()
+            if st in counts:
+                counts[st] += 1
+        return counts
 
     async def enqueue_pending_teaser(
         self,

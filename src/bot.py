@@ -53,6 +53,7 @@ from src.publisher import (
 )
 from src.scraper import (
     SEED_LEADS,
+    compute_fl_content_hash,
     compute_url_hash,
     fetch_kwork,
     fetch_reddit_freelance,
@@ -944,17 +945,20 @@ def _trim_seen_ids(seen_ids: Set[str], active_hashes: Set[str], max_size: int = 
     seen_ids.difference_update(removable)
 
 
+_SEEN_FL_CONTENT_HASHES: Set[str] = set()
+
+
 async def _sync_fl_seen_hashes_to_db(
-    seen_ids: Set[str],
+    hashes_to_save: Set[str],
     sources_by_hash: Optional[Dict[str, str]] = None,
 ) -> None:
     """Persist freelance radar seen hashes to Supabase if vacancy storage is active."""
     v_storage = get_vacancy_storage()
-    if v_storage is None or not seen_ids:
+    if v_storage is None or not hashes_to_save:
         return
     try:
         await v_storage.save_fl_seen_hashes(
-            seen_ids,
+            hashes_to_save,
             max_keep=MAX_SEEN_IDS,
             sources_by_hash=sources_by_hash,
         )
@@ -962,9 +966,41 @@ async def _sync_fl_seen_hashes_to_db(
         logger.warning(f"[fl_radar] Failed to save fl_seen_hashes to DB: {exc}")
 
 
+async def _load_recent_fl_content_hashes_from_db(hours: int = 72) -> Set[str]:
+    v_storage = get_vacancy_storage()
+    if v_storage is None:
+        return set()
+    try:
+        return await v_storage.load_recent_fl_content_hashes(hours=hours, limit=MAX_SEEN_IDS)
+    except Exception as exc:
+        logger.warning(f"[fl_radar] Failed to load fl_seen_content_hashes from DB: {exc}")
+        return set()
+
+
+async def _sync_fl_content_hashes_to_db(
+    content_hashes: Set[str],
+    sources_by_content_hash: Optional[Dict[str, str]] = None,
+) -> None:
+    v_storage = get_vacancy_storage()
+    if v_storage is None or not content_hashes:
+        return
+    try:
+        await v_storage.save_fl_content_hashes(
+            content_hashes,
+            sources_by_hash=sources_by_content_hash,
+        )
+    except Exception as exc:
+        logger.warning(f"[fl_radar] Failed to save fl_seen_content_hashes to DB: {exc}")
+
+
 def _is_tg_freelance_source(source: str) -> bool:
     src = (source or "").strip().lower()
     return src == "tg_freelance" or "telegram" in src or src.startswith("tg_")
+
+
+def _is_fail_closed_fl_source(source: str) -> bool:
+    src = (source or "").strip().lower()
+    return _is_tg_freelance_source(src) or src == "reddit" or src.startswith("reddit")
 
 
 async def run_fl_radar_cycle(
@@ -1031,22 +1067,44 @@ async def run_fl_radar_cycle(
 
     deduped_leads = list(unique_leads.values())
     active_hashes = set(unique_leads.keys())
-    sources_by_hash: Dict[str, str] = {
-        lead["url_hash"]: str(lead.get("source") or "unknown")
-        for lead in deduped_leads
-        if lead.get("url_hash")
-    }
+    sources_by_hash: Dict[str, str] = {}
+    sources_by_content_hash: Dict[str, str] = {}
+    for lead in deduped_leads:
+        uh = str(lead.get("url_hash") or "")
+        src = str(lead.get("source") or "unknown").strip().lower() or "unknown"
+        if uh:
+            sources_by_hash[uh] = src
+        ch = lead.get("content_hash") or compute_fl_content_hash(
+            str(lead.get("title") or ""),
+            str(lead.get("raw_content") or ""),
+        )
+        lead["content_hash"] = ch
+        if ch:
+            sources_by_content_hash[ch] = src
+
     if deduped_leads:
         await save_leads_to_db(deduped_leads)
 
+    db_content_hashes = await _load_recent_fl_content_hashes_from_db(hours=72)
+    known_content_hashes: Set[str] = set(_SEEN_FL_CONTENT_HASHES) | db_content_hashes
+
     if silent:
+        new_content_hashes: Set[str] = set()
         for lead in deduped_leads:
             seen_ids.add(lead["url_hash"])
+            ch = str(lead.get("content_hash") or "")
+            if ch:
+                _SEEN_FL_CONTENT_HASHES.add(ch)
+                new_content_hashes.add(ch)
         _trim_seen_ids(seen_ids, active_hashes)
         _RADAR_STATS["seen_count"] = len(seen_ids)
         if deduped_leads:
             save_sent_hashes(seen_ids)
-            await _sync_fl_seen_hashes_to_db(seen_ids, sources_by_hash=sources_by_hash)
+            await _sync_fl_seen_hashes_to_db(active_hashes, sources_by_hash=sources_by_hash)
+            await _sync_fl_content_hashes_to_db(
+                new_content_hashes,
+                sources_by_content_hash=sources_by_content_hash,
+            )
         logger.info(
             f"[fl_radar] Silent warmup pass complete: indexed {len(deduped_leads)} orders "
             f"(seen_ids={len(seen_ids)})."
@@ -1082,33 +1140,60 @@ async def run_fl_radar_cycle(
     target_bot = bot_instance or bot
     sent_count = 0
     junk_count = 0
+    dup_content_count = 0
+    newly_seen_url_hashes: Set[str] = set()
+    newly_seen_content_hashes: Set[str] = set()
     async with httpx.AsyncClient(follow_redirects=True, timeout=RADAR_HTTP_TIMEOUT) as ai_client:
         for lead in new_leads:
             url_hash = lead["url_hash"]
+            content_hash = str(lead.get("content_hash") or "")
+            lead_source = str(lead.get("source") or "unknown").strip().lower() or "unknown"
+
+            # Content deduplication BEFORE Groq LLM call (blocks reposts across TG/Kwork/Reddit)
+            if content_hash and content_hash in known_content_hashes:
+                seen_ids.add(url_hash)
+                newly_seen_url_hashes.add(url_hash)
+                dup_content_count += 1
+                _RADAR_STATS["skipped_seen"] = _RADAR_STATS.get("skipped_seen", 0) + 1
+                logger.info(
+                    f"[fl_radar] Filtered duplicate content {url_hash[:8]} ({lead_source}): "
+                    f"{str(lead.get('title') or '')[:60]}"
+                )
+                continue
 
             ai_result = await analyze_freelance_lead(
                 title=str(lead.get("title") or ""),
                 body=str(lead.get("raw_content") or ""),
-                source=str(lead.get("source") or ""),
+                source=lead_source,
                 budget=str(lead.get("budget") or ""),
                 client=ai_client,
             )
             if ai_result.is_junk:
                 seen_ids.add(url_hash)
+                newly_seen_url_hashes.add(url_hash)
+                if content_hash:
+                    known_content_hashes.add(content_hash)
+                    _SEEN_FL_CONTENT_HASHES.add(content_hash)
+                    newly_seen_content_hashes.add(content_hash)
                 junk_count += 1
                 logger.info(
-                    f"[fl_radar] Filtered junk lead {url_hash[:8]} ({lead.get('source')}): "
+                    f"[fl_radar] Filtered junk lead {url_hash[:8]} ({lead_source}): "
                     f"{str(lead.get('title') or '')[:60]}"
                 )
                 continue
 
-            if _is_tg_freelance_source(str(lead.get("source") or "")) and not ai_result.used_llm:
+            if _is_fail_closed_fl_source(lead_source) and not ai_result.used_llm:
                 reason = ai_result.fallback_reason or ai_result.ai_verdict or "llm_fallback"
                 if reason != "quota_exhausted":
                     seen_ids.add(url_hash)
+                    newly_seen_url_hashes.add(url_hash)
+                    if content_hash:
+                        known_content_hashes.add(content_hash)
+                        _SEEN_FL_CONTENT_HASHES.add(content_hash)
+                        newly_seen_content_hashes.add(content_hash)
                     junk_count += 1
                 logger.info(
-                    f"[fl_radar] Skipped TG lead {url_hash[:8]} (fail-closed: {reason}): "
+                    f"[fl_radar] Skipped {lead_source} lead {url_hash[:8]} (fail-closed: {reason}): "
                     f"{str(lead.get('title') or '')[:60]}"
                 )
                 continue
@@ -1172,16 +1257,32 @@ async def run_fl_radar_cycle(
 
             if delivered:
                 seen_ids.add(url_hash)
+                newly_seen_url_hashes.add(url_hash)
+                if content_hash:
+                    known_content_hashes.add(content_hash)
+                    _SEEN_FL_CONTENT_HASHES.add(content_hash)
+                    newly_seen_content_hashes.add(content_hash)
                 sent_count += 1
                 await asyncio.sleep(1)
 
     _trim_seen_ids(seen_ids, active_hashes)
+    if len(_SEEN_FL_CONTENT_HASHES) > MAX_SEEN_IDS:
+        overflow = len(_SEEN_FL_CONTENT_HASHES) - MAX_SEEN_IDS
+        for h in list(_SEEN_FL_CONTENT_HASHES)[:overflow]:
+            _SEEN_FL_CONTENT_HASHES.discard(h)
     _RADAR_STATS["seen_count"] = len(seen_ids)
-    if sent_count > 0 or junk_count > 0:
+    if sent_count > 0 or junk_count > 0 or dup_content_count > 0:
         save_sent_hashes(seen_ids)
-        await _sync_fl_seen_hashes_to_db(seen_ids, sources_by_hash=sources_by_hash)
-        if sent_count > 0:
-            logger.info(f"[fl_radar] Processed {sent_count} new radar lead(s) (junk filtered: {junk_count}).")
+        await _sync_fl_seen_hashes_to_db(newly_seen_url_hashes, sources_by_hash=sources_by_hash)
+        await _sync_fl_content_hashes_to_db(
+            newly_seen_content_hashes,
+            sources_by_content_hash=sources_by_content_hash,
+        )
+        if sent_count > 0 or dup_content_count > 0:
+            logger.info(
+                f"[fl_radar] Processed {sent_count} new radar lead(s) "
+                f"(junk filtered: {junk_count}, content dups: {dup_content_count})."
+            )
     return sent_count
 
 

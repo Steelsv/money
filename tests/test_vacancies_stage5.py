@@ -148,6 +148,8 @@ def test_ingest_cycle_skips_hh_without_token_and_enqueues_clean_habr():
         seen_hosts.append(request.url.host)
         if request.url.host == "career.habr.com":
             return httpx.Response(200, text=HABR_RSS_FIXTURE)
+        if request.url.host in ("www.kadrof.ru", "budu.jobs"):
+            return httpx.Response(200, text="")
         return httpx.Response(403, text="Forbidden")
 
     async def _run():
