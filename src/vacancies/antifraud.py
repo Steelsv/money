@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence
 import weakref
 
 import httpx
@@ -91,6 +91,7 @@ class LLMDailyQuota:
 
 
 LLM_DAILY_QUOTA = LLMDailyQuota()
+TARGET_LLM_CATEGORIES: FrozenSet[str] = frozenset({"support_chat", "moderator", "assistant"})
 
 GROQ_MIN_INTERVAL_SEC = 6.2
 _GROQ_RATE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
@@ -686,6 +687,7 @@ async def evaluate_vacancy_antifraud(
     recent_employer_count: Optional[int] = None,
     is_duplicate_hash: Optional[bool] = None,
     max_llm_calls_per_day: Optional[int] = None,
+    allowed_llm_categories: Optional[Sequence[str]] = None,
 ) -> BaitAnalysis:
     """Full 3-layer anti-bait + quality pipeline; mutates vacancy fields in place and returns BaitAnalysis."""
     from src.vacancies.quality import assess_vacancy_quality
@@ -733,10 +735,18 @@ async def evaluate_vacancy_antifraud(
         if max_llm_calls_per_day is not None
         else int(settings.LLM_MAX_CALLS_PER_DAY)
     )
+    target_categories = (
+        frozenset(allowed_llm_categories)
+        if allowed_llm_categories is not None
+        else TARGET_LLM_CATEGORIES
+    )
+    has_target_category = bool(set(vacancy.categories or ()) & target_categories)
+
     should_call_llm = (
         use_llm
         and client is not None
         and bool(llm_api_key and llm_base_url and llm_model)
+        and has_target_category
         and (
             analysis.bait_verdict == "suspect"
             or (

@@ -409,3 +409,101 @@ def test_content_hash_geo_vs_semantic_parens():
 
     h_lang = compute_vacancy_content_hash("Acme", "Оператор чата (английский язык)", desc)
     assert h_lang != h_msk
+
+
+def test_llm_gate_skips_non_target_categories():
+    import asyncio
+    import json
+    import httpx
+    from src.vacancies.antifraud import LLM_DAILY_QUOTA, evaluate_vacancy_antifraud
+    from src.vacancies.models import NormalizedVacancy
+
+    LLM_DAILY_QUOTA.reset()
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        payload = {
+            "is_real_remote": True,
+            "requires_voice_calls": False,
+            "requires_sales": False,
+            "is_courier_or_field": False,
+            "is_bait_and_switch": False,
+            "short_reason": "ok",
+        }
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(payload)}}]},
+        )
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            # 1. Suspect vacancy outside target categories (categories=[]) -> NO LLM call
+            v_empty_cat = NormalizedVacancy(
+                source="habr",
+                external_id="non_target_1",
+                content_hash="h_non_target_1",
+                title="Менеджер без продаж",
+                description_clean="Работа по направлению банкротство физических лиц и списание долгов.",
+                categories=[],
+            )
+            r1 = await evaluate_vacancy_antifraud(
+                v_empty_cat,
+                client=client,
+                llm_api_key="k",
+                llm_base_url="https://api.test/v1",
+                llm_model="m",
+                use_llm=True,
+                max_llm_calls_per_day=50,
+            )
+            assert r1.bait_verdict == "suspect"
+            assert r1.llm_checked is False
+
+            # 2. High-quality IT vacancy (categories=["it"]) -> NO LLM call
+            v_it = NormalizedVacancy(
+                source="habr",
+                external_id="non_target_2",
+                content_hash="h_non_target_2",
+                title="Python разработчик",
+                employer_name="TechCo",
+                salary_from=120000,
+                salary_to=180000,
+                currency="RUR",
+                description_clean="Удалённо, без опыта в коммерческой разработке, гибкий график, оформление по ТК РФ.",
+                categories=["it"],
+            )
+            r2 = await evaluate_vacancy_antifraud(
+                v_it,
+                client=client,
+                llm_api_key="k",
+                llm_base_url="https://api.test/v1",
+                llm_model="m",
+                use_llm=True,
+                max_llm_calls_per_day=50,
+            )
+            assert v_it.quality_score >= 45
+            assert r2.llm_checked is False
+
+            # 3. Target category (support_chat) + suspect -> LLM IS called
+            v_target = NormalizedVacancy(
+                source="tg",
+                external_id="target_1",
+                content_hash="h_target_1",
+                title="Оператор чата поддержки",
+                description_clean="Консультирование и допродажи услуг.",
+                categories=["support_chat"],
+            )
+            r3 = await evaluate_vacancy_antifraud(
+                v_target,
+                client=client,
+                llm_api_key="k",
+                llm_base_url="https://api.test/v1",
+                llm_model="m",
+                use_llm=True,
+                max_llm_calls_per_day=50,
+            )
+            assert r3.llm_checked is True
+
+    asyncio.run(_run())
+    assert len(calls) == 1
+    LLM_DAILY_QUOTA.reset()

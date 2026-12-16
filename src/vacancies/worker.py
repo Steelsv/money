@@ -11,7 +11,7 @@ from aiogram.enums import ParseMode
 
 from src.config import settings
 from src.ui_icons import safe_send_message
-from src.vacancies.antifraud import evaluate_vacancy_antifraud
+from src.vacancies.antifraud import TARGET_LLM_CATEGORIES, evaluate_vacancy_antifraud
 from src.vacancies.dispatcher import (
     build_vacancy_channel_keyboard,
     build_vacancy_dm_text,
@@ -247,14 +247,15 @@ async def run_vacancy_ingest_cycle(
         for vac in fetched:
             emp_cnt = employer_counts.get(vac.employer_id, 0) if vac.employer_id else 0
             dup_hash = bool(vac.content_hash and vac.content_hash in existing_hashes)
+            vac_has_target_cat = bool(set(vac.categories or ()) & TARGET_LLM_CATEGORIES)
             analysis = await evaluate_vacancy_antifraud(
                 vacancy=vac,
                 storage=storage,
-                client=http_client if use_llm else None,
+                client=http_client if (use_llm and vac_has_target_cat) else None,
                 llm_api_key=llm_api_key,
                 llm_base_url=llm_base_url,
                 llm_model=llm_model,
-                use_llm=use_llm,
+                use_llm=use_llm and vac_has_target_cat,
                 blocklist_rules=all_blocklist_rules,
                 recent_employer_count=emp_cnt,
                 is_duplicate_hash=dup_hash,
