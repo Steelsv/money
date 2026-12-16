@@ -87,6 +87,8 @@ class VacAdminPanelCB(CallbackData, prefix="vac_adm"):
 
 
 _ADMIN_PENDING_INPUT: Dict[int, Dict[str, Any]] = {}
+_JOBS_PENDING_INPUT: Dict[int, Dict[str, Any]] = {}
+_MAX_KEYWORDS_INPUT_CHARS = 400
 
 
 _CATEGORY_ORDER: List[str] = [
@@ -436,13 +438,36 @@ def _build_keywords_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboar
     )
     text = (
         f"{ico('tag')} <b>Ключевые и стоп-слова</b>\n\n"
-        f"• <b>Включать (include):</b> {inc}\n"
-        f"• <b>Исключать (exclude):</b> {exc}\n\n"
-        "Для изменения отправьте команду:\n"
-        "• <code>/vac_include python, чат, поддержка</code> (или <code>/vac_include clear</code>)\n"
-        "• <code>/vac_exclude банк, обзвон, колл-центр</code> (или <code>/vac_exclude clear</code>)"
+        f"• <b>Стоп-слова (exclude):</b> {exc}\n"
+        f"• <b>Ключевые слова (include):</b> {inc}\n\n"
+        "<i>Стоп-слова скрывают нежелательные вакансии, ключевые — добавляют совпадения по словам. "
+        "Также доступны команды</i> <code>/vac_exclude</code> <i>и</i> <code>/vac_include</code>."
     )
     builder = InlineKeyboardBuilder()
+    builder.row(
+        btn(
+            "Стоп-слова: задать",
+            "ban",
+            callback_data=VacSettingsCB(action="ask_kw", value="exclude").pack(),
+        ),
+        btn(
+            "Очистить стоп",
+            "trash",
+            callback_data=VacSettingsCB(action="clear_kw", value="exclude").pack(),
+        ),
+    )
+    builder.row(
+        btn(
+            "Ключевые: задать",
+            "tag",
+            callback_data=VacSettingsCB(action="ask_kw", value="include").pack(),
+        ),
+        btn(
+            "Очистить ключи",
+            "trash",
+            callback_data=VacSettingsCB(action="clear_kw", value="include").pack(),
+        ),
+    )
     builder.row(
         btn(
             "Назад",
@@ -451,6 +476,19 @@ def _build_keywords_menu(user_filter: VacUserFilter) -> tuple[str, InlineKeyboar
         )
     )
     return text, builder.as_markup()
+
+
+def _merge_keyword_list(existing: Sequence[str], added: Sequence[str]) -> List[str]:
+    merged: List[str] = []
+    seen = set()
+    for word in (*existing, *added):
+        norm = str(word or "").strip().lower().replace("ё", "е")
+        if norm and norm not in seen:
+            seen.add(norm)
+            merged.append(norm[:64])
+            if len(merged) >= _MAX_KEYWORDS:
+                break
+    return merged
 
 
 def _parse_keyword_list(raw: str) -> Optional[List[str]]:
@@ -1253,6 +1291,7 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
         return
 
     user_id = callback.from_user.id
+    _JOBS_PENDING_INPUT.pop(user_id, None)
     user = await storage.get_user(user_id)
     if user is None or user.access_status != "approved":
         await callback.answer("🔒 Нет доступа к настройкам вакансий", show_alert=True)
@@ -1375,6 +1414,54 @@ async def handle_vac_settings_callback(callback: CallbackQuery, callback_data: V
         )
         user = updated or user
         text, kb = _build_tz_menu(user)
+    elif action == "ask_kw" and val in ("exclude", "include"):
+        _JOBS_PENDING_INPUT[user_id] = {"mode": val}
+        is_exc = val == "exclude"
+        cur_words = user_filter.exclude_keywords if is_exc else user_filter.include_keywords
+        cur_str = (
+            ", ".join(f"<code>{html.escape(w)}</code>" for w in cur_words)
+            if cur_words
+            else "<i>не заданы</i>"
+        )
+        title_str = "Стоп-слова (exclude)" if is_exc else "Ключевые слова (include)"
+        example_str = "банк, обзвон, микрозайм" if is_exc else "чат, поддержка, модератор"
+        prompt_text = (
+            f"{ico('tag')} <b>{title_str}</b>\n\n"
+            f"Текущие: {cur_str}\n\n"
+            f"Отправьте следующим сообщением слова или фразы через запятую "
+            f"(до {_MAX_KEYWORDS} фраз / {_MAX_KEYWORDS_INPUT_CHARS} символов), "
+            f"например: <code>{example_str}</code>.\n"
+            "Новые слова будут добавлены к текущему списку (или отправьте <code>очистить</code>)."
+        )
+        cancel_kb = InlineKeyboardBuilder()
+        cancel_kb.row(
+            btn(
+                "Отмена",
+                "back",
+                callback_data=VacSettingsCB(action="menu", value="kw").pack(),
+            )
+        )
+        if callback.message:
+            await safe_edit_text(
+                callback.message,
+                prompt_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb.as_markup(),
+            )
+        await callback.answer()
+        return
+    elif action == "clear_kw" and val in ("exclude", "include"):
+        if val == "exclude":
+            user_filter = await storage.update_user_filter(user_id, exclude_keywords=[])
+            toast = "Стоп-слова очищены"
+        else:
+            user_filter = await storage.update_user_filter(user_id, include_keywords=[])
+            toast = "Ключевые слова очищены"
+        text, kb = _build_keywords_menu(user_filter)
+        if callback.message:
+            await safe_edit_text(callback.message, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        await callback.answer(toast)
+        return
     else:
         await callback.answer("Неизвестное действие", show_alert=True)
         return
@@ -1448,6 +1535,72 @@ async def handle_vac_exclude(message: Message, command: Optional[CommandObject] 
             f"✅ Стоп-слова обновлены ({len(words)}): {joined}",
             parse_mode=ParseMode.HTML,
         )
+
+
+@vacancies_router.message(
+    F.from_user.func(lambda u: bool(u and u.id in _JOBS_PENDING_INPUT))
+    & F.text
+    & ~F.text.startswith("/")
+)
+async def handle_jobs_keywords_input(message: Message) -> None:
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    state = _JOBS_PENDING_INPUT.pop(user_id, None)
+    if not state:
+        return
+
+    storage = get_vacancy_storage()
+    if not settings.VACANCY_MODULE_ENABLED or storage is None:
+        await message.answer("⛔ Модуль удалённых вакансий временно выключен.")
+        return
+
+    user = await storage.get_user(user_id)
+    if user is None or user.access_status != "approved":
+        await message.answer("🔒 Нет доступа к модулю вакансий. Нажмите /jobs.")
+        return
+
+    mode = state.get("mode")
+    raw_text = (message.text or "").strip()
+    if len(raw_text) > _MAX_KEYWORDS_INPUT_CHARS:
+        raw_text = raw_text[:_MAX_KEYWORDS_INPUT_CHARS]
+
+    parsed = _parse_keyword_list(raw_text)
+    user_filter = await storage.ensure_default_filter(user_id)
+    if parsed is None:
+        menu_text, menu_kb = _build_keywords_menu(user_filter)
+        await safe_answer(
+            message,
+            f"{ico('cross')} Пустой ввод. Изменения не применены.\n\n" + menu_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=menu_kb,
+        )
+        return
+
+    if mode == "exclude":
+        updated_words = [] if not parsed else _merge_keyword_list(user_filter.exclude_keywords, parsed)
+        user_filter = await storage.update_user_filter(user_id, exclude_keywords=updated_words)
+        notice = (
+            f"{ico('check')} Стоп-слова очищены.\n\n"
+            if not updated_words
+            else f"{ico('check')} Стоп-слова обновлены ({len(updated_words)}/{_MAX_KEYWORDS}).\n\n"
+        )
+    else:
+        updated_words = [] if not parsed else _merge_keyword_list(user_filter.include_keywords, parsed)
+        user_filter = await storage.update_user_filter(user_id, include_keywords=updated_words)
+        notice = (
+            f"{ico('check')} Ключевые слова очищены.\n\n"
+            if not updated_words
+            else f"{ico('check')} Ключевые слова обновлены ({len(updated_words)}/{_MAX_KEYWORDS}).\n\n"
+        )
+
+    menu_text, menu_kb = _build_keywords_menu(user_filter)
+    await safe_answer(
+        message,
+        notice + menu_text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=menu_kb,
+    )
 
 
 @vacancies_router.callback_query(VacCardCB.filter())
@@ -1816,6 +1969,7 @@ def _build_admin_main_screen() -> tuple[str, InlineKeyboardMarkup]:
         f"{ico('settings')} <b>Админ-панель модуля вакансий</b>\n\n"
         "<blockquote>"
         "• <b>Статус</b> — БД, воркеры и расход Groq LLM\n"
+        "• <b>Аналитика (7д)</b> — конверсия источников вакансий и фриланса\n"
         "• <b>Запустить сбор</b> — принудительный цикл прямо сейчас\n"
         "• <b>Доступы</b> — выдать доступ по @username или отозвать\n"
         "• <b>Блок-лист</b> — забанить компанию или стоп-слово\n"
@@ -1825,7 +1979,11 @@ def _build_admin_main_screen() -> tuple[str, InlineKeyboardMarkup]:
     builder = InlineKeyboardBuilder()
     builder.row(
         btn("Статус", "stats", callback_data=VacAdminPanelCB(action="status").pack()),
+        btn("Аналитика (7д)", "stats", callback_data=VacAdminPanelCB(action="analytics_7d").pack()),
+    )
+    builder.row(
         btn("Запустить сбор", "play", callback_data=VacAdminPanelCB(action="run_now").pack()),
+        btn("Очистить кэш", "trash", callback_data=VacAdminPanelCB(action="purge").pack()),
     )
     builder.row(
         btn("Предпросмотр TG", "search", callback_data=VacAdminPanelCB(action="peek", value="tg").pack()),
@@ -1835,10 +1993,48 @@ def _build_admin_main_screen() -> tuple[str, InlineKeyboardMarkup]:
         btn("Доступы / @user", "users", callback_data=VacAdminPanelCB(action="access").pack()),
         btn("Блок-лист", "ban", callback_data=VacAdminPanelCB(action="blocklist").pack()),
     )
-    builder.row(
-        btn("Очистить кэш", "trash", callback_data=VacAdminPanelCB(action="purge").pack()),
-    )
     return text, builder.as_markup()
+
+
+async def _build_admin_analytics_7d_screen(storage: Any) -> tuple[str, InlineKeyboardMarkup]:
+    data = await storage.get_source_analytics_7d(days=7)
+    vac_map = data.get("vacancies") or {}
+    fl = data.get("freelance") or {}
+    fl_seen = fl.get("seen_by_source") or {}
+    fl_content_dups = int(fl.get("content_hashes_7d") or 0)
+    teasers = fl.get("teasers") or {}
+
+    lines = [
+        "▪ <b>Аналитика конверсии (7 дней)</b>\n",
+        "<b>Вакансии (всего / ✓ clean / ✕ rej / LLM / DM):</b>",
+    ]
+    for src in ("habr", "tg", "kadrof", "budu", "hh"):
+        st = vac_map.get(src) or {}
+        lines.append(
+            f"• <code>{src:<6}</code>: <b>{st.get('total', 0)}</b> / "
+            f"✓ {st.get('clean', 0)} / ✕ {st.get('rejected', 0)} / "
+            f"LLM {st.get('llm_checked', 0)} / DM <b>{st.get('delivered', 0)}</b>"
+        )
+
+    lines.append("\n<b>Фриланс (fl_seen_hashes за 7д):</b>")
+    lines.append(
+        f"• kwork: <b>{fl_seen.get('kwork', 0)}</b> | "
+        f"reddit: <b>{fl_seen.get('reddit', 0)}</b> | "
+        f"tg_freelance: <b>{fl_seen.get('tg_freelance', 0)}</b> | "
+        f"unknown: <b>{fl_seen.get('unknown', 0)}</b>"
+    )
+    lines.append(f"• Контентных хешей (fl_seen_content_hashes): <b>{fl_content_dups}</b>")
+    lines.append(
+        f"• Тизеры (fl_pending_teasers): pending <b>{teasers.get('pending', 0)}</b> / "
+        f"sent <b>{teasers.get('sent', 0)}</b> / failed <b>{teasers.get('failed', 0)}</b>"
+    )
+
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        btn("Обновить", "refresh", callback_data=VacAdminPanelCB(action="analytics_7d").pack()),
+        btn("Назад в /admin", "back", callback_data=VacAdminPanelCB(action="main").pack()),
+    )
+    return "\n".join(lines), builder.as_markup()
 
 
 async def _build_admin_access_screen(storage: Any) -> tuple[str, InlineKeyboardMarkup]:
@@ -1990,6 +2186,19 @@ async def handle_admin_panel_callback(
                 text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=_build_admin_back_keyboard(),
+            )
+        await callback.answer()
+        return
+
+    if action == "analytics_7d":
+        _ADMIN_PENDING_INPUT.pop(admin_id, None)
+        text, kb = await _build_admin_analytics_7d_screen(storage)
+        if callback.message:
+            await safe_edit_text(
+                callback.message,
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
             )
         await callback.answer()
         return

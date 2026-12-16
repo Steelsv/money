@@ -375,7 +375,7 @@ def test_admin_panel_acl_and_navigation(monkeypatch):
             main_kb = msg_admin.answer.await_args.kwargs["reply_markup"]
             assert "<blockquote>" in main_text
             assert "Groq LLM" in main_text
-            assert [len(row) for row in main_kb.inline_keyboard] == [2, 2, 2, 1]
+            assert [len(row) for row in main_kb.inline_keyboard] == [2, 2, 2, 2]
 
             # Status submenu via edit_text
             cb_admin = _make_callback(admin)

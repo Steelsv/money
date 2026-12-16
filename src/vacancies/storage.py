@@ -248,6 +248,7 @@ class VacancyStorage(Protocol):
         max_keep_hours: int = 168,
     ) -> None: ...
     async def count_pending_teasers_by_status(self) -> Dict[str, int]: ...
+    async def get_source_analytics_7d(self, days: int = 7) -> Dict[str, Any]: ...
     async def enqueue_pending_teaser(
         self,
         url_hash: str,
@@ -1286,6 +1287,108 @@ class PostgresVacancyStorage:
                 counts[st] = int(r["cnt"])
         return counts
 
+    async def get_source_analytics_7d(self, days: int = 7) -> Dict[str, Any]:
+        pool = self._require_pool()
+        period_days = max(1, int(days))
+        cutoff = datetime.now(timezone.utc) - timedelta(days=period_days)
+
+        vac_sources = ("habr", "tg", "kadrof", "budu", "hh")
+        vac_stats: Dict[str, Dict[str, int]] = {
+            src: {"total": 0, "clean": 0, "rejected": 0, "llm_checked": 0, "delivered": 0}
+            for src in vac_sources
+        }
+        fl_seen_by_source: Dict[str, int] = {
+            "kwork": 0,
+            "reddit": 0,
+            "tg_freelance": 0,
+            "unknown": 0,
+        }
+
+        async with pool.acquire() as conn:
+            vac_rows = await conn.fetch(
+                """
+                SELECT source,
+                       COUNT(*)::int AS total,
+                       COUNT(*) FILTER (WHERE bait_verdict = 'clean')::int AS clean,
+                       COUNT(*) FILTER (WHERE bait_verdict = 'rejected')::int AS rejected,
+                       COUNT(*) FILTER (WHERE llm_checked IS TRUE)::int AS llm_checked
+                FROM vac_vacancies
+                WHERE created_at >= $1
+                GROUP BY source
+                """,
+                cutoff,
+            )
+            for r in vac_rows:
+                src = str(r["source"] or "").strip().lower()
+                if src not in vac_stats:
+                    vac_stats[src] = {
+                        "total": 0,
+                        "clean": 0,
+                        "rejected": 0,
+                        "llm_checked": 0,
+                        "delivered": 0,
+                    }
+                vac_stats[src]["total"] = int(r["total"])
+                vac_stats[src]["clean"] = int(r["clean"])
+                vac_stats[src]["rejected"] = int(r["rejected"])
+                vac_stats[src]["llm_checked"] = int(r["llm_checked"])
+
+            deliv_rows = await conn.fetch(
+                """
+                SELECT v.source, COUNT(*)::int AS delivered
+                FROM vac_deliveries d
+                JOIN vac_vacancies v ON v.id = d.vacancy_id
+                WHERE d.status = 'sent' AND COALESCE(d.sent_at, d.created_at) >= $1
+                GROUP BY v.source
+                """,
+                cutoff,
+            )
+            for r in deliv_rows:
+                src = str(r["source"] or "").strip().lower()
+                if src not in vac_stats:
+                    vac_stats[src] = {
+                        "total": 0,
+                        "clean": 0,
+                        "rejected": 0,
+                        "llm_checked": 0,
+                        "delivered": 0,
+                    }
+                vac_stats[src]["delivered"] = int(r["delivered"])
+
+            fl_rows = await conn.fetch(
+                """
+                SELECT COALESCE(NULLIF(source, ''), 'unknown') AS src, COUNT(*)::int AS cnt
+                FROM fl_seen_hashes
+                WHERE created_at >= $1
+                GROUP BY src
+                """,
+                cutoff,
+            )
+            for r in fl_rows:
+                src = str(r["src"] or "unknown").strip().lower() or "unknown"
+                if src.startswith("reddit"):
+                    src = "reddit"
+                elif src not in fl_seen_by_source:
+                    fl_seen_by_source[src] = 0
+                fl_seen_by_source[src] = fl_seen_by_source.get(src, 0) + int(r["cnt"])
+
+            ch_row = await conn.fetchrow(
+                "SELECT COUNT(*)::int AS cnt FROM fl_seen_content_hashes WHERE created_at >= $1",
+                cutoff,
+            )
+            content_hashes_7d = int(ch_row["cnt"]) if ch_row else 0
+
+        teasers = await self.count_pending_teasers_by_status()
+        return {
+            "days": period_days,
+            "vacancies": vac_stats,
+            "freelance": {
+                "seen_by_source": fl_seen_by_source,
+                "content_hashes_7d": content_hashes_7d,
+                "teasers": teasers,
+            },
+        }
+
     async def enqueue_pending_teaser(
         self,
         url_hash: str,
@@ -1985,6 +2088,86 @@ class InMemoryVacancyStorage:
             if st in counts:
                 counts[st] += 1
         return counts
+
+    async def get_source_analytics_7d(self, days: int = 7) -> Dict[str, Any]:
+        period_days = max(1, int(days))
+        cutoff = datetime.now(timezone.utc) - timedelta(days=period_days)
+
+        vac_sources = ("habr", "tg", "kadrof", "budu", "hh")
+        vac_stats: Dict[str, Dict[str, int]] = {
+            src: {"total": 0, "clean": 0, "rejected": 0, "llm_checked": 0, "delivered": 0}
+            for src in vac_sources
+        }
+        for v, created_at in self._vacancies.values():
+            if created_at < cutoff:
+                continue
+            src = str(v.source or "").strip().lower()
+            if src not in vac_stats:
+                vac_stats[src] = {
+                    "total": 0,
+                    "clean": 0,
+                    "rejected": 0,
+                    "llm_checked": 0,
+                    "delivered": 0,
+                }
+            vac_stats[src]["total"] += 1
+            if v.bait_verdict == "clean":
+                vac_stats[src]["clean"] += 1
+            elif v.bait_verdict == "rejected":
+                vac_stats[src]["rejected"] += 1
+            if v.llm_checked:
+                vac_stats[src]["llm_checked"] += 1
+
+        for rec in self._deliveries.values():
+            if rec.get("status") != "sent":
+                continue
+            ts = rec.get("sent_at") or rec.get("created_at")
+            if ts is not None and ts < cutoff:
+                continue
+            vac_entry = self._vacancies_by_id.get(rec.get("vacancy_id"))
+            if not vac_entry:
+                continue
+            src = str(vac_entry[0].source or "").strip().lower()
+            if src not in vac_stats:
+                vac_stats[src] = {
+                    "total": 0,
+                    "clean": 0,
+                    "rejected": 0,
+                    "llm_checked": 0,
+                    "delivered": 0,
+                }
+            vac_stats[src]["delivered"] += 1
+
+        fl_seen_by_source: Dict[str, int] = {
+            "kwork": 0,
+            "reddit": 0,
+            "tg_freelance": 0,
+            "unknown": 0,
+        }
+        for h, ts in self._fl_seen_hashes.items():
+            if ts < cutoff:
+                continue
+            src = str(self._fl_seen_sources.get(h) or "unknown").strip().lower() or "unknown"
+            if src.startswith("reddit"):
+                src = "reddit"
+            elif src not in fl_seen_by_source:
+                fl_seen_by_source[src] = 0
+            fl_seen_by_source[src] = fl_seen_by_source.get(src, 0) + 1
+
+        content_hashes_7d = sum(
+            1 for ts in self._fl_seen_content_hashes.values() if ts >= cutoff
+        )
+        teasers = await self.count_pending_teasers_by_status()
+
+        return {
+            "days": period_days,
+            "vacancies": vac_stats,
+            "freelance": {
+                "seen_by_source": fl_seen_by_source,
+                "content_hashes_7d": content_hashes_7d,
+                "teasers": teasers,
+            },
+        }
 
     async def enqueue_pending_teaser(
         self,

@@ -824,7 +824,7 @@ async def evaluate_vacancy_antifraud(
             or (
                 analysis.bait_verdict == "clean"
                 and quality.no_experience_ok
-                and quality.quality_score >= 45
+                and quality.quality_score >= 35
             )
         )
         and LLM_DAILY_QUOTA.can_consume(daily_limit)
